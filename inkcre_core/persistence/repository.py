@@ -1,4 +1,4 @@
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import datetime
 
 import sqlalchemy as sa
@@ -21,6 +21,22 @@ def in_ids(
   if len(ids) <= 32:
     return column.in_(ids)
   return column == any_id(ids)
+
+
+def text_array(values: Iterable[str]) -> sa.BindParameter[Sequence[str]]:
+  return sa.literal(list(values), type_=ARRAY(sa.Text()))
+
+
+def in_text(
+  column: sa.SQLColumnExpression[str],
+  values: Collection[str] | sa.BindParameter[Sequence[str]],
+) -> sa.ColumnElement[bool]:
+  if not isinstance(values, sa.BindParameter):
+    if len(values) <= 32:
+      return column.in_(values)
+    values = text_array(values)
+  # IS TRUE keeps this a hashable filter even when a prepared plan cannot see the values.
+  return column.in_(sa.select(sa.func.unnest(values))).is_(True)
 
 
 def publish_by_id(statement: Insert, *columns: str) -> Insert:

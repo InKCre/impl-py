@@ -15,7 +15,13 @@ from sqlalchemy.sql import Executable
 import sqlmodel
 
 from inkcre_core.database_contract import INTERNAL_SCHEMA, PROTOCOL_SCHEMA
-from inkcre_core.persistence.repository import Repository, any_id, in_ids
+from inkcre_core.persistence.repository import (
+  Repository,
+  any_id,
+  in_ids,
+  in_text,
+  text_array,
+)
 from inkcre_core.utils.types_ import Undefined, _undefined
 from inkcre_core.schemas.info_base import row_id
 from inkcre_core.schemas.info_base.aggregation import (
@@ -49,7 +55,7 @@ from inkcre_core.persistence.info_base.graph import (
   BlockPosition,
   component_edges_query,
   incident_edges_query,
-  path_neighbors_query,
+  incident_to,
 )
 from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
 from inkcre_core.schemas.info_base.query import BlockQueryFilters, fits_postgres_integer
@@ -145,7 +151,7 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sa.case(
     (
       sa.and_(
-        BLOCK_RESOLVER.in_(tuple(resolvers)),
+        in_text(BLOCK_RESOLVER, resolvers),
         BLOCK_STORAGE.is_(None),
       ),
       _block_json()[field].astext,
@@ -333,7 +339,7 @@ def _matches_content(
   resolver: ResolverType, content: str | typing.Collection[str]
 ) -> sa.ColumnElement[bool]:
   column = sqlmodel.col(BlockModel.content)
-  match = column == content if isinstance(content, str) else column.in_(content)
+  match = column == content if isinstance(content, str) else in_text(column, content)
   return (BLOCK_RESOLVER == resolver) & match
 
 
@@ -529,7 +535,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   def _by_resolvers(
     resolvers: typing.Collection[str],
   ) -> sa.Select[tuple[BlockModel]]:
-    return sqlmodel.select(BlockModel).where(BLOCK_RESOLVER.in_(tuple(resolvers)))
+    return sqlmodel.select(BlockModel).where(in_text(BLOCK_RESOLVER, resolvers))
 
   async def get_by_resolvers(
     self, resolvers: typing.Collection[str], *, lock: bool = False
@@ -699,7 +705,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       values = tuple(item.lower() for item in values)
       if prefix is not None:
         prefix = prefix.lower()
-    matches: list[sa.ColumnElement[bool]] = [value.in_(tuple(values))] if values else []
+    matches: list[sa.ColumnElement[bool]] = [in_text(value, values)] if values else []
     if prefix is not None:
       matches.append(value.startswith(prefix, autoescape=True))
     statement = self._by_resolvers(resolvers).where(sa.or_(*matches))
@@ -713,11 +719,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     if isinstance(namespace, str):
       await self._session.execute(sa.select(lock(sa.func.hashtextextended(namespace, 0))))
     elif namespace:
-      items = (
-        sa.func.unnest(sa.literal(list(namespace), type_=ARRAY(sa.Text())))
-        .table_valued("name")
-        .render_derived()
-      )
+      items = sa.func.unnest(text_array(namespace)).table_valued("name").render_derived()
       key = sa.func.hashtextextended(items.c.name, 0)
       await self._session.execute(sa.select(lock(key)).order_by(key))
 
@@ -754,7 +756,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       .where(
         TO_BLOCK == to_id,
         RELATION_CONTENT == content,
-        BLOCK_RESOLVER.in_(tuple(resolvers)),
+        in_text(BLOCK_RESOLVER, resolvers),
       )
       .order_by(BLOCK_ID)
     )
@@ -788,7 +790,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       .where(
         in_ids(TO_BLOCK, targets),
         RELATION_CONTENT == label,
-        BLOCK_RESOLVER.in_(tuple(resolvers)),
+        in_text(BLOCK_RESOLVER, resolvers),
       )
       for targets, label, resolvers in members
       if targets
@@ -961,16 +963,11 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     endpoint: RelationEndpoint = "both",
   ) -> sa.Select[tuple[RelationModel]]:
     # One array is shared by both directions of an unordered scan.
-    ids = any_id(block_ids)
-    outgoing = FROM_BLOCK == ids
-    incoming = TO_BLOCK == ids
-    if endpoint == "both":
-      condition = outgoing | incoming
-    else:
-      condition = outgoing if endpoint == "from" else incoming
-    statement = sqlmodel.select(RelationModel).where(condition)
+    statement = sqlmodel.select(RelationModel).where(
+      incident_to(any_id(block_ids), incoming=endpoint != "from", outgoing=endpoint != "to")
+    )
     if contents is not None:
-      statement = statement.where(RELATION_CONTENT.in_(tuple(contents)))
+      statement = statement.where(in_text(RELATION_CONTENT, contents))
     return statement
 
   async def get_for_endpoints(
@@ -1009,12 +1006,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
   ) -> list[tuple[BlockID, RelationID, BlockID, BlockID, str]]:
     if not blocks:
       return []
-    query = incident_edges_query(
-      direction,
-      filtered=contents is not None,
-      excluding=bool(disabled_contents),
-      resume=after is not None,
-    )
+    query = incident_edges_query(direction)
     rows = await self._session.execute(
       query,
       {
@@ -1084,7 +1076,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     links = sqlmodel.select(RelationModel.content).where(
       FROM_BLOCK == source,
       TO_BLOCK.is_not(None),
-      RELATION_CONTENT.in_(contents),
+      in_text(RELATION_CONTENT, contents),
     )
     return contents.difference(await self._session.scalars(links))
 
@@ -1112,7 +1104,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       sqlmodel.select(RelationModel)
       .where(
         RELATION_CONTENT.startswith(content_prefix, autoescape=True),
-        safe_jsonb(RELATION_CONTENT)[field].astext.in_(tuple(values)),
+        in_text(safe_jsonb(RELATION_CONTENT)[field].astext, values),
       )
       .order_by(RELATION_ID)
     )
@@ -1181,7 +1173,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     if exclude_revisions is not None and exclude_revisions[1]:
       resolver, digests = exclude_revisions
-      known = sa.select(sa.func.unnest(sa.literal(list(digests), type_=ARRAY(sa.Text()))))
+      known = sa.select(sa.func.unnest(text_array(digests)))
       # A missing endpoint or a changed resolver still needs the caller's attention.
       revision = _sha256_text(sqlmodel.col(BlockModel.content), "base64")
       statement = statement.where(
@@ -1233,7 +1225,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       .where(
         FROM_BLOCK == source,
         TO_BLOCK != source,
-        sa.func.lower(RELATION_CONTENT.collate("C")).in_(names),
+        in_text(sa.func.lower(RELATION_CONTENT.collate("C")), names),
       )
       .order_by(RELATION_ID.desc())
       .limit(limit)
@@ -1255,11 +1247,11 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     if not from_ids:
       return ()
     names = (content, *other_contents)
-    matches = RELATION_CONTENT.in_(names)
+    matches = in_text(RELATION_CONTENT, names)
     if include_prefixed:
-      matches = sa.or_(
-        matches,
-        *(RELATION_CONTENT.startswith(f"{name}:", autoescape=True) for name in names),
+      # PostgreSQL ^@ matches literal prefixes, including %, _ and the escape character.
+      matches = matches | RELATION_CONTENT.bool_op("^@")(
+        sa.any_(text_array(f"{name}:" for name in names))
       )
     statement = (
       sqlmodel.select(BlockModel, RelationModel)
@@ -1268,10 +1260,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     if target_field is not None:
       resolvers, field, values = target_field
-      target_values = sa.literal(list(values), type_=ARRAY(sa.Text()))
-      statement = statement.where(
-        _inline_json_text(resolvers, field) == sa.any_(target_values)
-      )
+      statement = statement.where(in_text(_inline_json_text(resolvers, field), values))
     if lock:
       statement = statement.order_by(BLOCK_ID, RELATION_ID).with_for_update()
     return tuple((link, block) for block, link in await self._session.execute(statement))
@@ -1637,7 +1626,11 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     if not block_ids or limit <= 0:
       return ()
     page = endpoint_page(
-      lambda col: in_ids(col, block_ids), endpoint, tuple(contents) or None, cursor, limit
+      lambda col: in_ids(col, block_ids),
+      endpoint,
+      in_text(RELATION_CONTENT, contents) if contents else None,
+      cursor,
+      limit,
     )
     return tuple(await self._session.scalars(sa.select(RelationModel).from_statement(page)))
 
@@ -1653,11 +1646,11 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     pages: dict[BlockPosition, list[RelationModel]] = {key: [] for key in positions}
     if selected := [key for key in pages if fits_postgres_integer(key[0])]:
       ids, cursors = zip(*selected, strict=True)
-      query = neighborhood_query(endpoint, bool(contents))
+      query = neighborhood_query(endpoint)
       args = {
         "block_ids": ids,
         "cursors": cursors,
-        "contents": tuple(contents),
+        "contents": tuple(contents) or None,
         "edge_limit": limit,
       }
       for block, before, row in await self._session.execute(query, args):
@@ -1686,13 +1679,17 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     contents: typing.Collection[str],
     limit: int,
   ) -> tuple[RelationModel, ...]:
-    statement = path_neighbors_query(endpoint, bool(contents))
-    parameters = {
-      "block_ids": block_ids,
-      "contents": tuple(contents),
-      "neighbor_limit": limit,
-    }
-    return tuple(await self._session.scalars(statement, parameters))
+    """Keep the newest matching proof per neighbor across an equal-depth frontier."""
+    current, neighbor = endpoints(outgoing=endpoint == "from")
+    proofs = sa.select(sa.func.max(RELATION_ID)).where(
+      in_ids(current, _lookup_ids(block_ids)), neighbor.is_not(None)
+    )
+    if contents:
+      proofs = proofs.where(in_text(RELATION_CONTENT, contents))
+    ids = proofs.group_by(neighbor).order_by(neighbor).limit(limit)
+    return await self._rows(
+      sa.select(RelationModel).where(RELATION_ID.in_(ids)).order_by(RELATION_ID.desc())
+    )
 
   async def get_component_edges(
     self,
@@ -1702,6 +1699,8 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     limit: int,
   ) -> list[tuple[BlockID, RelationModel]]:
     """Visit each Block's outgoing then incoming Relations, newest first per side."""
+    if not contents or not block_ids:
+      return []
     rows = await self._session.execute(
       component_edges_query(),
       {"block_ids": list(block_ids), "contents": contents, "edge_limit": limit},
@@ -1727,12 +1726,9 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     """Read matching incident edges without imposing a page order."""
     if not include_in and not include_out:
       return ()
-    directions: list[sa.ColumnElement[bool]] = []
-    if include_in:
-      directions.append(TO_BLOCK == block_id)
-    if include_out:
-      directions.append(FROM_BLOCK == block_id)
-    statement = sqlmodel.select(RelationModel).where(sa.or_(*directions))
+    statement = sqlmodel.select(RelationModel).where(
+      incident_to(block_id, incoming=include_in, outgoing=include_out)
+    )
     if content is not None:
       statement = statement.where(RELATION_CONTENT == content)
     return await self._rows(statement)
@@ -1787,5 +1783,5 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       .limit(limit)
     )
     if contents:
-      statement = statement.where(RELATION_CONTENT.in_(tuple(contents)))
+      statement = statement.where(in_text(RELATION_CONTENT, contents))
     return await self._rows(statement)

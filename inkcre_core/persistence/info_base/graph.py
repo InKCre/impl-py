@@ -1,6 +1,6 @@
 """Parameterized graph reads. Only statement shapes are cached, never graph data."""
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from functools import cache
 from typing import Literal
 
@@ -9,10 +9,11 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import aliased
 from sqlmodel import col
 
+from inkcre_core.persistence.repository import in_text
 from inkcre_core.schemas.graph_navigation_retrieval import GraphDirection
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.query import POSTGRES_INT_MAX
+from inkcre_core.schemas.info_base.query import POSTGRES_INT_MAX, POSTGRES_INT_MIN
 
 BLOCK_ID = col(BlockModel.id)
 BLOCK_RESOLVER = col(BlockModel.resolver)
@@ -21,12 +22,15 @@ RELATION_ID = col(RelationModel.id)
 FROM_BLOCK = col(RelationModel.from_block_id)
 TO_BLOCK = col(RelationModel.to_block_id)
 RELATION_CONTENT = col(RelationModel.content)
-_CONTENTS = sa.bindparam("contents", expanding=True)
+_BLOCK_IDS = sa.bindparam("block_ids", type_=ARRAY(sa.Integer))
+_CONTENTS = sa.bindparam("contents", type_=ARRAY(sa.Text))
+# NULL means unrestricted. An explicitly empty allowlist matches no edge.
+_ALLOWED = _CONTENTS.is_(None) | in_text(RELATION_CONTENT, _CONTENTS)
 _EDGE_LIMIT = sa.bindparam("edge_limit", type_=sa.BigInteger)
 
 # A single array parameter preserves caller order at every frontier width.
 _FRONTIER = (
-  sa.func.unnest(sa.bindparam("block_ids", type_=ARRAY(sa.Integer)))
+  sa.func.unnest(_BLOCK_IDS)
   .table_valued("block_id", with_ordinality="position")
   .render_derived()
 )
@@ -41,17 +45,26 @@ type RelationEndpoint = Literal["from", "to", "both"]
 type BlockPosition = tuple[int, int | None]
 
 
+def incident_to(
+  block: int | sa.SQLColumnExpression[object], *, incoming: bool, outgoing: bool
+) -> sa.ColumnElement[bool]:
+  return sa.or_(
+    TO_BLOCK == block if incoming else sa.false(),
+    FROM_BLOCK == block if outgoing else sa.false(),
+  )
+
+
 def endpoint_page(
   matches: Callable[[sa.SQLColumnExpression[int | None]], sa.ColumnElement[bool]],
   endpoint: RelationEndpoint,
-  contents: Collection[str] | sa.BindParameter | None,
+  allowed: sa.ColumnElement[bool] | None,
   cursor: int | sa.ColumnElement[int] | None,
   limit: int | sa.BindParameter,
 ):
   """Limit both index scans before merging. UNION counts a self-loop once."""
   page = sa.select(RelationModel).order_by(RELATION_ID.desc()).limit(limit)
-  if contents is not None:
-    page = page.where(RELATION_CONTENT.in_(contents))
+  if allowed is not None:
+    page = page.where(allowed)
   if cursor is not None:
     page = page.where(RELATION_ID < cursor)
   outgoing = page.where(matches(FROM_BLOCK))
@@ -62,11 +75,11 @@ def endpoint_page(
 
 
 @cache
-def neighborhood_query(endpoint: RelationEndpoint, filtered: bool):
+def neighborhood_query(endpoint: RelationEndpoint):
   """Each ID and its cursor define an independent index scan."""
   roots = (
     sa.func.unnest(
-      sa.bindparam("block_ids", type_=ARRAY(sa.Integer)),
+      _BLOCK_IDS,
       sa.bindparam("cursors", type_=ARRAY(sa.BigInteger)),
     )
     .table_valued("block", "before")
@@ -76,7 +89,7 @@ def neighborhood_query(endpoint: RelationEndpoint, filtered: bool):
   edges = endpoint_page(
     lambda col: col == roots.c.block,
     endpoint,
-    _CONTENTS if filtered else None,
+    _ALLOWED,
     sa.func.coalesce(roots.c.before, POSTGRES_INT_MAX + 1),
     _EDGE_LIMIT,
   ).lateral()
@@ -85,26 +98,6 @@ def neighborhood_query(endpoint: RelationEndpoint, filtered: bool):
     .select_from(roots.join(edges, sa.true()))
     .order_by(edges.c.id.desc())
   )
-
-
-@cache
-def path_neighbors_query(endpoint: Literal["from", "to"], filtered: bool):
-  """Keep the newest matching proof per neighbor across an equal-depth frontier."""
-  current, neighbor = endpoints(outgoing=endpoint == "from")
-  proofs = sa.select(RelationModel).where(
-    current.in_(sa.bindparam("block_ids", expanding=True)),
-    neighbor.is_not(None),
-  )
-  if filtered:
-    proofs = proofs.where(RELATION_CONTENT.in_(_CONTENTS))
-  # Collapse parallel edges before limiting, then restore discovery order for ties.
-  neighbors = (
-    proofs.distinct(neighbor)
-    .order_by(neighbor, RELATION_ID.desc())
-    .limit(sa.bindparam("neighbor_limit"))
-    .subquery()
-  )
-  return sa.select(aliased(RelationModel, neighbors)).order_by(neighbors.c.id.desc())
 
 
 @cache
@@ -119,7 +112,7 @@ def component_edges_query():
       .where(
         current == _FRONTIER.c.block_id,
         neighbor.is_not(None),
-        RELATION_CONTENT.in_(_CONTENTS),
+        _ALLOWED,
       )
       .order_by(RELATION_ID.desc())
       .limit(_EDGE_LIMIT)
@@ -135,26 +128,18 @@ def component_edges_query():
 
 
 @cache
-def incident_edges_query(
-  direction: GraphDirection, *, filtered: bool, excluding: bool, resume: bool = False
-):
+def incident_edges_query(direction: GraphDirection):
   """Preserve parallel edges in ascending ID order, without self-loops."""
   block = _FRONTIER.c.block_id
-  endpoints = []
-  if direction != "in":
-    endpoints.append(FROM_BLOCK == block)
-  if direction != "out":
-    endpoints.append(TO_BLOCK == block)
+  after = sa.bindparam("after_edge", type_=sa.BigInteger)
+  disabled = sa.bindparam("disabled_contents", type_=ARRAY(sa.Text))
   edges = sa.select(RELATION_ID, FROM_BLOCK, TO_BLOCK, RELATION_CONTENT).where(
-    sa.or_(*endpoints), FROM_BLOCK != TO_BLOCK
+    incident_to(block, incoming=direction != "out", outgoing=direction != "in"),
+    FROM_BLOCK != TO_BLOCK,
+    RELATION_ID > sa.func.coalesce(after, POSTGRES_INT_MIN - 1),
+    _ALLOWED,
+    RELATION_CONTENT.not_in(sa.select(sa.func.unnest(disabled))),
   )
-  if resume:
-    edges = edges.where(RELATION_ID > sa.bindparam("after_edge"))
-  if filtered:
-    edges = edges.where(RELATION_CONTENT.in_(_CONTENTS))
-  if excluding:
-    disabled = sa.bindparam("disabled_contents", expanding=True)
-    edges = edges.where(RELATION_CONTENT.not_in(disabled))
   incident = edges.order_by(RELATION_ID).limit(_EDGE_LIMIT).lateral("incident")
   return (
     sa.select(block, incident)

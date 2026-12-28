@@ -281,6 +281,15 @@ async def test_large_endpoint_scan_emits_each_edge_once_and_can_delete_it():
     ) == ((left, edge),)
     assert await graph.relations.get_outgoing_many(endpoints, to_ids=endpoints) == (edge,)
     assert await graph.relations.get_endpoint_page(endpoints, endpoint="both") == (edge,)
+    keys = tuple(map(str, endpoints))
+    assert await graph.blocks.matching_content(left.resolver, (*keys, "left")) == (left,)
+    pages = await graph.relations.get_endpoint_pages(
+      [(left.id, None)], endpoint="both", contents=(*keys, "stars"), limit=2
+    )
+    assert pages[left.id, None] == [edge]
+    assert await graph.relations.get_path_neighbors(
+      [*endpoints, 2**63], endpoint="from", contents=("stars",), limit=2
+    ) == (edge,)
     found: list[RelationModel] = []
     await graph.relations.scan_for_endpoints(
       endpoints, contents=("stars",), visit=found.append
