@@ -1,6 +1,8 @@
 from typing import Annotated
 
 from pydantic import AfterValidator
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.pool import NullPool
 
 from inkcre_core.environment import EnvironmentSettings
 
@@ -29,3 +31,7 @@ def get_migration_database_url() -> str:
   if not selected or not selected.strip():
     raise ValueError("DATABASE_URL or MIGRATION_DATABASE_URL is required")
   return selected
+
+
+def migration_engine() -> Engine:
+  return create_engine(get_migration_database_url(), poolclass=NullPool)

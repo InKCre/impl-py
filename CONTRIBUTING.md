@@ -29,7 +29,7 @@ pdm run pre-commit install
 <a id="database-migrations"></a>
 ## 修改数据库
 
-从 [创建修订、登记到隔离回归](migrations/README.md) 开始。应用升级和故障恢复见[数据库与恢复](docs/40-deployment/database-contract.md)。
+用 `pdm run db --help` 查各项命令。参阅[新增修订、登记和隔离回归](migrations/README.md)、[连接选择](migrations/README.md#选择数据库连接)和[数据库维护与恢复](docs/40-deployment/database-contract.md)。
 
 <a id="release-intent"></a>
 ## 交付行为变更

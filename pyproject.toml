@@ -152,17 +152,18 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "lint:database-ownership" = { cmd = "python scripts/check_database_boundaries.py", help = "检查数据库操作归属" }
 "lint:database-boundaries" = { help = "检查数据库访问边界", composite = ["lint:database-imports", "lint:database-ownership"] }
 "check" = { help = "运行 Core 离线检查和打包验证", composite = ["check:scope", "check:foundation", "format:check", "lint", "typecheck", "check:core-package", "test:offline"] }
+"db" = { cmd = "python scripts/database.py {args}", help = "运行数据库命令，加 --help 查看各项用途" }
 "db:revision" = { cmd = "alembic revision -m {args}", help = "创建空迁移，传入说明" }
 "db:generate" = { cmd = "alembic revision --autogenerate -m {args}", help = "从表结构差异生成迁移草稿" }
 "db:record" = { cmd = "python scripts/check_migration_history.py --record-new", help = "检查迁移链后登记新迁移，保留历史校验值" }
 "db:migrate" = { cmd = "alembic upgrade head", help = "把目标库迁移到最新版本" }
-"db:init" = { cmd = "python scripts/database.py init {args}", help = "按 --profile 初始化目标库" }
+"db:init" = { cmd = "python scripts/database.py init {args}", help = "按 --profile 迁移并初始化角色、权限和内置目录" }
 "db:provision-roles" = { cmd = "python scripts/database.py provision-roles", help = "配置数据库角色及口令" }
 "db:reconcile-builtins" = { cmd = "python scripts/database.py reconcile-builtins", help = "同步内置记录" }
-"db:seed-dev" = { cmd = "python scripts/database.py seed-dev", help = "写入开发种子数据" }
-"db:ready" = { cmd = "python scripts/database.py ready {args}", help = "检查数据库就绪状态" }
+"db:seed-dev" = { cmd = "python scripts/database.py seed-dev", help = "写入开发库的初始 Peer 数据" }
+"db:ready" = { cmd = "python scripts/database.py ready {args}", help = "只读核对数据库版本、权限和内置目录" }
 "db:reset-dev" = { cmd = "python scripts/database.py reset-dev {args}", help = "清空并重建开发数据，须确认" }
-"db:contract" = { cmd = "python scripts/database.py contract --json", help = "输出数据库合同 JSON" }
+"db:contract" = { cmd = "python scripts/database.py contract --json", help = "输出数据库合同 JSON，不连接数据库" }
 "db:schema" = { cmd = "python scripts/database.py schema --json", help = "校验并读取镜像内的表结构清单" }
 "db:manifest" = { cmd = "python scripts/database_manifest.py", help = "读取目标库的实际表清单" }
 "db:verify-postgrest" = { cmd = "python scripts/verify_postgrest_contract.py {args}", help = "验收 PostgREST 访问合同" }

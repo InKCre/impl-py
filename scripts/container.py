@@ -69,40 +69,19 @@ def _database(args: list[str]) -> int:
   return database_main(args)
 
 
-def _ready() -> int:
-  from app.database_contract.readiness import check_database_contract
-
-  result = check_database_contract()
-  print(result.reason)
-  return 0 if result.ready else 1
-
-
-COMMANDS = {
-  "web": _web,
-  "ready": _ready,
-}
-
-
-def _resolve_command(args: list[str]) -> str | None:
-  if len(args) >= 2 and args[0] == "db":
-    return "db"
-  if len(args) == 1 and args[0] in COMMANDS:
-    return args[0]
-  return None
-
-
 def main(argv: list[str] | None = None) -> int:
-  args = argv if argv is not None else sys.argv[1:]
-  if len(args) == 2 and args[0] == "_provision_extensions":
-    return _provision_extensions(Path(args[1]))
-  command = _resolve_command(args)
-  if command is None:
-    available = ", ".join([*sorted(COMMANDS), "db <command>"])
-    print(f"usage: container.py <{available}>", file=sys.stderr)
-    return 2
-  if command == "db":
-    return _database(args[1:])
-  return COMMANDS[command]()
+  match argv if argv is not None else sys.argv[1:]:
+    case ["_provision_extensions", report]:
+      return _provision_extensions(Path(report))
+    case ["web"]:
+      return _web()
+    case ["ready"]:
+      return _database(["ready"])
+    case ["db", command, *args]:
+      return _database([command, *args])
+    case _:
+      print("usage: container.py <ready, web, db <command>>", file=sys.stderr)
+      return 2
 
 
 if __name__ == "__main__":

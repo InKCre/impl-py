@@ -42,3 +42,16 @@ def database_connection(
     observe_direct_connection(connection),
   ):
     yield connection
+
+
+type DatabaseTarget = str | psycopg.Cursor | None
+
+
+@contextmanager
+def database_cursor(target: DatabaseTarget) -> Generator[psycopg.Cursor, None, None]:
+  """Setup commands borrow a cursor in a batch, or own a short transaction alone."""
+  if isinstance(target, psycopg.Cursor):
+    yield target
+  else:
+    with database_connection(target) as connection, connection.cursor() as cursor:
+      yield cursor

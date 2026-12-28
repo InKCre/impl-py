@@ -6,7 +6,7 @@ import json
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from .connection import database_connection
+from .connection import DatabaseTarget, database_cursor
 from .constants import (
   APPLICATION_TABLES,
   CONTRACT_REVISION,
@@ -61,13 +61,13 @@ BUILTIN_CATALOGS = (
 
 def configure_environment(
   environment: str,
-  database_url: str | None = None,
+  database_url: DatabaseTarget = None,
 ) -> None:
   """Set an immutable database environment identity after migration."""
   if environment not in DATABASE_ENVIRONMENTS:
     raise ValueError(f"unsupported database environment: {environment}")
 
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     cursor.execute(
       sql.SQL(
         "SELECT environment FROM {}.contract_state WHERE singleton FOR UPDATE"
@@ -92,9 +92,9 @@ def configure_environment(
     )
 
 
-def reconcile_builtins(database_url: str | None = None) -> None:
+def reconcile_builtins(database_url: DatabaseTarget = None) -> None:
   """Upsert artifact-owned catalogs without starting any runtime service."""
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     for catalog in BUILTIN_CATALOGS:
       cursor.executemany(
         catalog.upsert,
@@ -120,9 +120,9 @@ DEVELOPMENT_PEER_LABELS = ["development", "canonical-seed"]
 DEVELOPMENT_PEER_CREATED = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
 
 
-def seed_development(database_url: str | None = None) -> None:
+def seed_development(database_url: DatabaseTarget = None) -> None:
   """Upsert the minimum stable development/E2E Peer baseline."""
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     _require_development(cursor)
     cursor.execute(
       sql.SQL(
@@ -150,9 +150,9 @@ def seed_development(database_url: str | None = None) -> None:
     )
 
 
-def truncate_development(database_url: str | None = None) -> None:
+def truncate_development(database_url: DatabaseTarget = None) -> None:
   """Delete application rows only after proving the database is development."""
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     _require_development(cursor)
     relations = sql.SQL(", ").join(
       sql.Identifier(PROTOCOL_SCHEMA, table_name) for table_name in APPLICATION_TABLES
@@ -161,10 +161,10 @@ def truncate_development(database_url: str | None = None) -> None:
 
 
 def development_baseline_fingerprint(
-  database_url: str | None = None,
+  database_url: DatabaseTarget = None,
 ) -> str:
   """Return a value-safe fingerprint of deterministic baseline records."""
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     _require_development(cursor)
     document: dict[str, object] = {}
     for catalog in BUILTIN_CATALOGS:

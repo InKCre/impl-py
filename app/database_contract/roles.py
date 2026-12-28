@@ -4,7 +4,7 @@ from typing import LiteralString
 
 from psycopg import Connection, Cursor, sql
 
-from .connection import database_connection
+from .connection import DatabaseTarget, database_cursor
 from .constants import (
   ANONYMOUS_ROLE,
   AUTHENTICATED_ROLE,
@@ -221,10 +221,10 @@ def _reconcile_default_privileges(cursor, owner_role: str) -> None:
 
 def provision_roles(
   secrets: RoleSecrets,
-  database_url: str | None = None,
+  database_url: DatabaseTarget = None,
 ) -> None:
   """Converge fixed principals and database-local privileges."""
-  with database_connection(database_url) as connection, connection.cursor() as cursor:
+  with database_cursor(database_url) as cursor:
     _reconcile_roles(cursor, secrets)
     cursor.execute(
       sql.SQL("SELECT owner_role FROM {}.contract_state WHERE singleton").format(

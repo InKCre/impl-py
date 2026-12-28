@@ -58,7 +58,7 @@ case "${1:-}" in
     ;;
   inspect)
     docker run --rm --entrypoint python "$IMAGE_TAG" -c \
-      "from pathlib import Path; required=('app','libs','utils','migrations/versions','alembic.ini','scripts/container.py','run.py','scripts/database.py','scripts/verify_postgrest_contract.py'); missing=[p for p in required if not Path(p).exists()]; assert not missing, missing; assert not Path('extensions').exists(); import os,pip,site; assert all(os.access(p,os.W_OK) for p in site.getsitepackages())"
+      "from pathlib import Path; required=('app','libs','utils','migrations/versions','alembic.ini','pyproject.toml','scripts/container.py','run.py','scripts/database.py','scripts/verify_postgrest_contract.py'); missing=[p for p in required if not Path(p).exists()]; assert not missing, missing; assert not Path('extensions').exists(); import os,pip,site; assert all(os.access(p,os.W_OK) for p in site.getsitepackages())"
     ;;
   initialize)
     for name in CORE_DATABASE_PASSWORD MIGRATION_DATABASE_URL POSTGREST_DATABASE_PASSWORD; do require_env "$name"; done
@@ -107,6 +107,18 @@ case "${1:-}" in
         "$IMAGE_TAG" -c "from app.database_contract.catalog import development_baseline_fingerprint as f; print(f())"
     }
     baseline="$(fingerprint)"
+    # Invalid credentials must fail without clearing the current development data.
+    if rejected="$(docker run --rm --network host --env CORE_DATABASE_PASSWORD=short \
+      --env MIGRATION_DATABASE_URL --env POSTGREST_DATABASE_PASSWORD "$IMAGE_TAG" \
+      python scripts/container.py db reset-dev --confirm reset-development-data 2>&1)"; then
+      echo "Unexpected reset with invalid role credentials" >&2
+      exit 1
+    fi
+    [[ "$rejected" == *CORE_DATABASE_PASSWORD* ]] || {
+      echo "Reset failed for an unexpected reason" >&2
+      exit 1
+    }
+    test "$(fingerprint)" = "$baseline"
     for _ in 1 2; do
       docker run --rm --network host --env CORE_DATABASE_PASSWORD \
         --env MIGRATION_DATABASE_URL --env POSTGREST_DATABASE_PASSWORD "$IMAGE_TAG" \

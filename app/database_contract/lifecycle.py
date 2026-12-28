@@ -1,4 +1,11 @@
+from collections.abc import Callable
 import os
+from typing import Literal
+
+from psycopg import Connection
+
+from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
+from migrations.settings import migration_engine
 
 from .catalog import (
   configure_environment,
@@ -18,6 +25,33 @@ from .constants import (
 from .migration import get_repository_heads, migrate
 from .protocol import protocol_document
 from .roles import RoleSecrets, provision_roles
+from .schema_artifact import read_schema_manifest
+
+
+PROFILES = ("runtime", "development")
+
+
+def _apply(
+  mode: Literal["runtime", "development", "reset"],
+  environment: str,
+  secrets: RoleSecrets | None,
+) -> None:
+  """Keep migrations, roles, built-ins and development data in one transaction."""
+  credentials = secrets or RoleSecrets.from_environment()
+  with migration_engine().begin() as connection:
+    driver = connection.connection.driver_connection
+    if not isinstance(driver, Connection):
+      raise TypeError("database setup requires psycopg")
+    with observe_direct_connection(driver), driver.cursor() as cursor:
+      if mode == "reset":
+        truncate_development(cursor)
+      migrate(connection)
+      if mode != "reset":
+        configure_environment(environment, cursor)
+      provision_roles(credentials, cursor)
+      reconcile_builtins(cursor)
+      if mode != "runtime":
+        seed_development(cursor)
 
 
 def initialize(
@@ -26,21 +60,13 @@ def initialize(
   environment: str | None = None,
   secrets: RoleSecrets | None = None,
 ) -> None:
-  """Run the sole supported initialization order."""
-  if profile not in {"runtime", "development"}:
+  if profile == "runtime":
+    selected = environment or os.getenv("INKCRE_DATABASE_ENVIRONMENT", "runtime")
+    _apply("runtime", selected, secrets)
+  elif profile == "development":
+    _apply("development", "development", secrets)
+  else:
     raise ValueError(f"unsupported initialization profile: {profile}")
-  selected_environment = (
-    "development"
-    if profile == "development"
-    else environment or os.getenv("INKCRE_DATABASE_ENVIRONMENT", "runtime")
-  )
-
-  migrate()
-  configure_environment(selected_environment)
-  provision_roles(secrets or RoleSecrets.from_environment())
-  reconcile_builtins()
-  if profile == "development":
-    seed_development()
 
 
 def reset_development(
@@ -48,15 +74,9 @@ def reset_development(
   *,
   secrets: RoleSecrets | None = None,
 ) -> None:
-  """Restore the deterministic development baseline after a double guard."""
   if confirmation != RESET_CONFIRMATION:
     raise ValueError(f"confirmation must be exactly {RESET_CONFIRMATION}")
-
-  truncate_development()
-  migrate()
-  provision_roles(secrets or RoleSecrets.from_environment())
-  reconcile_builtins()
-  seed_development()
+  _apply("reset", "development", secrets)
 
 
 def contract_document() -> dict[str, object]:
@@ -77,17 +97,20 @@ def contract_document() -> dict[str, object]:
       "audience": JWT_AUDIENCE,
       "required_claims": ["role", "iss", "aud", "iat", "exp"],
     },
-    "profiles": ["runtime", "development"],
+    "profiles": list(PROFILES),
     "protocol": protocol_document(),
-    "commands": [
-      "init",
-      "migrate",
-      "provision-roles",
-      "reconcile-builtins",
-      "seed-dev",
-      "ready",
-      "reset-dev",
-      "contract",
-      "schema",
-    ],
+    "commands": list(COMMANDS),
   }
+
+
+OPERATIONS: dict[str, Callable[[], None]] = {
+  "migrate": migrate,
+  "provision-roles": lambda: provision_roles(RoleSecrets.from_environment()),
+  "reconcile-builtins": reconcile_builtins,
+  "seed-dev": seed_development,
+}
+DOCUMENTS: dict[str, Callable[[], dict[str, object]]] = {
+  "contract": contract_document,
+  "schema": read_schema_manifest,
+}
+COMMANDS = ("init", *OPERATIONS, "ready", "reset-dev", *DOCUMENTS)

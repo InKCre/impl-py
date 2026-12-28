@@ -1,75 +1,37 @@
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
+from sqlalchemy import Connection
+
 from migrations.metadata import get_target_metadata, include_protocol_object
-from migrations.settings import get_migration_database_url
+from migrations.settings import get_migration_database_url, migration_engine
 
 
 config = context.config
-
-if config.config_file_name is not None:
+existing = config.attributes.get("connection")
+if config.config_file_name is not None and existing is None:
   fileConfig(config.config_file_name)
 
-target_metadata = get_target_metadata()
 
-
-def run_migrations_offline() -> None:
-  """Run migrations in 'offline' mode.
-
-  This configures the context with just a URL
-  and not an Engine, though an Engine is acceptable
-  here as well.  By skipping the Engine creation
-  we don't even need a DBAPI to be available.
-
-  Calls to context.execute() here emit the given string to the
-  script output.
-
-  """
-  url = get_migration_database_url()
+def run_migrations(connection: Connection | None = None) -> None:
+  """Respect the caller's transaction when invoked as part of database setup."""
   context.configure(
-    url=url,
-    target_metadata=target_metadata,
+    connection=connection,
+    url=get_migration_database_url() if connection is None else None,
+    target_metadata=get_target_metadata(),
     include_object=include_protocol_object,
     include_schemas=True,
-    literal_binds=True,
-    dialect_opts={"paramstyle": "named"},
+    literal_binds=connection is None,
+    dialect_opts={"paramstyle": "named"} if connection is None else None,
   )
-
   with context.begin_transaction():
     context.run_migrations()
 
 
-def run_migrations_online() -> None:
-  """Run migrations in 'online' mode.
-
-  In this scenario we need to create an Engine
-  and associate a connection with the context.
-
-  """
-  connectable = engine_from_config(
-    {
-      "sqlalchemy.url": get_migration_database_url(),
-    },
-    prefix="sqlalchemy.",
-    poolclass=pool.NullPool,
-  )
-
-  with connectable.connect() as connection:
-    context.configure(
-      connection=connection,
-      target_metadata=target_metadata,
-      include_object=include_protocol_object,
-      include_schemas=True,
-    )
-
-    with context.begin_transaction():
-      context.run_migrations()
-
-
 if context.is_offline_mode():
-  run_migrations_offline()
+  run_migrations()
+elif existing is not None:
+  run_migrations(existing)
 else:
-  run_migrations_online()
+  with migration_engine().connect() as connection:
+    run_migrations(connection)

@@ -26,3 +26,17 @@ pdm run test:database --isolated tests/migrations
 Core 和 Alembic 都默认读取当前目录的 `.env`。指定 `INKCRE_ENV_FILE` 可切换文件，设为空字符串可禁用文件。进程变量优先于文件中的**同名变量**。Core 使用 `DATABASE_URL`。迁移、初始化和数据库维护命令优先使用 `MIGRATION_DATABASE_URL`，未提供时才使用 `DATABASE_URL`。
 
 如果只临时导出 `DATABASE_URL`，所选文件中的迁移地址仍会生效。切换工作树前请核对两个地址对应的主机和库名。要只用当前终端的设置，先明确配置所需连接，再运行 `INKCRE_ENV_FILE='' pdm run db:ready`。此命令只检查就绪情况。导出数据库清单和清理预览基线的工具只接受进程中的 `DATABASE_URL`。
+
+## 初始化与开发库重置
+
+用 `pdm run db --help` 查看命令，`pdm run db init --help` 查看参数。容器中使用 `python scripts/container.py db --help`。只读检查用 `pdm run db ready --profile development --json`。检查运行库时换成 `runtime`。
+
+初始化和重置需要进程变量 `CORE_DATABASE_PASSWORD` 和 `POSTGREST_DATABASE_PASSWORD`，每项至少 32 字节。命令会设置**整个 PostgreSQL 集群**中的登录角色口令。使用独占的开发实例，另建数据库仍会共用角色。重置还要显式确认，并检查目标库已标记为 `development`。成功的重置会清空业务数据。
+
+当前修订在同一事务中完成迁移、角色授权、内置目录和开发样本写入。重置也在该事务中清空原数据。编写新修订时保留[外部事务](https://alembic.sqlalchemy.org/en/latest/cookbook.html#sharing-a-connection-across-one-or-more-programmatic-migration-commands)，避免在修订里自行提交。需要在事务外执行的 DDL 必须单独设计和验收。
+
+## 复现早期分支升级
+
+仅在**新建的空测试库**准备 2026 年 8 月的分支样本时，先用 `pdm run alembic upgrade b8c1d2e3f4a5` 建好扩展分支，再升级到要复现的 `c0d1e2f3a4b5`、`77cd53ad8080` 或 `1e4c7a9b2d5f`。这时应有两个终点，继续升级到 `head` 后合并。
+
+单独停在上述三个修订之一时，`clients` 已改名为 `peers`，另一分支的外键还要引用旧表名。主线在[合并修订](versions/3f7a9c2d5e1b_merge_extension_registry_feature_retrieval.py)才同时接纳两条分支。普通空库直接升级到 `head`。已有数据的异常库请保留原件并在副本中核实实际版本和数据，勿直接改表名或跳过修订。
