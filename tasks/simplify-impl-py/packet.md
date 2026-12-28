@@ -1,51 +1,57 @@
 # 简化 Python 实现
 
-[草稿 PR #314](https://github.com/InKCre/impl-py/pull/314) 在 `feat/simplify-impl-py-2` 继续。2026-12-26 核对至 `25fecd65`。本轮只改 impl-py，未合入主线，未发布或操作生产。合入需要单独授权。
+[草稿 PR #314](https://github.com/InKCre/impl-py/pull/314) 在 `feat/simplify-impl-py-2` 继续。2026-12-28 核对至 `544bbb2f`。相对主线 `a97a8fad`，整仓 Python **净减 6,939 行（5.20%）和 447 个分支（5.38%）**。整体减半的目标尚未达到。合入主线需要单独授权。
 
-## 目标与边界
+## 先看什么
 
-保留产品功能、存量数据、扩展热启停和独立分发。先问[谁依赖这项行为，删掉后什么错误会漏过](../../docs/30-unit-tdd/business-pipeline-and-authority.md#从现象追到业务操作)。同一事实由一处声明，输入在接收处校验，写入和并发控制留在拥有数据的一层。局部争取缩至原来的 1/2 到 1/4，同时报告整仓变化。迁移或产品语义变更先单独说明。
+保留产品能力、存量数据、扩展热启停和独立分发。按[业务操作与事务边界](../../docs/30-unit-tdd/business-pipeline-and-authority.md)查谁拥有输入、写入、取消和最终结果。历史取舍见[接手时](https://github.com/InKCre/impl-py/blob/9d67e35191c9e747adff6d71d4e2d59a4acfc0a1/tasks/simplify-impl-py/packet.md)和[上一版草稿](https://github.com/InKCre/impl-py/blob/801e8b1fb62f6c0f6b569966412f5cc1c20e63f7/tasks/simplify-impl-py/packet.md)。#306 的收益不计入本次变化。
 
-[接手前的取舍](https://github.com/InKCre/impl-py/blob/9d67e35191c9e747adff6d71d4e2d59a4acfc0a1/tasks/simplify-impl-py/packet.md)和[上一轮的对照实验](https://github.com/InKCre/impl-py/blob/1a0f187381ac03a8a0286f22d3f46f718921cb4c/tasks/simplify-impl-py/packet.md)分别记录了配置回调、数据访问、类型、任务、Agent、账单、扩展兼容与检索验收的依据。已合入 #306 的收益没有重复计入 #314。
+| 入口 | 审查重点 |
+| --- | --- |
+| [宿主与扩展](../../docs/40-deployment/first-party-extension-distribution.md) | 配置模型只声明一次。PATCH 在锁内合并，手动改凭据保留已有账号。停用后仍能按已审查的版本读旧资料。冷启动隔离不同发行来源的失败。 |
+| [Agent](../../inkcre_core/business/agent/thread.py) 与 [任务](../../tests/test_job_contracts.py) | 业务回调只接收已提交的步骤。无监听、事件构造失败、模型吞掉取消时都能停止。用模拟模型压缩长会话，在首段取消后，27 次请求降至 1 次。 |
+| [图与检索](../../inkcre_core/persistence/info_base/repository.py) | 读取关联证据时共用快照，批量 ID 使用有界的参数数量。保留检索分页、重复边、历史缺端点和跨 Peer 兼容。 |
+| [邮件](../../docs/30-unit-tdd/mail-extension.md) | 只在来源拥有的邮箱范围使用 EMAILID。进度与增量一起提交。收信和修改阅读方式按 List-ID 协调。切换 1,000 封合成邮件的阅读方式时，SQL 执行从 106 次降到 9 次，正文和归档顺序相同。 |
+| [账单](../../extensions/accounting/bills.py) | 预览和生成复用凭证归属判断。12,000 组合成样本和 28 组实库快照对照金额、凭证和证据。空账簿复核 7,200 行时，Python 峰值分配约从 33 MiB 降到 10 MiB。 |
+| [开发环境](../../docs/40-deployment/development-environment.md) | 回归使用一次性数据库，联调保留数据。修改已有环境前核对 Docker 主机和实例。迁移、授权、内置目录与样本在同一事务中初始化。 |
 
 ## 规模与基线
 
-| Python 范围 | 当前主线 `a25a11b3` | 草稿 `25fecd65` | 相对主线 | 本轮净变化 | 接手后净变化 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 运行代码 | 68,216 / 5,694 | 67,228 / 5,604 | −988 / −90 | −135 / −17 | −673 / −79 |
-| 测试 | 43,645 / 1,194 | 42,759 / 1,089 | −886 / −105 | −656 / −20 | −4,524 / −181 |
-| 其他 | 16,982 / 1,161 | 17,006 / 1,162 | +24 / +1 | 0 / 0 | +2 / 0 |
-| **合计** | **128,843 / 8,049** | **126,993 / 7,855** | **−1,850 / −194** | **−791 / −37** | **−5,195 / −260** |
+| Python 范围 | 主线 `a97a8fad` | 草稿 `544bbb2f` | 净变化 |
+| --- | ---: | ---: | ---: |
+| 运行代码 | 70,379 / 5,886 | 67,012 / 5,577 | −3,367 / −309 |
+| 测试 | 46,004 / 1,262 | 43,121 / 1,133 | −2,883 / −129 |
+| 其他 | 17,032 / 1,163 | 16,343 / 1,154 | −689 / −9 |
+| **合计** | **133,415 / 8,311** | **126,476 / 7,864** | **−6,939 / −447** |
 
-每格为物理行 / 分支。后两列按 PR 相对各自主线的净差计算，剔除同步带来的变化。`1a0f1873` 复核前、`9d67e351` 接手时均以 `c9aa0a8d` 为基准，整仓净差分别为 −1,059 / −157、+3,345 / +66。
+每格为物理行 / 分支。对 `git archive <rev> -- '*.py'` 中所有 Python 文件计数，含空行、注释和迁移。路径含 `tests` 目录的归测试，其余 `app`、`inkcre_core`、`extensions`、`run.py` 归运行代码。按 AST 计 `If`、`IfExp`、`For`、`AsyncFor`、`While`、`ExceptHandler` 和 `match_case`。整仓推导式循环减 96、布尔表达式增 25，运行代码分别减 42、39。
 
-对 `git archive <rev> -- '*.py'` 中的全部 Python 文件计数，含空行、注释和迁移。路径中含 `tests` 目录的文件归测试，其余 `app`、`inkcre_core`、`extensions`、`run.py` 归运行代码。按 AST 计 `If`、`IfExp`、`For`、`AsyncFor`、`While`、`ExceptHandler` 和 `match_case`。另计推导式循环和布尔表达式，整仓分别增 21、54，运行代码分别减 15、9。
-
-整仓行数减少 1.44%，分支减少 2.41%。显式 `Any` 引用从 410 降到 340，`cast` 调用从 236 降到 127。运行代码另开 Ruff `ANN401`、`PLR0912`，提示分别从 39、35 处降至 26、29 处。仓库默认规则未变。[会话树](../../inkcre_core/business/agent/session.py)整个文件 250 → 206 行，52 → 26 个分支。[工具输出](../../inkcre_core/business/agent/truncation.py)中存储模型字段之后、`truncate_tool_result` 之前的序列化与分页逻辑，含辅助函数，126 → 60 行，18 → 10 个分支。
+接手时 `9d67e351` 相对当时主线 `c9aa0a8d` 净增 3,345 行和 66 个分支。按各自主线的净差计算，接手以来减少 10,284 行和 513 个分支。[会话树](../../inkcre_core/business/agent/session.py)整个文件从 250 行、52 个分支降到 197 行、26 个分支。整仓显式 `Any` 从 406 降至 247，`cast` 调用从 234 降至 87。对运行代码另开 Ruff `--ignore-noqa --select ANN401,PLR0912`，提示分别从 39、38 处降至 19、28 处。
 
 ## 测试为何留下
 
-按 `tests/` 和 `cli/tests/` 下的 `test_*` 函数和方法统计，复核前净增 90 个，按路径和名称拆开是 138 个新增、48 个消失。逐项追查两侧的业务责任后，当前为 116 个新增、52 个消失，净增 **64** 个。主线同期新增 4 个，已经同步保留。实际主线 716 个、草稿 780 个。部署目录另有 4 个未变。
+`tests/` 和 `cli/tests/` 中的 `test_*` 函数与方法按路径和名称配对。原先净增的 90 个由 138 个新增名称、48 个消失名称构成。逐项复核后，当前主线 778 个、草稿 829 个，137 个新增、86 个消失，净增 **51** 个。移动和改名也会影响两侧数字。
 
-展开参数化并计入部署与独立 CLI，复核前净增 122 项，当前净增 75 项。草稿 1,279 项，主线 1,204 项。离线少 23 项，数据库多 97 项，显式验收不变，CLI 多 1 项。数据库组中 294 项沿用同名入口，30 项由离线转为检查真实视频图，另有 74 项以新名称出现、7 项旧名称消失。改名和移动也会影响分组。
+| 常规收集项 | 主线 | 草稿 | 变化 |
+| --- | ---: | ---: | ---: |
+| 离线 | 942 | 915 | −27 |
+| 数据库 | 319 | 423 | +104 |
+| 显式验收 | 16 | 13 | −3 |
+| 独立 CLI | 28 | 29 | +1 |
+| **合计** | **1,305** | **1,380** | **+75** |
 
-- 删除没有消费者的来源实例缓存及其对象身份断言。异步观察者已经退出合同，两类旧调用只作一次性回放。合并同一次工具分页、反馈和中断的重复准备。字幕格式由解析器测试覆盖，外链优先级随实际入库和更新一起验证。
-- 覆盖重合时，临时引入具体错误再看谁能发现。丢失委托请求中的“未指定仓库”、把 UID 当文本匹配、取消后再次调用模型、把 PATCH 缺省标记当作用户输入，均有独立的失败用例。大批量查询另用 7 万多个 ID 复现参数超限。没有把一次性的对照程序加入常驻测试。
-- 保留跨事务写入、并发、撤销与恢复的集成测试。只在[可独占丢弃的数据库](../../docs/40-deployment/development-environment.md)运行，`empty_graph` 会清空图、任务和关联数据。
+按 `pytest --collect-only` 展开参数，包含部署目录的 4 项，CLI 用 unittest 收集。单独指定文件才运行的[全年账务验收](../../tests/extensions/accounting/annual.py)另计。23 个同名离线项和 4 个邮件验收项转入数据库组。额外的 IMAP 验收核对重建邮箱后旧 UID 不能补取内容或改标记。
 
-## 业务结果
+- 合并重复的准备与断言，移除来源对象身份和已退出的异步监听器合同。临时注入错误，核对取消后多调用模型、歧义 UID 被误删、委托遗漏字段等后果能否被单独发现。
+- 保留并发、回滚、重试和真实图写入。乱序检查发现无关记录可耗尽词法索引额度。使用[独占库夹具](../../docs/40-deployment/development-environment.md#编写数据库测试)隔离跨事务用例，不依赖上一次运行的清理结果。
 
-| 入口 | 观察与证据 |
-| --- | --- |
-| [任务](../../tests/test_job_contracts.py)与[Agent](../../tests/test_agent_query.py) | 直调和调度共用一次执行。调用者取消不会把已完成的任务留在运行中。只从持久化完成的工具批次提取业务结果，调试观察者无需再接收一份工具输入。 |
-| [来源](../../.changes/source-instance.fixed.md)与[邮件](../../tests/extensions/mail/test_mail_headers.py) | 每次按当前注册类创建来源，跨任务进度写入来源状态。普通用户链接不能让其他账号的 EMAILID 命中。按[身份规则](../knowledge-lifecycle-capabilities/decisions/D261-D270.md)核对唯一性后再复用。精确 UID 冲突保留原记录和该邮箱进度，其他邮箱继续，上游纠正后可重试。没有改写历史邮件。 |
-| [图查询](../../inkcre_core/persistence/info_base/repository.py)与 [Memos](../../extensions/memos/family/graph.py) | 小集合保留 IN 和有序加锁，大集合用一个数组参数。1,202 条评论和 1,202 个附件的删除计划与顺序相同，SELECT 从 18 次降到 11 次。 |
-| [整理](../../inkcre_core/business/organization/supersession.py)与[媒体](../../tests/organization/integration/test_media_outcomes.py) | 一次拓扑分析处理版本和环。四节点图共 131,072 组对照一致。批次统计从逐项诊断生成，600 批结果和 1,812 条暂缓记录一致。摘要在原件和关联正文变化时都阻止过期发布。 |
-| [RSS](../../extensions/rss/enrichment.py) | 保留全文缺口预查。100 篇文章有 10 篇待补时，删掉预查虽少一次 SELECT，正文读取会从 100 增至 199 行。重试继续保留已成功的文章。 |
-| [MCP](../../app/business/sink/pagination.py)与[协议](../../tests/test_http_contract.py) | 解码游标时确定整数或字符串，2,042 项对照一致，含两份 Schema、输出、错误与游标。主线与草稿均有相同的 93 个 HTTP 操作。普通关系使用 `from_block_id`、`to_block_id`，旧写入名仍可用，Peer 语义检索 v1 保留原响应名。 |
+## 升级与回退
 
-## 交付界限
+1. 先升级到提供 Python Host SDK **0.3.23** 的 Core，再安装依赖新接口的扩展。12 个新包中只有 Google Drive 仍声明支持主线的 0.3.22。回退时先恢复兼容的扩展包。扩展 Runtime 仍为 0.2.0。
+2. 94 个 Core HTTP 路由和方法组合保留。普通关系响应、Python SDK 和 Agent 图工具统一使用 `from_block_id`、`to_block_id`。关系和图写入仍接受旧名，Peer 语义检索 v1 保留旧响应。已有客户端需核对[字段变化](../../.changes/relation-fields.changed.md)。
+3. 自定义扩展应核对[配置更新](../../.changes/extension-config.changed.md)、[来源状态](../../.changes/source-instance.fixed.md)和[同步事件通知](../../.changes/agent-async-listeners.removed.md)。未验收仓外私有扩展。
+4. 相对当前主线没有改动已接纳的迁移或表结构。25 个历史主线终点的升级通过。三个合并前的内部修订单独升级会失败，主线可复现。准备相关样本前先读[早期分支复现步骤](../../migrations/README.md#复现早期分支升级)。
 
-相对 `a25a11b3` 没有数据库结构或迁移变化。先升级 Python Host SDK 至 0.3.22，再安装依赖它的扩展，回退时先恢复配套旧包。12 个新包中只有 Google Drive 仍支持 0.3.21。扩展 Runtime 仍锁定 0.2.0。升级前核对[配置写入和热恢复](../../docs/40-deployment/first-party-extension-distribution.md)、[Agent 同步事件](../../.changes/agent-async-listeners.removed.md)、[Sink 身份](../../.changes/sink-runtime-identity.changed.md)和[Resolver 能力](../../.changes/resolver-placeholders.removed.md)。
+## 验证
 
-本机独占 PostgreSQL 17 从空库初始化并启用账单批量测量，397 项通过，另有一项仅支持 Linux TCP_INFO。邮件套件含 Dovecot 2.4.5 共 100 项通过。模型输出用合成样例验收。未验证仓外自定义插件、真实个人账号或付费模型。当前候选的仓库检查、打包和 PR 预览结果见 [#314 的验证记录](https://github.com/InKCre/impl-py/pull/314)。
+本机 `pdm run check`、`check:cli`、`check:extension-wheels`、宿主兼容、发布意图和迁移历史检查通过。提供本地测试服务后，离线 914 项、独占 PostgreSQL 17 开启账单测量 422 项通过，各跳过一项 Linux TCP_INFO。邮件含本机 Dovecot 共 124 项通过。模型使用合成样本，未操作生产、真实个人账号或付费模型。最新远端结果见 [PR 检查](https://github.com/InKCre/impl-py/pull/314/checks)。
