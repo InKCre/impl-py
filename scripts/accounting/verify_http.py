@@ -1,18 +1,15 @@
 """Verify the accounting contract on a disposable, explicitly enabled local Peer."""
 
 import argparse
-from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
-from datetime import date
 from fractions import Fraction
 import gzip
 from io import BytesIO
 import os
 from pathlib import Path
 import random
-import re
 import sys
 from time import monotonic, sleep
 
@@ -20,7 +17,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from inkcre_core.auth import create_peer_jwt
-from scripts.accounting.gnucash_totals import summarize
+from scripts.accounting.gnucash_totals import MAX_XML, summarize
 
 PREFIX = "/accounting"
 
@@ -126,15 +123,11 @@ def sample_checks(peer, folder):
   selected = None
   for path in sorted(folder.glob("*.gnucash")):
     raw = path.read_bytes()
-    xml = gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw
-    dates = {
-      stamp[:7] for stamp in re.findall(rb"<ts:date>([0-9]{4}-[0-9]{2}-[0-9]{2})", xml)
-    }
-    cutoffs = []
-    for month in sorted(dates):
-      year, number = map(int, month.split(b"-"))
-      cutoffs.append(date(year, number, monthrange(year, number)[1]))
-    oracle = summarize(BytesIO(xml), cutoffs, 128 * 1024 * 1024)
+    xml = raw
+    if raw.startswith(b"\x1f\x8b"):
+      with gzip.GzipFile(fileobj=BytesIO(raw)) as stream:
+        xml = stream.read(MAX_XML + 1)
+    oracle = summarize(BytesIO(xml), None)
     preview = peer.upload(raw, name=path.stem)
     first = peer.commit(preview)
     book = first["book_id"]
@@ -543,7 +536,8 @@ def attacks(peer, raw: bytes):
   payload = (
     b'<!DOCTYPE gnc-v2 [<!ENTITY a "abc"><!ENTITY b "&a;&a;&a;">]><gnc-v2>&b;</gnc-v2>'
   )
-  assert peer.upload(payload, status="failed")["issues"][0]["field"] == "file"
+  for invalid in (payload, b'<?xml version="1.0" encoding="UNKNOWN"?><gnc-v2/>'):
+    assert peer.upload(invalid, status="failed")["issues"][0]["field"] == "file"
   stream = BytesIO()
   with gzip.GzipFile(fileobj=stream, mode="wb") as payload:
     payload.write(b"<gnc-v2>")
@@ -559,7 +553,7 @@ def attacks(peer, raw: bytes):
     item["message"] == "posted source GUID has changed" for item in conflict["issues"]
   )
   assert peer.commit(conflict, status="failed")["issues"]
-  print("DTD 与超大 gzip 拒绝，缺失引用与已记账 GUID 内容冲突均回滚")
+  print("DTD、未知编码与超大 gzip 拒绝，缺失引用与已记账 GUID 内容冲突均回滚")
 
 
 def cash_classification(peer):

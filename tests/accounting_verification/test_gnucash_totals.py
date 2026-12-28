@@ -51,7 +51,8 @@ def _book() -> bytes:
 
 
 def test_exact_snapshots_for_plain_and_gzip(tmp_path, monkeypatch, capsys):
-  xml = _book()
+  # Expat can defer input following a large token until the parser closes.
+  xml = b"<!--" + b"x" * (192 * 1024) + b"-->" + _book()
   arguments = ["--as-of", "2026-01-31", "--as-of", "2026-02-28"]
   plain = tmp_path / "plain"
   compressed = tmp_path / "compressed"

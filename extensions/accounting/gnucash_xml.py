@@ -1,17 +1,17 @@
 """Read GnuCash v2 records without retaining the XML tree."""
 
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from fractions import Fraction
 import gzip
 from io import BytesIO
 import re
-from xml.etree.ElementTree import Element, ParseError
+from xml.etree.ElementTree import Element, ParseError, TreeBuilder
 import zlib
 
-from defusedxml.common import DefusedXmlException  # pyrefly: ignore [untyped-import]
-from defusedxml.ElementTree import iterparse  # pyrefly: ignore [untyped-import]
+from defusedxml.ElementTree import XMLParser  # pyrefly: ignore [untyped-import]
 
 from .domain import exact, issue
 from .graph import Data
@@ -28,9 +28,9 @@ def tag(group: str, key: str) -> str:
 
 
 def text(xml: Element, namespace: str, name: str, default: str | None = None) -> str:
-  result = xml.findtext(tag(namespace, name))
-  if result is not None and result.strip():
-    return result.strip()
+  result = (xml.findtext(tag(namespace, name)) or "").strip()
+  if result:
+    return result
   if default is not None:
     return default
   raise ValueError(f"missing {namespace}:{name}")
@@ -69,21 +69,13 @@ def slots(xml: Element, namespace: str) -> Data:
 
 
 ACCOUNT_TYPES = {
-  "ROOT": "equity",
-  "BANK": "asset",
-  "CASH": "asset",
-  "ASSET": "asset",
-  "STOCK": "asset",
-  "MUTUAL": "asset",
-  "RECEIVABLE": "asset",
-  "CREDIT": "liability",
-  "LIABILITY": "liability",
-  "PAYABLE": "liability",
-  "EQUITY": "equity",
+  **dict.fromkeys(
+    ("BANK", "CASH", "ASSET", "STOCK", "MUTUAL", "RECEIVABLE", "CURRENCY"), "asset"
+  ),
+  **dict.fromkeys(("CREDIT", "LIABILITY", "PAYABLE"), "liability"),
+  **dict.fromkeys(("ROOT", "EQUITY", "TRADING"), "equity"),
   "INCOME": "income",
   "EXPENSE": "expense",
-  "CURRENCY": "asset",
-  "TRADING": "equity",
 }
 
 
@@ -100,22 +92,10 @@ class Parsed:
   issues: list[Data] = field(default_factory=list)
 
 
-class LimitedStream:
-  def __init__(self, stream):
-    self.stream = stream
-    self.left = MAX_XML
-
-  def read(self, size=-1) -> bytes:
-    data = self.stream.read(self.left + 1 if size < 0 else min(size, self.left + 1))
-    self.left -= len(data)
-    if self.left < 0:
-      raise ValueError("decompressed XML exceeds the size limit")
-    return data
-
-
 def read_account(xml: Element) -> Data:
   kind = text(xml, "act", "type")
-  if kind not in ACCOUNT_TYPES:
+  category = ACCOUNT_TYPES.get(kind)
+  if category is None:
     raise ValueError(f"unsupported account type {kind}")
   flags = slots(xml, "act")
   unit = xml.find(tag("act", "commodity"))
@@ -132,7 +112,7 @@ def read_account(xml: Element) -> Data:
     "name": text(xml, "act", "name"),
     "source_code": text(xml, "act", "code", ""),
     "kind": kind,
-    "category": ACCOUNT_TYPES[kind],
+    "category": category,
     "postable": str(flags.get("placeholder", "")).lower() not in {"1", "true", "yes"}
     and kind != "ROOT",
     "cash": kind in {"CASH", "BANK"},
@@ -149,9 +129,7 @@ def read_account(xml: Element) -> Data:
 def read_transaction(xml: Element) -> Data:
   flags = slots(xml, "trn")
   lines = []
-  for split in child(xml, "trn", "splits"):
-    if split.tag != tag("trn", "split"):
-      continue
+  for split in child(xml, "trn", "splits").findall(tag("trn", "split")):
     value = amount(text(split, "split", "value"))
     quantity = amount(text(split, "split", "quantity"))
     side = "debit" if value > 0 or (not value and quantity >= 0) else "credit"
@@ -229,95 +207,121 @@ def unique(records: dict, data: Data) -> None:
   records[guid] = data
 
 
+BOOK = tag("gnc", "book")
+OMITTED = {tag("gnc", name): name for name in UNSUPPORTED}
+
+
+def read_guid(parsed: Parsed, node: Element):
+  parsed.guid = (node.text or "").strip()
+
+
+def read_commodity(parsed: Parsed, node: Element):
+  unit = int(text(node, "cmdty", "fraction", "100"))
+  if not 1 <= unit <= 10**12:
+    raise ValueError("invalid commodity fraction")
+  parsed.commodities[commodity(node)] = unit
+
+
+def read_party(parsed: Parsed, node: Element):
+  name = node.tag.rsplit("}", 1)[-1]
+  namespace = PARTIES[name]
+  unique(
+    parsed.parties,
+    {
+      "guid": text(node, namespace, "guid"),
+      "kind": name,
+      "name": text(node, namespace, "name", text(node, namespace, "username", "")),
+      "external_number": text(node, namespace, "id", ""),
+      "active": text(node, namespace, "active", "1") == "1",
+      "slots": slots(node, namespace),
+    },
+  )
+
+
+def read_invoice(parsed: Parsed, node: Element):
+  owner = node.find(tag("invoice", "owner"))
+  if owner is not None:
+    guid = text(node, "invoice", "guid")
+    parsed.invoice_owners[guid] = text(owner, "owner", "id", "")
+
+
+RECORDS: dict[tuple[str, ...], Callable[[Parsed, Element], None]] = {
+  (BOOK, tag("book", "id")): read_guid,
+  (BOOK, tag("gnc", "account")): lambda p, e: unique(p.accounts, read_account(e)),
+  (BOOK, tag("gnc", "transaction")): lambda p, e: unique(
+    p.transactions, read_transaction(e)
+  ),
+  (BOOK, tag("gnc", "pricedb"), "price"): lambda p, e: p.prices.append(read_price(e)),
+  (BOOK, tag("gnc", "commodity")): read_commodity,
+  (BOOK, tag("gnc", "GncInvoice")): read_invoice,
+  **{(BOOK, tag("gnc", name)): read_party for name in PARTIES},
+}
+
+
+class _BookReader:
+  """Materialize only records we import, never entire budgets or templates."""
+
+  def __init__(self, parsed: Parsed):
+    self.parsed = parsed
+    self.path: list[str] = []
+    self.books = 0
+    self.tree: TreeBuilder | None = None
+
+  def start(self, name: str, attrs: dict[str, str]):
+    self.path.append(name)
+    if len(self.path) > MAX_DEPTH:
+      raise ValueError("XML exceeds the nesting limit")
+    if self.tree is not None:
+      self.tree.start(name, attrs)
+    elif self.path == ["gnc-v2", BOOK]:
+      self.books += 1
+    elif handler := RECORDS.get(tuple(self.path[1:])):
+      self.handler = handler
+      self.tree = TreeBuilder()
+      self.record = self.tree.start(name, attrs)
+
+  def data(self, text: str):
+    if self.tree is not None:
+      self.tree.data(text)
+
+  def end(self, name: str):
+    self.path.pop()
+    if len(self.path) == 2 and self.path[1] == BOOK and name in OMITTED:
+      self.parsed.unsupported[OMITTED[name]] += 1
+    if self.tree is None:
+      return
+    node = self.tree.end(name)
+    if node is self.record:
+      self.tree = None
+      try:
+        self.handler(self.parsed, node)
+      except (ValueError, ZeroDivisionError) as error:
+        self.parsed.issues.append(issue(name.rsplit("}", 1)[-1], str(error)))
+
+  def close(self):
+    if self.books != 1 or not self.parsed.guid:
+      raise ValueError("expected exactly one GnuCash XML v2 book with an ID")
+
+
 def parse(raw: bytes) -> Parsed:
   parsed = Parsed()
   if len(raw) > MAX_UPLOAD:
     parsed.issues.append(issue("file", "compressed upload exceeds the size limit"))
     return parsed
-  stack: list[Element] = []
-  books = 0
+  parser = XMLParser(
+    target=_BookReader(parsed), forbid_dtd=True, forbid_entities=True, forbid_external=True
+  )
   try:
     with BytesIO(raw) as payload:
       stream = gzip.GzipFile(fileobj=payload) if raw.startswith(b"\x1f\x8b") else payload
+      remaining = MAX_XML
       with stream:
-        for event, node in iterparse(
-          LimitedStream(stream),
-          events=("start", "end"),
-          forbid_dtd=True,
-          forbid_entities=True,
-          forbid_external=True,
-        ):
-          if event == "start":
-            stack.append(node)
-            if len(stack) > MAX_DEPTH:
-              raise ValueError("XML exceeds the nesting limit")
-            if (
-              len(stack) == 2
-              and stack[0].tag == "gnc-v2"
-              and node.tag == tag("gnc", "book")
-            ):
-              books += 1
-            continue
-          if len(stack) >= 3 and stack[1].tag == tag("gnc", "book"):
-            is_price = (
-              len(stack) == 4
-              and stack[2].tag == tag("gnc", "pricedb")
-              and node.tag == "price"
-            )
-            if len(stack) == 3 or is_price:
-              try:
-                read_record(parsed, node, is_price=is_price)
-              except (ValueError, ZeroDivisionError) as error:
-                parsed.issues.append(issue(node.tag.rsplit("}", 1)[-1], str(error)))
-              stack[-2].remove(node)
-          stack.pop()
-    if books != 1 or not parsed.guid:
-      raise ValueError("expected exactly one GnuCash XML v2 book with an ID")
-  except (
-    DefusedXmlException,
-    ParseError,
-    ValueError,
-    OSError,
-    EOFError,
-    zlib.error,
-  ) as error:
+        while data := stream.read(min(16 * 1024, remaining + 1)):
+          remaining -= len(data)
+          if remaining < 0:
+            raise ValueError("decompressed XML exceeds the size limit")
+          parser.feed(data)
+        parser.close()
+  except (ParseError, LookupError, ValueError, OSError, EOFError, zlib.error) as error:
     parsed.issues.append(issue("file", str(error)))
   return parsed
-
-
-def read_record(parsed: Parsed, node: Element, *, is_price: bool):
-  if is_price:
-    parsed.prices.append(read_price(node))
-  elif node.tag == tag("book", "id"):
-    parsed.guid = (node.text or "").strip()
-  elif node.tag == tag("gnc", "account"):
-    unique(parsed.accounts, read_account(node))
-  elif node.tag == tag("gnc", "transaction"):
-    unique(parsed.transactions, read_transaction(node))
-  elif node.tag == tag("gnc", "commodity"):
-    unit = int(text(node, "cmdty", "fraction", "100"))
-    if not 1 <= unit <= 10**12:
-      raise ValueError("invalid commodity fraction")
-    parsed.commodities[commodity(node)] = unit
-  elif node.tag.startswith("{" + URI + "gnc}"):
-    name = node.tag.rsplit("}", 1)[-1]
-    if name in PARTIES:
-      namespace = PARTIES[name]
-      unique(
-        parsed.parties,
-        {
-          "guid": text(node, namespace, "guid"),
-          "kind": name,
-          "name": text(node, namespace, "name", text(node, namespace, "username", "")),
-          "external_number": text(node, namespace, "id", ""),
-          "active": text(node, namespace, "active", "1") == "1",
-          "slots": slots(node, namespace),
-        },
-      )
-    elif name in UNSUPPORTED:
-      parsed.unsupported[name] += 1
-      if name == "GncInvoice":
-        owner = node.find(tag("invoice", "owner"))
-        if owner is not None:
-          guid = text(node, "invoice", "guid")
-          parsed.invoice_owners[guid] = text(owner, "owner", "id", "")

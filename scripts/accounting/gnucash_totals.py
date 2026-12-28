@@ -1,157 +1,170 @@
 """Independent GnuCash XML v2 balance oracle (Python standard library only)."""
 
+from __future__ import annotations
+
 import argparse
+from calendar import monthrange
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import Protocol
 from datetime import date
 from fractions import Fraction
+from functools import cache
 import gzip
 import json
 from pathlib import Path
 import re
-from xml.etree.ElementTree import Element, TreeBuilder
-from xml.parsers import expat
+from typing import Protocol
+from xml.etree.ElementTree import Element, ParseError, TreeBuilder, XMLParser
+import zlib
 
 
 class XMLStream(Protocol):
   def read(self, size: int, /) -> bytes: ...
 
 
-def tag(prefix: str, name: str) -> str:
-  return f"http://www.gnucash.org/XML/{prefix}}}{name}"
+MAX_XML = 128 * 1024 * 1024
+DailyBalances = dict[tuple[str, str, str], tuple[Fraction, Fraction]]
 
 
-BOOK = ("gnc-v2", tag("gnc", "book"))
+@cache
+def tag(path: str) -> str:
+  """Expand code-defined paths, irrespective of the prefixes in the source file."""
+  return re.sub(r"(\w+):", r"{http://www.gnucash.org/XML/\1}", path)
+
+
+BOOK = ["gnc-v2", tag("gnc:book")]
+ACCOUNT = tag("gnc:account")
+TRANSACTION = tag("gnc:transaction")
+DATE = tag("ts:date")
+
+
+class _Records:
+  """Keep direct account/transaction subtrees and dates, including those in price lists."""
+
+  def __init__(self):
+    self.path: list[str] = []
+    self.books = 0
+    self.ready: list[Element] = []
+    self.tree: TreeBuilder | None = None
+    self.depth = 0
+
+  def doctype(self, name, pubid, system):
+    raise ValueError("DTD declarations are forbidden")
+
+  def start(self, name: str, attrs: dict[str, str]):
+    if self.tree is None and (
+      name == DATE or (self.path == BOOK and name in (ACCOUNT, TRANSACTION))
+    ):
+      self.depth = len(self.path)
+      self.tree = TreeBuilder()
+    self.path.append(name)
+    if self.path == BOOK:
+      self.books += 1
+    if self.tree is not None:
+      self.tree.start(name, attrs)
+
+  def data(self, text: str):
+    if self.tree is not None:
+      self.tree.data(text)
+
+  def end(self, name: str):
+    self.path.pop()
+    if self.tree is not None:
+      self.tree.end(name)
+      if len(self.path) == self.depth:
+        self.ready.append(self.tree.close())
+        self.tree = None
 
 
 def records(stream: XMLStream, max_bytes: int) -> Iterator[Element]:
-  """Read one direct account/transaction subtree at a time, with DTDs forbidden."""
-  parser = expat.ParserCreate(namespace_separator="}")
-  stack: list[str] = []
-  ready: list[Element] = []
-  builder: TreeBuilder | None = None
-  book_count = 0
-
-  def reject_dtd(*_):
-    raise ValueError("DTD declarations are forbidden")
-
-  def start(name, attrs):
-    nonlocal builder, book_count
-    stack.append(name)
-    if tuple(stack) == BOOK:
-      book_count += 1
-    if (
-      len(stack) == 3
-      and tuple(stack[:2]) == BOOK
-      and name in (tag("gnc", "account"), tag("gnc", "transaction"))
-    ):
-      builder = TreeBuilder()
-    if builder is not None:
-      builder.start(name, attrs)
-
-  def end(name):
-    nonlocal builder
-    if builder is not None:
-      builder.end(name)
-      if len(stack) == 3:
-        ready.append(builder.close())
-        builder = None
-    stack.pop()
-
-  def characters(data):
-    if builder is not None:
-      builder.data(data)
-
-  parser.StartDoctypeDeclHandler = reject_dtd
-  parser.StartElementHandler = start
-  parser.EndElementHandler = end
-  parser.CharacterDataHandler = characters
-  remaining = max_bytes
-  while data := stream.read(min(65536, remaining + 1)):
-    remaining -= len(data)
-    if remaining < 0:
+  target = _Records()
+  parser = XMLParser(target=target)
+  while data := stream.read(min(65536, max_bytes + 1)):
+    max_bytes -= len(data)
+    if max_bytes < 0:
       raise ValueError("XML exceeds the decompressed size limit")
-    parser.Parse(data, False)
-    yield from ready
-    ready.clear()
-  parser.Parse(b"", True)
-  if book_count != 1:
+    parser.feed(data)
+    yield from target.ready
+    target.ready.clear()
+  parser.close()
+  # Expat may defer the final records when one token spans several buffers.
+  yield from target.ready
+  if target.books != 1:
     raise ValueError("expected one GnuCash XML v2 book")
 
 
-def required(element: Element, *path: str) -> str:
-  # Namespace URIs contain slashes. Match direct children without XPath.
-  for name in path:
-    child = next((item for item in element if item.tag == name), None)
-    if child is None:
-      raise ValueError(f"missing {name}")
-    element = child
-  if not element.text or not element.text.strip():
-    raise ValueError(f"empty {path[-1]}")
-  return element.text.strip()
-
-
-def transaction_slots(record: Element) -> dict[str, Element]:
-  slots = next((child for child in record if child.tag == tag("trn", "slots")), ())
-  return {
-    required(slot, tag("slot", "key")): value
-    for slot in slots
-    for value in slot
-    if value.tag == tag("slot", "value")
-  }
+def required(element: Element, path: str) -> str:
+  value = element.findtext(tag(path))
+  if value is None or not value.strip():
+    raise ValueError(f"missing {path}")
+  return value.strip()
 
 
 def gnc_number(text: str) -> Fraction:
-  if not re.fullmatch(r"-?[0-9]+/-?[0-9]+", text):
+  if not re.fullmatch(r"[+-]?[0-9]+/[+-]?[0-9]+", text):
     raise ValueError(f"invalid GnuCash number: {text!r}")
   numerator, denominator = map(int, text.split("/"))
+  if denominator == 0:
+    raise ValueError(f"zero denominator: {text!r}")
   if denominator < 0:  # Legacy GnuCash multiplication convention.
     return Fraction(numerator * -denominator)
   return Fraction(numerator, denominator)
 
 
-def summarize(stream: XMLStream, cutoffs: list[date], max_bytes: int) -> dict:
+def summarize(
+  stream: XMLStream, cutoffs: list[date] | None, max_bytes: int = MAX_XML
+) -> dict:
+  """With cutoffs=None, check every month mentioned in the source book."""
+  months: set[str] = set()
   accounts: dict[str, str] = {}
+  journal: dict[date, DailyBalances] = defaultdict(dict)
+  zero = Fraction(), Fraction()
   referenced: set[str] = set()
-  quantities: dict[tuple[date, str], Fraction] = defaultdict(Fraction)
-  values: dict[tuple[date, str, str, str], Fraction] = defaultdict(Fraction)
   transactions = set()
   voided = 0
   for record in records(stream, max_bytes):
-    if record.tag == tag("gnc", "account"):
-      guid = required(record, tag("act", "id"))
+    if cutoffs is None:
+      for node in record.iter(DATE):
+        if stamp := (node.text or "").strip():
+          months.add(stamp[:7])
+    if record.tag == DATE:
+      continue
+    if record.tag == ACCOUNT:
+      guid = required(record, "act:id")
       if guid in accounts:
         raise ValueError(f"duplicate account {guid}")
-      accounts[guid] = required(record, tag("act", "name"))
+      accounts[guid] = required(record, "act:name")
       continue
 
-    guid = required(record, tag("trn", "id"))
+    guid = required(record, "trn:id")
     if guid in transactions:
       raise ValueError(f"duplicate transaction {guid}")
     transactions.add(guid)
-    splits = next((child for child in record if child.tag == tag("trn", "splits")), None)
+    splits = record.find(tag("trn:splits"))
     if splits is None or not len(splits):
       raise ValueError(f"transaction has no splits: {guid}")
-    slots = transaction_slots(record)
-    if "void-time" in slots or any(
-      required(split, tag("split", "reconciled-state")) == "v" for split in splits
+    keys = {
+      required(slot, "slot:key")
+      for slot in record.findall(tag("trn:slots/*"))
+      if slot.find(tag("slot:value")) is not None
+    }
+    if "void-time" in keys or any(
+      required(split, "split:reconciled-state") == "v" for split in splits
     ):
       voided += 1
       continue
-    posted = date.fromisoformat(
-      required(record, tag("trn", "date-posted"), tag("ts", "date"))[:10]
-    )
-    space = required(record, tag("trn", "currency"), tag("cmdty", "space"))
-    currency = required(record, tag("trn", "currency"), tag("cmdty", "id"))
+    posted = date.fromisoformat(required(record, "trn:date-posted/ts:date")[:10])
+    space = required(record, "trn:currency/cmdty:space")
+    currency = required(record, "trn:currency/cmdty:id")
     transaction_total = Fraction()
     for split in splits:
-      account = required(split, tag("split", "account"))
+      account = required(split, "split:account")
+      quantity = gnc_number(required(split, "split:quantity"))
+      value = gnc_number(required(split, "split:value"))
+      key = account, space, currency
+      units, amount = journal[posted].get(key, zero)
+      journal[posted][key] = (units + quantity, amount + value)
       referenced.add(account)
-      quantity = gnc_number(required(split, tag("split", "quantity")))
-      value = gnc_number(required(split, tag("split", "value")))
-      quantities[posted, account] += quantity
-      values[posted, account, space, currency] += value
       transaction_total += value
     if transaction_total:
       raise ValueError(f"unbalanced transaction {guid}: {transaction_total}")
@@ -159,18 +172,24 @@ def summarize(stream: XMLStream, cutoffs: list[date], max_bytes: int) -> dict:
   missing = referenced - accounts.keys()
   if missing:
     raise ValueError(f"unknown account GUIDs: {', '.join(sorted(missing))}")
-  if not cutoffs and quantities:
-    cutoffs = [max(posted for posted, _ in quantities)]
+  if cutoffs is None:
+    cutoffs = []
+    for month in months:
+      year, number = map(int, month.split("-"))
+      cutoffs.append(date(year, number, monthrange(year, number)[1]))
+  if not cutoffs and journal:
+    cutoffs = [max(journal)]
 
   snapshots = {}
+  days = sorted(journal, reverse=True)
+  quantity_totals = dict.fromkeys(accounts, Fraction())
+  value_totals: dict[tuple[str, str, str], Fraction] = defaultdict(Fraction)
   for cutoff in sorted(set(cutoffs)):
-    quantity_totals = dict.fromkeys(accounts, Fraction())
-    value_totals: dict[tuple[str, str, str], Fraction] = defaultdict(Fraction)
-    for (posted, account), quantity in quantities.items():
-      if posted <= cutoff:
+    while days and days[-1] <= cutoff:
+      day = days.pop()
+      movements = journal.pop(day)
+      for (account, space, currency), (quantity, value) in movements.items():
         quantity_totals[account] += quantity
-    for (posted, account, space, currency), value in values.items():
-      if posted <= cutoff:
         value_totals[account, space, currency] += value
     snapshots[cutoff.isoformat()] = {
       "quantity_by_account": {
@@ -192,21 +211,25 @@ def summarize(stream: XMLStream, cutoffs: list[date], max_bytes: int) -> dict:
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("book", type=Path)
-  parser.add_argument("--as-of", action="append", type=date.fromisoformat, default=[])
-  parser.add_argument("--max-xml-bytes", type=int, default=128 * 1024 * 1024)
+  parser.add_argument(
+    "--as-of",
+    action="append",
+    type=date.fromisoformat,
+    default=[],
+    metavar="YYYY-MM-DD",
+    help="Inclusive. Repeat for several dates. Defaults to last non-void posting.",
+  )
+  parser.add_argument("--max-xml-bytes", type=int, default=MAX_XML)
   args = parser.parse_args()
   if args.max_xml_bytes <= 0:
     parser.error("--max-xml-bytes must be positive")
   try:
     with args.book.open("rb") as raw:
       compressed = raw.peek(2).startswith(b"\x1f\x8b")
-      if compressed:
-        with gzip.GzipFile(fileobj=raw) as xml:
-          result = summarize(xml, args.as_of, args.max_xml_bytes)
-      else:
-        result = summarize(raw, args.as_of, args.max_xml_bytes)
-  except (OSError, EOFError, ValueError, ZeroDivisionError, expat.ExpatError) as error:
-    parser.exit(1, f"{error}\n")
+      with gzip.GzipFile(fileobj=raw) if compressed else raw as xml:
+        result = summarize(xml, args.as_of, args.max_xml_bytes)
+  except (OSError, EOFError, ValueError, ParseError, LookupError, zlib.error) as error:
+    parser.exit(1, f"{args.book.name}: {error}\n")
   print(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
 
 

@@ -87,7 +87,14 @@ INKCRE_DATABASE_SSH_TARGET=my-dev-host
 
 这项验收单独运行。它从 [GnuCash 仓库](https://github.com/Gnucash/gnucash)下载三份固定版本的公开样本，先核对文件摘要，再检查 300 组余额和[全年账例](../../scripts/accounting/annual-example.md)。离线时，设置 `INKCRE_TEST_GNUCASH_DIR` 指向含[这三份原文件](../../tests/extensions/accounting/annual.py)的目录。脚本只读取指定文件，校验失败会在上传前停止。
 
-余额不符时，按断言中的样本名、截止日和科目 GUID 查原账。报表断言会标出报表名和期间，溯源金额不符时还会给出行号或行键。加 `-vv` 可以展开完整差异。
+余额不符时，按断言中的样本名、截止日和科目 GUID 查原账。用[独立核算脚本](../../scripts/accounting/gnucash_totals.py)只读 XML v2 或 gzip 文件，不需要安装依赖、启动 Peer 或连接数据库。以下命令核对公开样本的两个期末，结果仅输出到本机终端。
+
+```bash
+python3 scripts/accounting/gnucash_totals.py "$INKCRE_TEST_GNUCASH_DIR/sample1.gnucash" \
+  --as-of 2010-12-31 --as-of 2018-02-28
+```
+
+`--as-of` 包含当日，省略时取最后一个未作废的过账日。按 `accounts` 中的 GUID 查 `quantity_by_account` 的份额，再按同一 GUID 和币种查 `value_by_account_and_currency` 的金额。两者都保留精确分数。报表断言会标出报表名和期间，溯源金额不符时还会给出行号或行键。加 `-vv` 可以展开完整差异。
 
 ## 隔离性能基准
 
