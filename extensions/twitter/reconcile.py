@@ -10,7 +10,7 @@ import pydantic
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.info_base import BlockForm, BlockModel, RelationCreateForm, row_id
 
-from .archive_merge import merge_archive_record
+from .archive_merge import add_capture, merge_archive_record
 from .model import (
   TextPolicy,
   TwitterBatch,
@@ -104,21 +104,22 @@ def _selection(
   batch: TwitterBatch, primary: tuple[str, ...]
 ) -> tuple[list[Record], list[TwitterMedia]]:
   """Walk only the selected Posts and their captured context, including cycles."""
-  index = {post.id: post for post in batch.posts}
+  # Repeated observations can be the very same object. Each needs its own dump.
+  index = {post.id: i for i, post in enumerate(batch.posts)}
   pending = set(primary)
   if not pending <= index.keys():
     raise ValueError("Bookmark primary IDs must have captured Post records")
   selected: dict[str, Record] = {}
   while pending:
     identity = pending.pop()
-    record = selected[identity] = _record(index[identity])
+    record = selected[identity] = _record(batch.posts[index[identity]])
     for _, target in _post_links(record):
       if target in index and target not in selected:
         pending.add(target)
   # Traverse the last capture of an ID, but merge all its observations in input order.
   chosen = [
-    selected[p.id] if p is index[p.id] else _record(p)
-    for p in batch.posts
+    selected[p.id] if i == index[p.id] else _record(p)
+    for i, p in enumerate(batch.posts)
     if p.id in selected
   ]
   media = {identity for post in chosen for identity in _media_ids(post)}
@@ -198,8 +199,7 @@ async def persist_twitter(
     ("media", map(_record, media)),
   ):
     for record in group:
-      key = (kind, record["id"])
-      incoming[key] = merge_archive_record(incoming.get(key, {}), record)
+      add_capture(incoming.setdefault((kind, record["id"]), {}), record)
   await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
   identities = set(incoming) | {("users", user.id) for user in user_identities}
   authors = {
@@ -217,30 +217,28 @@ async def persist_twitter(
   updated: list[BlockModel] = []
   for key in sorted(identities):
     root = roots.get(key)
-    existing: Record = (
-      json.loads(root.content)
-      if root is not None and root.resolver != LEGACY_POST_RESOLVER
-      else {"id": key[1]}
-    )
-    value: Record = incoming.get(key, {"id": key[1]})
-    if text_policy == "supplement" and "text" in existing and "text" in value:
-      value = {field: item for field, item in value.items() if field != "text"}
-    merged = merge_archive_record(existing, value)
+    archive = _KINDS[key[0]]
+    merged = incoming.get(key, {"id": key[1]})
+    existing: Record | None = None
+    if root is not None and root.resolver == archive.resolver:
+      existing = json.loads(root.content)
+      if text_policy == "supplement" and "text" in existing:
+        merged.pop("text", None)
+      merged = merge_archive_record(existing, merged)
     if key in incoming:
-      _KINDS[key[0]].model.model_validate(merged)
+      archive.model.model_validate(merged)
     if key[0] == "posts":
       references[key] = tuple(_references(merged))
     if root is not None and key not in incoming:
       continue
-    resolver = _KINDS[key[0]].resolver
     content = _json(merged)
     if root is None:
-      new.append((key, BlockForm(resolver=resolver, content=content)))
-    elif root.resolver == resolver and content == _json(existing):
+      new.append((key, BlockForm(resolver=archive.resolver, content=content)))
+    elif content == _json(existing):
       continue
     else:
       root.content = content
-      root.resolver = resolver
+      root.resolver = archive.resolver
       root.storage = None
       updated.append(root)
     changed.add(key)

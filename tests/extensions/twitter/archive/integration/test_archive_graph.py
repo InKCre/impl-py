@@ -21,7 +21,7 @@ from extensions.twitter.api import (
 )
 from extensions.twitter.archive_schema import ArchiveBatch, ArchiveQuery
 from extensions.twitter.bookmark import CollectConfig, Source
-from extensions.twitter.model import TwitterBatch
+from extensions.twitter.model import TwitterBatch, TwitterPost
 from extensions.twitter.reconcile import (
   POST_RESOLVER,
   REFERENCE_SCHEMA,
@@ -171,41 +171,23 @@ async def test_sparse_counter_history_and_managed_edges(full_archive):
   result = await write_twitter(TwitterBatch.model_validate(full_archive))
   post = full_archive["posts"][0]
   baseline = _minimal(post)
-  updates = [
-    (
-      {"counts": {"likes": 100}, "countsObservedAt": {"likes": "2026-10-20T01:00:00Z"}},
-      100,
-      "2026-10-20T01:00:00Z",
-      "accepted",
-    ),
-    (
-      {"counts": {"likes": 90}, "countsObservedAt": {"likes": "2026-10-19T01:00:00Z"}},
-      100,
-      "2026-10-20T01:00:00Z",
-      "unchanged",
-    ),
-    (
-      {
-        "counts": {"likes": 100},
-        "countsObservedAt": {"likes": "2026-10-20T02:00:00.1200Z"},
-      },
-      100,
-      "2026-10-20T02:00:00.1200Z",
-      "accepted",
-    ),
-    ({"counts": {"likes": 101}}, 101, None, "accepted"),
-  ]
-  for patch, expected, observed, status in updates:
-    response = await submit_archive(
-      ArchiveBatch.model_validate({"posts": [{**baseline, **patch}]})
-    )
+  first, later = "2026-10-20T01:00:00Z", "2026-10-20T02:00:00.1200Z"
+  for likes, times, expected, expected_time, status in (
+    (100, {"countsObservedAt": {"likes": first}}, 100, first, "accepted"),
+    (90, {"countsObservedAt": {"likes": "2026-10-19T01:00:00Z"}}, 100, first, "unchanged"),
+    (100, {"countsObservedAt": {"likes": later}}, 100, later, "accepted"),
+    (101, {}, 101, None, "accepted"),
+  ):
+    capture = {**baseline, "counts": {"likes": likes}, **times}
+    response = await submit_archive(ArchiveBatch.model_validate({"posts": [capture]}))
     assert response.posts[0].status == status
-    stored = json.loads(_record(post["id"]).content)
+    root = _record(post["id"])
+    stored = json.loads(root.content)
     assert stored["counts"]["likes"] == expected
-    assert stored.get("countsObservedAt", {}).get("likes") == observed
+    assert stored.get("countsObservedAt", {}).get("likes") == expected_time
     assert stored["text"] == post["text"]
     assert stored["article"] == post["article"]
-    assert _record(post["id"]).id == result.block_ids["posts"][post["id"]]
+    assert root.id == result.block_ids["posts"][post["id"]]
 
   root_id = result.block_ids["posts"][post["id"]]
   user_links = [
@@ -261,11 +243,19 @@ async def test_bookmark_joins_legacy_and_native_identity_without_overwriting_tex
 
   source_type = f"{Source.__module__}.{Source.__qualname__}"
   await SourceManager.sync_source_types_async({source_type: Source})
-  sparse = {**_minimal(post), "text": {"text": "provider has less detail"}, "lang": "en"}
+  sparse = TwitterPost.model_validate(
+    {
+      **_minimal(post),
+      "text": {"text": "provider has less detail"},
+      "lang": "en",
+      "counts": {"likes": 51},
+    }
+  )
+  intermediate = TwitterPost.model_validate({**_minimal(post), "counts": {"likes": 52}})
   provider = mock.Mock()
   provider.get_bookmarks = mock.AsyncMock(
     return_value=TwitterAPIResult(
-      batch=TwitterBatch.model_validate({"posts": [sparse]}),
+      batch=TwitterBatch(posts=[sparse, intermediate, sparse]),
       primary_post_ids=(post["id"],),
       bookmark_user_id=post["authorId"],
     )
@@ -281,6 +271,7 @@ async def test_bookmark_joins_legacy_and_native_identity_without_overwriting_tex
   stored = json.loads(_record(post["id"]).content)
   assert stored["text"] == post["text"]
   assert stored["lang"] == "en"
+  assert stored["counts"]["likes"] == 51
   with TestSession() as db:
     persisted_source = db.get(SourceModel, source.id)
     assert persisted_source is not None and persisted_source.state is not None
