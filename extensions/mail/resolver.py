@@ -37,6 +37,7 @@ from .reconcile import (
   MIME_PART_RESOLVER,
   TEXT_RESOLVER,
   _json,
+  published_emails,
 )
 from .schema import (
   CanonicalEmail,
@@ -166,22 +167,16 @@ class MailingListResolver(
     root = CanonicalMailingList.model_validate_json(
       await self.get_raw_content(refresh=refresh)
     )
-    async with graph_uow() as uow:
+    async with graph_uow(repeatable_read=True) as uow:
       publications = await uow.blocks.find_json_field(
         MAILING_LIST_RESOLVER, "list_id", root.list_id
       )
-      relations = await uow.relations.get_outgoing_many(
-        tuple(row_id(block) for block in publications)
-      )
-      ids = {
-        relation.to_block_id for relation in relations if relation.content == "publishes"
-      }
+      issues = await published_emails(uow, publications)
     emails = tuple(
       SolvedBlock(
         block=block, solved_content=CanonicalEmail.model_validate_json(block.content)
       )
-      for block in await BlockService.get_many(ids)
-      if block.resolver == EMAIL_RESOLVER
+      for block in issues.values()
     )
     return SolvedMailingList(root=root, emails=emails)
 

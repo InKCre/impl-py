@@ -580,6 +580,20 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
         [{"id": key, "content": updates[key]} for key in sorted(updates)],
       )
 
+  async def replace_resolver(
+    self, block_ids: typing.Collection[BlockID], old: ResolverType, new: ResolverType
+  ) -> int:
+    """Change only the expected resolver, without fetching or rewriting any content."""
+    if not block_ids or old == new:
+      return 0
+    statement = (
+      sa.update(BlockModel)
+      .where(in_ids(BLOCK_ID, block_ids), BLOCK_RESOLVER == old)
+      .values(resolver=new)
+      .returning(BLOCK_ID)
+    )
+    return len((await self._session.scalars(statement)).all())
+
   async def get_random_many(self, count: int) -> tuple[BlockModel, ...]:
     """Return up to count distinct random Blocks."""
     if count <= 0:
@@ -685,6 +699,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     value: str,
     *,
     block_ids: typing.Collection[BlockID] | None = None,
+    lock: bool = False,
   ) -> tuple[BlockModel, ...]:
     from inkcre_core.utils.sql import find_by_json_field
 
@@ -694,7 +709,10 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     )
     if block_ids is not None:
       statement = statement.where(in_ids(BLOCK_ID, block_ids))
-    return await self._rows(statement)
+    if lock:
+      # A previously loaded identity may have changed while waiting for admission.
+      statement = statement.execution_options(populate_existing=True)
+    return await self._rows(statement, lock=lock)
 
   async def find_json_field_many(  # noqa: PLR0913
     self,

@@ -13,6 +13,7 @@ from app.schemas.info_base import BlockForm, BlockModel, row_id
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
 
 from .schema import (
   CanonicalEmail,
@@ -115,6 +116,24 @@ def _embedded_links(
           to_block_id=target,
           content=compact_json(EmbeddedReferenceRelation(reference=reference)),
         )
+
+
+async def locked_lists(graph: GraphUnitOfWork, identity: str) -> tuple[BlockModel, ...]:
+  """All sources share a publisher's list, even before the first row exists."""
+  await graph.blocks.acquire_transaction_lock(f"{MAILING_LIST_RESOLVER}:{identity}")
+  return await graph.blocks.find_json_field(
+    MAILING_LIST_RESOLVER, "list_id", identity, lock=True
+  )
+
+
+async def published_emails(
+  graph: GraphUnitOfWork, lists: tuple[BlockModel, ...]
+) -> dict[int, BlockModel]:
+  links = await graph.relations.get_outgoing_many(
+    [row_id(row) for row in lists], content="publishes"
+  )
+  blocks = await graph.blocks.get_many({link.to_block_id for link in links})
+  return {row_id(block): block for block in blocks if block.resolver == EMAIL_RESOLVER}
 
 
 class MailGraphReconciler:
@@ -229,11 +248,9 @@ class MailGraphReconciler:
   ) -> int | None:
     if fact.mailing_list is None:
       return None
-    matches = await self.uow.graph.blocks.find_json_field(
-      MAILING_LIST_RESOLVER, "list_id", fact.mailing_list.list_id
-    )
+    matches = await locked_lists(self.uow.graph, fact.mailing_list.list_id)
     publication = (
-      min(matches, key=row_id)
+      matches[0]
       if matches
       else await self.uow.graph.blocks.create(
         BlockForm(
