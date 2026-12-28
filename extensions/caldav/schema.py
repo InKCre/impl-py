@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import nextcloud_collection_url
 
@@ -25,15 +25,17 @@ RESOLVERS = (
 )
 
 
-class CollectionContent(BaseModel, extra="forbid"):
+class CollectionContent(BaseModel):
+  model_config = ConfigDict(extra="forbid")
   path: str
   props: dict[str, str]
   published: bool = True
 
 
-class ResourceContent(BaseModel, extra="forbid"):
+class ResourceContent(BaseModel):
   """Complete wire content, also the persisted legacy v1 contract."""
 
+  model_config = ConfigDict(extra="forbid")
   href: str
   text: str
 
@@ -47,7 +49,8 @@ def is_strong_etag(value: str) -> bool:
   )
 
 
-class NextcloudResource(BaseModel, extra="forbid"):
+class NextcloudResource(BaseModel):
+  model_config = ConfigDict(extra="forbid")
   collection_path: str
   collection_url: str
   href: str
@@ -71,9 +74,10 @@ class NextcloudResource(BaseModel, extra="forbid"):
     return value
 
 
-class GraphContent(BaseModel, extra="forbid"):
+class GraphContent(BaseModel):
   """v2 stores only properties not owned by semantic Blocks or Relations."""
 
+  model_config = ConfigDict(extra="forbid")
   href: str
   remainder: str
   nextcloud: NextcloudResource | None = None
@@ -81,7 +85,8 @@ class GraphContent(BaseModel, extra="forbid"):
   resync: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
 
 
-class PropertyLink(BaseModel, extra="forbid"):
+class PropertyLink(BaseModel):
+  model_config = ConfigDict(extra="forbid")
   component: tuple[str, str, str] | None = None
   alarm: int | None = Field(default=None, ge=0)
   name: str

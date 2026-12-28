@@ -5,7 +5,7 @@ import os
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.job import JobHandler, JobManager
@@ -58,7 +58,8 @@ def _unknown_put(job: JobModel) -> bool:
   )
 
 
-class WritebackParameters(BaseModel, extra="forbid"):
+class WritebackParameters(BaseModel):
+  model_config = ConfigDict(extra="forbid")
   collection_id: int = Field(gt=0)
   resource_id: int = Field(gt=0)
   content_sha256: str = Field(pattern="^[0-9a-f]{64}$")

@@ -2,7 +2,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from joserfc.jwk import ECKey
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from inkcre_core.schemas.info_base.storage import StorageID
 
@@ -33,7 +33,8 @@ def nextcloud_collection_url(value: str) -> str:
   return str(canonical)
 
 
-class NextcloudWritebackConfig(BaseModel, extra="forbid"):
+class NextcloudWritebackConfig(BaseModel):
+  model_config = ConfigDict(extra="forbid")
   collections: dict[str, str]
 
   @field_validator("collections")
@@ -45,7 +46,9 @@ class NextcloudWritebackConfig(BaseModel, extra="forbid"):
     return normalized
 
 
-class CalDAVConfig(BaseModel, extra="forbid"):
+class CalDAVConfig(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
   password: str | None = Field(
     default=None,
     min_length=32,
