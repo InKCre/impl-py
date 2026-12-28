@@ -5,7 +5,7 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 import importlib.metadata
 import importlib.util
 import json
@@ -314,7 +314,7 @@ type Registry = tuple[ReleaseResolver, DistributionConsumer]
 class _Packages:
   """The local and remote sources for one read-only phase of an operation."""
 
-  registry: Registry | None = None
+  registry: Registry | str | None = None
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
   @cached_property
@@ -688,22 +688,40 @@ class ExtensionHost:
         running.model.config = dict(persisted.config)
       return persisted
 
-  async def _operation_consumers(self) -> Registry:
+  async def _operation_consumers(self) -> Registry | str:
+    """Return usable clients or a public diagnostic without the submitted URL."""
     if self.release_client is not None and self.distribution_consumer is not None:
       return self.release_client, self.distribution_consumer
-    origin = await self.registry_origin_resolver()
-    return (
-      self.release_client
-      or RegistryReleaseClient(origin, settings.extension_registry_timeout_seconds),
-      self.distribution_consumer or PeerPip(origin),
+    try:
+      origin = await self.registry_origin_resolver()
+      return (
+        self.release_client
+        or RegistryReleaseClient(origin, settings.extension_registry_timeout_seconds),
+        self.distribution_consumer or PeerPip(origin),
+      )
+    except Exception as error:
+      return f"Could not configure the Peer Extension Registry ({type(error).__name__})"
+
+  async def _startup_packages(self, pins: Iterable[ExtensionParticipation]) -> _Packages:
+    """Take one configuration snapshot. Only Registry pins depend on its outcome."""
+    if all(pin.source_repository is not None for pin in pins):
+      return _Packages()
+    started = time.perf_counter()
+    registry = await self._operation_consumers()
+    LOGGER.info(
+      "Cold restore Registry configuration in %.3fs", time.perf_counter() - started
     )
+    return _Packages(registry)
 
   async def _registry_release(
     self, pin: ExtensionParticipation, restore: _Packages | None
   ) -> tuple[ExtensionReleaseDescriptor, DistributionConsumer]:
     with _startup_step("registry_config"):
-      registry = restore.registry if restore else None
-      resolver, consumer = registry or await self._operation_consumers()
+      snapshot = restore.registry if restore else None
+      registry = snapshot or await self._operation_consumers()
+      if isinstance(registry, str):
+        raise ExtensionRegistryError(registry)
+      resolver, consumer = registry
     with _startup_step("registry_release"):
       release = await asyncio.to_thread(resolver.get, pin.name, pin.version)
     if release.state is ReleaseState.yanked and restore:
@@ -801,12 +819,7 @@ class ExtensionHost:
           f"Cannot restore {pin.name}@{pin.version} ({pin.distribution})"
         )
 
-    restore = _Packages(
-      await self._operation_consumers()
-      if any(row.source_repository is None for row in selections)
-      else None
-    )
-
+    restore = await self._startup_packages(selections)
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
       slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
@@ -1224,39 +1237,28 @@ class ExtensionHost:
         pin
         for pin in pins
         if pin.enabled
-        and pin.distribution == "python"
+        and pin.distribution in (None, "python")
         and pin.name not in self.running
         and (pin.name, pin.version) not in failures
       ]
-      restore = _Packages()
-      registry_error = None
-      if any(pin.source_repository is None for pin in prepare_pins):
-        started = time.perf_counter()
-        try:
-          restore.registry = await self._operation_consumers()
-        except Exception as error:
-          registry_error = error
-        LOGGER.info(
-          "Cold restore Registry configuration in %.3fs", time.perf_counter() - started
-        )
-
+      restore = await self._startup_packages(prepare_pins)
       slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
       timings_by_name = {pin.name: {} for pin in pins}
 
       async def prepare(pin: ExtensionParticipation) -> Installed | Exception:
         _startup_timings.set(timings_by_name[pin.name])
         try:
-          if pin.source_repository is None and registry_error is not None:
-            raise ExtensionRegistryError(
-              "Could not configure the Peer Extension Registry"
-            ) from registry_error
           async with slots:
             return await self._acquire(pin, restore)
         except Exception as error:
           return error
 
       async with asyncio.TaskGroup() as tasks:
-        pending = {pin.name: tasks.create_task(prepare(pin)) for pin in prepare_pins}
+        pending = {
+          pin.name: tasks.create_task(prepare(pin))
+          for pin in prepare_pins
+          if pin.distribution == "python"
+        }
         # Imports and hooks publish process-wide routes and catalogs in selection order.
         for pin in pins:
           timings = timings_by_name[pin.name]

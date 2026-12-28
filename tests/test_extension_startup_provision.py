@@ -142,6 +142,8 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
   monkeypatch: pytest.MonkeyPatch,
   extension_site: Path,
   installed_by_selected_repository: bool,
+  started: list[str],
+  caplog: pytest.LogCaptureFixture,
 ) -> None:
   selected = participation("inkcre/mail", "0.4.0").model_copy(
     update={"source_repository": "https://github.com/InKCre/impl-py"}
@@ -157,9 +159,8 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
   }
   record = install_release(extension_site, descriptor, direct_url).record
 
-  async def unexpected_registry():
-    raise AssertionError("a repository-backed pin must not consult the Registry")
-
+  registry = AsyncMock(side_effect=ValueError("invalid URL with private input"))
+  store = SelectionStore(selected)
   github_lookups = []
 
   def verify_github(repository, name, version, _directory, *, installed):
@@ -168,18 +169,25 @@ async def test_installed_github_pin_requires_repository_proof_before_offline_reu
     return extension_main.release_from_record(record), None
 
   monkeypatch.setattr(extension_main, "stage_github_distribution", verify_github)
-  host = ExtensionHost(
-    store=SelectionStore(selected),
-    registry_origin_resolver=unexpected_registry,
-  )
+  host = ExtensionHost(store=store, registry_origin_resolver=registry)
   assert await host.provision_enabled_distributions() is False
   result = await host._acquire(selected)
   assert result.association.project == "inkcre-ext-mail"
   assert result.acquired.record == record
+  registry.assert_not_awaited()
   expected = (selected.source_repository, selected.name, selected.version)
   assert github_lookups == (
     [] if installed_by_selected_repository else [expected, expected]
   )
+
+  # A broken Registry must not block the same GitHub pin in a mixed installation.
+  store.selections.append(participation("inkcre/rss", "0.2.2"))
+  install_release(extension_site, release("inkcre/rss", "0.2.2"))
+  assert not await host.provision_enabled_distributions()
+  await host.start_enabled(extension_main.fastapi.FastAPI())
+  assert started == [selected.name]
+  assert "Could not configure the Peer Extension Registry" in caplog.text
+  assert "private input" not in caplog.text
 
 
 @pytest.mark.parametrize("change_during", ["download", "apply"])

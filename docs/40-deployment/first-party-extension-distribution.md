@@ -108,6 +108,8 @@ Python Host SDK 0.3.23 提供 [`finish_in_thread`](../../inkcre_core/utils/threa
 
 已安装且与已导入代码一致时，启用、停用和再启用可以在当前解释器完成。扩展持有的连接和后台任务应在 `on_start_async` 与 `on_close` 中管理。服务运行中挂载 HTTP 路由不会重新执行应用的 ASGI 启动流程。停用先拒绝本机新的采集、回填、扩展 Job 与来源搜索，再等待已经接纳的工作。若等待超出 Peer HTTP 超时预算，管理请求返回冲突，原实例继续接单。安装改写了共享环境时仍需要切换解释器。
 
+若状态里出现 `Could not configure the Peer Extension Registry`，依次检查当前 Peer 的 `extension_registry_url`、部署配置 `extension.registry` 和进程的 `EXTENSION_REGISTRY_URL`。三者按此顺序取第一个已设置的值，地址只填协议、主机和可选端口，例如 `https://registry.example.org`。修正后，已安装的扩展可以再次发起启用。缺少安装包时，重新执行环境准备。冷启动的准备和加载阶段各自按需读取一次配置，注册表配置错误不会阻止选自 GitHub 的扩展独立恢复。
+
 对启用中、尚未标明发行类型的旧选择，冷启动先核对注册表中的精确版本。确认可用后，在版本与启用意图仍匹配时写回 Python 类型，沿用该次核验结果检查本地安装包。缺包时保留已确认的类型，本次不启动扩展。已停用的旧选择可直接取消。
 
 停用后仍可能显示已加载版本。冷启动仅在本 Peer 保有精确的 Python 选择、已保存配置 Schema 且存在对应历史 Block 时，尝试恢复[已审查版本](../../app/version.py)的本地解码器。宿主核对包身份与导入路径，GitHub 选择还需匹配第一方仓库和本机来源记录。该路径不会自动下载或启用扩展。
