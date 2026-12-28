@@ -212,6 +212,16 @@ async def test_traces_add_up_to_every_report_row(rest: Rest):
     ),
     "income-statement": ("closing", "debit", "credit"),
   }
+
+  async def traced(kind, rows):
+    definition = await rest.define(kind, rows)
+    report = await rest("GET", f"/reports/{definition}", period="2026-12", trace=True)
+    assert len(report["rows"]) == len(report["trace"])
+    for row in report["rows"]:
+      amount = sum(Fraction(item["amount"]) for item in report["trace"][row["key"]])
+      assert amount == Fraction(row["value"]), (kind, row["key"])
+    return {row["key"]: row["value"] for row in report["rows"]}
+
   for kind, names in metrics.items():
     rows: list[dict[str, Any]] = [
       {
@@ -223,14 +233,15 @@ async def test_traces_add_up_to_every_report_row(rest: Rest):
       for metric in names
     ]
     rows.append({"key": "sum", "label": "合计", "terms": {row["key"]: 1 for row in rows}})
-    definition = await rest.define(kind, rows)
-    report = await rest("GET", f"/reports/{definition}", period="2026-12", trace=True)
-    for row in report["rows"]:
-      traced = sum(Fraction(item["amount"]) for item in report["trace"][row["key"]])
-      assert traced == Fraction(row["value"]), (kind, row["key"])
-    values = {row["key"]: row["value"] for row in report["rows"]}
+    values = await traced(kind, rows)
     assert values["income-closing"] == "135"
     assert values["asset-debit"] == "-135"
+  # An automatic line cannot claim a user key. Built-ins ignore category signs.
+  for builtin in ("closing_cash", "unclassified"):
+    row = {"key": "__unclassified__", "label": "余额", "cash_sign": -1, "builtin": builtin}
+    amounts = await traced("cash-flow", [row])
+    assert amounts["__unclassified__"] == ("160" if builtin == "closing_cash" else "90")
+
   # A definition saved before the rule is reported, not silently misread.
   body = {"key": uuid4().hex, "name": "旧", "kind": "income-statement"}
   rule = {"categories": ["income"], "metric": "opening"}
