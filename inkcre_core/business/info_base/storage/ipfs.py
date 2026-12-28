@@ -1,5 +1,4 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 import json
 from typing import Literal
 from uuid import uuid4
@@ -9,10 +8,10 @@ import pydantic
 
 from inkcre_core.database_contract.storage import IPFSStorageConfig as IPFSStorageConfig
 from inkcre_core.persistence.info_base.storage import StorageRepository
-from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
+from inkcre_core.utils.base import http_ssl_context
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import StorageContentTooLargeError, read_response_bytes
+from .http import check_storage_size, read_response_bytes
 from .remote import StorageRequestError
 
 
@@ -72,20 +71,14 @@ class IPFSStorage(
       if declared_length is None or not declared_length.isdecimal():
         raise OSError("Kubo cat did not declare the byte length")
       expected_length = int(declared_length)
-      if expected_length > self._config.max_bytes:
-        raise StorageContentTooLargeError(
-          f"Storage content exceeded {self._config.max_bytes} bytes"
-        )
+      check_storage_size(expected_length, self._config.max_bytes)
       content = await read_response_bytes(response, self._config.max_bytes)
       if len(content) != expected_length:
         raise OSError("Kubo cat returned an incomplete byte stream")
       return content
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
+    check_storage_size(len(content), self._config.max_bytes)
     object_id = str(uuid4())
     data = aiohttp.FormData()
     data.add_field(
@@ -166,21 +159,18 @@ class IPFSStorage(
     except (ValueError, KeyError):
       raise OSError("Kubo did not return the requested recursive pin") from None
 
-  @asynccontextmanager
-  async def _rpc(
+  def _rpc(
     self, command: str, options: dict[str, str], *, data: aiohttp.FormData | None = None
-  ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
     token = self._config.bearer_token
     headers = {"Authorization": f"Bearer {token.get_secret_value()}"} if token else {}
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
+    return aiohttp.request(
+      "POST",
+      f"{self._config.endpoint}/api/v0/{command}",
+      params={"cid-base": "base32", "enc": "json", **options},
+      data=data,
+      headers=headers,
+      allow_redirects=False,
       timeout=aiohttp.ClientTimeout(total=self._config.timeout),
-    ) as session:
-      async with session.post(
-        f"{self._config.endpoint}/api/v0/{command}",
-        params={"cid-base": "base32", "enc": "json", **options},
-        data=data,
-        headers=headers,
-        allow_redirects=False,
-      ) as response:
-        yield response
+      ssl=http_ssl_context(),
+    )

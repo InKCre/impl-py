@@ -1,5 +1,4 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from uuid import uuid4
 
 import aiohttp
@@ -15,10 +14,10 @@ from inkcre_core.database_contract.storage import (
   PREFIX_MAX_LENGTH as PREFIX_MAX_LENGTH,
 )
 from inkcre_core.persistence.info_base.storage import StorageRepository
-from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
+from inkcre_core.utils.base import http_ssl_context
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import StorageContentTooLargeError, read_response_bytes
+from .http import check_storage_size, read_response_bytes
 from .remote import StorageRequestError
 
 
@@ -52,10 +51,7 @@ class AliyunOSSStorage(
       return await read_response_bytes(response, self._config.max_bytes)
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
+    check_storage_size(len(content), self._config.max_bytes)
     pointer = str(uuid4())
     async with self._request("PUT", pointer, content=content) as response:
       if response.status != 200:
@@ -77,10 +73,9 @@ class AliyunOSSStorage(
         raise StorageRequestError("OSS DELETE", response.status)
     return True
 
-  @asynccontextmanager
-  async def _request(
+  def _request(
     self, method: str, pointer: str, *, content: bytes | None = None
-  ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
     config = self._config
     key = f"{config.prefix}/{self.serialize_pointer(pointer)}"
     url = self._endpoint.with_path(f"/{key}")
@@ -101,11 +96,12 @@ class AliyunOSSStorage(
         credentials=self._credentials,
       )
     )
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
-      timeout=aiohttp.ClientTimeout(total=config.timeout),
-    ) as session:
-      async with session.request(
-        method, url, data=content, headers=request.headers.items(), allow_redirects=False
-      ) as response:
-        yield response
+    return aiohttp.request(
+      method,
+      url,
+      data=content,
+      headers=request.headers.items(),
+      allow_redirects=False,
+      timeout=aiohttp.ClientTimeout(total=self._config.timeout),
+      ssl=http_ssl_context(),
+    )

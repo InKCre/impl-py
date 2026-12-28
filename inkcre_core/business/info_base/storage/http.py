@@ -27,6 +27,12 @@ class StorageContentTooLargeError(ValueError):
   """The configured byte boundary was exceeded while hydrating content."""
 
 
+def check_storage_size(size: int, maximum: int) -> None:
+  """Apply the same object byte limit to writes and remote reads."""
+  if size > maximum:
+    raise StorageContentTooLargeError(f"Storage content exceeded {maximum} bytes")
+
+
 class HTTPStorage(
   Storage[HTTPStorageConfig, bytes],
   stg_type="http",

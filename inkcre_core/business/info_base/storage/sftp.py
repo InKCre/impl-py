@@ -11,7 +11,7 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import StorageContentTooLargeError
+from .http import check_storage_size
 
 
 logger = DiagnosticLogger(__name__)
@@ -64,15 +64,15 @@ class SFTPStorage(
     async with self._connect() as sftp:
       try:
         stream = await sftp.open(path, "rb", encoding=None)
-        content = await stream.read(self._config.max_bytes + 1)
+        content: bytes = await stream.read(self._config.max_bytes + 1)
         await stream.close()
       except _NOT_FOUND as exc:
         raise LookupError(f"Storage object {block_content} not found") from exc
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     return content
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     pointer = str(uuid4())
     async with self._connect() as sftp, self._stage(sftp, content) as staged:
       await sftp.rename(staged, self._object_directory(pointer))
@@ -81,7 +81,7 @@ class SFTPStorage(
   async def update_content(
     self, block_content: str, content: bytes, storage: StorageRepository | None
   ) -> bool:
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     target = self._object_directory(block_content)
     async with self._connect() as sftp, self._stage(sftp, content) as staged:
       try:
@@ -105,12 +105,6 @@ class SFTPStorage(
 
   def _object_directory(self, pointer: str) -> PurePosixPath:
     return self._directory / self.serialize_pointer(pointer)
-
-  def _check_size(self, content: bytes) -> None:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
 
   @asynccontextmanager
   async def _stage(
