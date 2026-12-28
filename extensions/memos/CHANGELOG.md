@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.4.5 - 2026-12-28
+
+### Fixed
+
+- 兼容 Moe Memos 2.2 的新建及编辑请求，分别保存创建和更新时间。校验拒绝时记录脱敏的字段分类与原因。 (#moe-timestamps)
+
+
 ## 0.4.4 - 2026-12-20
 
 ### Changed
