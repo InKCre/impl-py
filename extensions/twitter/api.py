@@ -9,8 +9,7 @@ import html
 from pathlib import Path
 import re
 import typing
-from authlib.integrations.base_client.errors import OAuthError  # pyrefly: ignore[untyped-import]
-from authlib.integrations.httpx_client import AsyncOAuth2Client  # pyrefly: ignore[untyped-import]
+from authlib.integrations.httpx_client import AsyncOAuth2Client, OAuthError  # pyrefly: ignore[untyped-import]
 import httpx
 import pydantic
 import sqlmodel
@@ -19,6 +18,7 @@ import twikit.media
 from utils.datetime_ import get_timestamp
 from .model import TwitterBatch, TwitterID, TwitterIdentity
 from . import Extension
+from .setup_flow import TOKEN_URL, TwitterExtensionState, TwitterSetupConflict
 
 
 class TwitterAPIResult(sqlmodel.SQLModel):
@@ -328,8 +328,6 @@ class OfficialAPI(TwitterAPI):
     *,
     expected_authorization_id: str | None = None,
   ) -> OfficialAPI:
-    from .setup_flow import TwitterSetupConflict
-
     state = await Extension.get_state_async()
     config = Extension.get_config()
     account = state.connected_account(config)
@@ -361,8 +359,6 @@ class OfficialAPI(TwitterAPI):
     return self.__user_id
 
   async def _client(self) -> httpx.AsyncClient:
-    from .setup_flow import TOKEN_URL, TwitterExtensionState, TwitterSetupConflict
-
     latest = await Extension.get_state_async()
     account = latest.connected_account(Extension.get_config())
     if account is None or account.authorization_id != self.__authorization_id:
@@ -401,8 +397,6 @@ class OfficialAPI(TwitterAPI):
     path_params: Mapping[str, str] | None = None,
     query: Mapping[str, str | int] | None = None,
   ) -> dict:
-    from .setup_flow import TwitterExtensionState
-
     def require_reconnect(state: TwitterExtensionState) -> TwitterExtensionState:
       if state.account and state.account.authorization_id == self.__authorization_id:
         state.account.reconnect_required = True

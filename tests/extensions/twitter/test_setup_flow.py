@@ -1,7 +1,9 @@
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 from extensions.twitter import Extension, setup_flow as setup
@@ -10,17 +12,28 @@ from tests.extensions.runtime_support import _TestActiveModel
 
 
 @pytest.fixture
-def app_config(monkeypatch):
+def twitter_provider(monkeypatch):
+  def reply(request):
+    if request.url == setup.TOKEN_URL:
+      return httpx.Response(200, json={"access_token": "test", "scope": "bookmark.read"})
+    assert request.url == setup.CURRENT_USER_URL
+    return httpx.Response(200, json={"data": {"id": "123", "username": "reader"}})
+
+  provider = Mock(side_effect=reply)
+  client = partial(
+    setup.AsyncOAuth2Client, transport=httpx.MockTransport(provider), trust_env=False
+  )
+  monkeypatch.setattr(setup, "AsyncOAuth2Client", client)
+  return provider
+
+
+@pytest.fixture
+def app_config(monkeypatch, twitter_provider):
   config = {"client_id": "app", "client_secret": "original"}
   monkeypatch.setattr(
     setup.PeerManager,
     "get_current_config_async",
     AsyncMock(return_value=SimpleNamespace(http_public_base_url="https://peer.invalid")),
-  )
-  monkeypatch.setattr(
-    setup,
-    "_exchange_code",
-    AsyncMock(return_value=({"scope": "bookmark.read"}, "123", "reader")),
   )
   Extension.bind(_TestActiveModel("inkcre/twitter", config, {}))
   try:
@@ -99,20 +112,20 @@ async def test_unpolled_expired_setup_does_not_require_reset(app_config, monkeyp
 
 @pytest.mark.parametrize("error, status", [("access_denied", 400), (None, 502)])
 async def test_failed_callback_closes_the_transaction_without_replacing_the_account(
-  app_config, monkeypatch, error, status
+  app_config, twitter_provider, error, status
 ):
   assert await callback(await setup.begin_oauth()) == 200
   pending = await setup.begin_oauth()
   before = await Extension.get_state_async()
-  exchange = AsyncMock(side_effect=setup.TwitterProviderError("provider unavailable"))
-  monkeypatch.setattr(setup, "_exchange_code", exchange)
+  twitter_provider.reset_mock()
+  twitter_provider.side_effect = [httpx.Response(200, text="invalid provider response")]
   assert await callback(pending, error=error) == status
-  if error:
-    exchange.assert_not_awaited()
+  assert twitter_provider.call_count == (0 if error else 1)
   after = await Extension.get_state_async()
   assert after.account == before.account
   failed = after.oauth_transactions[pending.id]
-  assert failed.status == "failed" and failed.pkce_verifier is None
+  assert failed.status == "failed"
+  assert failed.pkce_verifier is failed.provider_state is None
 
 
 async def test_wizard_requires_confirmation_and_cancels_live_setup(app_config):

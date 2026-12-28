@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import datetime
 import hashlib
 import html
@@ -8,11 +7,8 @@ import secrets
 import typing
 import uuid
 
-from authlib.integrations.base_client.errors import OAuthError  # pyrefly: ignore[untyped-import]
-from authlib.integrations.httpx_client import (  # pyrefly: ignore[untyped-import]
-  AsyncOAuth2Client,
-  OAuth2Client,
-)
+from authlib.integrations.httpx_client import AsyncOAuth2Client, OAuthError  # pyrefly: ignore[untyped-import]
+from authlib.oauth2 import OAuth2Client  # pyrefly: ignore[untyped-import]
 import fastapi
 from fastapi.responses import HTMLResponse
 import httpx
@@ -40,7 +36,7 @@ def _now() -> datetime.datetime:
 
 
 class TwitterAccount(pydantic.BaseModel):
-  token: dict[str, typing.Any]
+  token: dict[str, object]
   user_id: str
   handle: str
   scopes: tuple[str, ...] = ()
@@ -155,18 +151,6 @@ async def _redirect_uri() -> str:
   return f"{base.rstrip('/')}/twitter/auth/callback"
 
 
-def _pkce_pair() -> tuple[str, str]:
-  verifier = secrets.token_urlsafe(48)
-  digest = hashlib.sha256(verifier.encode()).digest()
-  challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-  return verifier, challenge
-
-
-def _bounded_provider_error(error: BaseException | str) -> str:
-  value = str(error).replace("\r", " ").replace("\n", " ").strip()
-  return (value or "Twitter authorization failed")[:240]
-
-
 def _transaction_view(
   transaction_id: str,
   transaction: OAuthTransaction,
@@ -253,8 +237,19 @@ async def begin_oauth() -> OAuthTransactionView:
     raise TwitterSetupConflict("Configure the Twitter OAuth App first")
   transaction_id = str(uuid.uuid4())
   provider_state = secrets.token_urlsafe(32)
-  verifier, challenge = _pkce_pair()
+  verifier = secrets.token_urlsafe(48)
   redirect_uri = await _redirect_uri()
+  # Preparing the redirect is local. Only the callback needs an HTTP connection.
+  client = OAuth2Client(
+    session=None,
+    client_id=config.client_id,
+    scope=SCOPES,
+    redirect_uri=redirect_uri,
+    code_challenge_method="S256",
+  )
+  authorize_url, _ = client.create_authorization_url(
+    AUTHORIZE_URL, state=provider_state, code_verifier=verifier
+  )
   now = _now()
   transaction = OAuthTransaction(
     status="pending",
@@ -275,32 +270,13 @@ async def begin_oauth() -> OAuthTransactionView:
       for key, value in state.oauth_transactions.items()
       if value.closed_at is None or value.closed_at + TERMINAL_RETENTION > current_time
     }
-    transactions[transaction_id] = transaction
-    ordered = sorted(
+    recent = sorted(
       transactions.items(), key=lambda item: item[1].created_at, reverse=True
-    )[:MAX_TRANSACTIONS]
-    state.oauth_transactions = dict(ordered)
+    )[: MAX_TRANSACTIONS - 1]
+    state.oauth_transactions = {transaction_id: transaction, **dict(recent)}
     return state
 
   await _extension().mutate_state_async(update)
-  client = OAuth2Client(
-    client_id=config.client_id,
-    client_secret=config.client_secret,
-    scope=" ".join(SCOPES),
-    redirect_uri=redirect_uri,
-    token_endpoint_auth_method="client_secret_basic",
-    timeout=10,
-  )
-  try:
-    authorize_url, _ = client.create_authorization_url(
-      AUTHORIZE_URL,
-      state=provider_state,
-      code_verifier=verifier,
-      code_challenge=challenge,
-      code_challenge_method="S256",
-    )
-  finally:
-    typing.cast(httpx.Client, client).close()
   return _transaction_view(transaction_id, transaction, authorize_url=authorize_url)
 
 
@@ -318,7 +294,8 @@ async def _exchange_code(
   config: TwitterExtensionConfig,
   transaction: OAuthTransaction,
   code: str,
-) -> tuple[dict[str, typing.Any], str, str]:
+) -> tuple[dict[str, object], str, str]:
+  step = "token exchange"
   client = AsyncOAuth2Client(
     client_id=config.client_id,
     client_secret=config.client_secret,
@@ -327,60 +304,46 @@ async def _exchange_code(
     timeout=10,
   )
   try:
-    try:
+    async with typing.cast(httpx.AsyncClient, client) as session:
       token = await client.fetch_token(
-        TOKEN_URL,
-        code=code,
-        code_verifier=transaction.pkce_verifier,
+        TOKEN_URL, code=code, code_verifier=transaction.pkce_verifier
       )
-    except OAuthError:
-      raise TwitterProviderError("Twitter rejected the token exchange") from None
-    except httpx.TimeoutException:
-      raise TwitterProviderError("Twitter token exchange timed out") from None
-    except httpx.HTTPStatusError as failure:
-      raise TwitterProviderError(
-        f"Twitter token exchange failed (HTTP {failure.response.status_code})"
-      ) from None
-    except httpx.HTTPError:
-      raise TwitterProviderError("Twitter token exchange request failed") from None
-
-    try:
-      response = await typing.cast(httpx.AsyncClient, client).get(CURRENT_USER_URL)
+      if (
+        not isinstance(token, dict)
+        or not isinstance(token.get("access_token"), str)
+        or not token["access_token"]
+        or not isinstance(token.get("token_type", "bearer"), str)
+      ):
+        raise TwitterProviderError("Twitter token exchange returned an invalid response")
+      step = "current-user lookup"
+      response = await session.get(CURRENT_USER_URL)
       response.raise_for_status()
-    except httpx.TimeoutException:
-      raise TwitterProviderError("Twitter current-user lookup timed out") from None
-    except httpx.HTTPStatusError as failure:
-      status_code = failure.response.status_code
-      if status_code == 402:
-        message = (
-          "Twitter current-user lookup requires X API credits or project access (HTTP 402)"
-        )
-      else:
-        message = f"Twitter current-user lookup failed (HTTP {status_code})"
-      raise TwitterProviderError(message) from None
-    except httpx.HTTPError:
-      raise TwitterProviderError("Twitter current-user lookup request failed") from None
-
-    try:
       payload = response.json()
-      if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
-        raise TwitterProviderError(
-          "Twitter current-user lookup returned an invalid response"
-        )
-      user = payload["data"]
-      user_id = user.get("id")
-      handle = user.get("username")
-      if not isinstance(user_id, str) or not isinstance(handle, str):
-        raise TwitterProviderError(
-          "Twitter current-user lookup returned an incomplete response"
-        )
-      return dict(token), user_id, handle
-    except (TypeError, ValueError):
+  except OAuthError:
+    raise TwitterProviderError("Twitter rejected the token exchange") from None
+  except httpx.TimeoutException:
+    raise TwitterProviderError(f"Twitter {step} timed out") from None
+  except httpx.HTTPStatusError as error:
+    status = error.response.status_code
+    if status == 402 and step == "current-user lookup":
       raise TwitterProviderError(
-        "Twitter current-user lookup returned an invalid response"
+        "Twitter current-user lookup requires X API credits or project access (HTTP 402)"
       ) from None
-  finally:
-    await typing.cast(httpx.AsyncClient, client).aclose()
+    raise TwitterProviderError(f"Twitter {step} failed (HTTP {status})") from None
+  except httpx.HTTPError:
+    raise TwitterProviderError(f"Twitter {step} request failed") from None
+  except (TypeError, ValueError, OverflowError):
+    raise TwitterProviderError(f"Twitter {step} returned an invalid response") from None
+
+  match payload:
+    case {"data": {"id": str(user_id), "username": str(handle)}}:
+      return dict(token), user_id, handle
+    case {"data": dict()}:
+      raise TwitterProviderError(
+        "Twitter current-user lookup returned an incomplete response"
+      )
+    case _:
+      raise TwitterProviderError("Twitter current-user lookup returned an invalid response")
 
 
 async def _claim_callback(provider_state: str) -> tuple[str, OAuthTransaction]:
@@ -417,8 +380,8 @@ async def _authorize(
     return TwitterSetupConflict("OAuth App changed during authorization")
   try:
     token, user_id, handle = await _exchange_code(config, transaction, code)
-  except (httpx.HTTPError, TwitterProviderError) as failure:
-    return TwitterProviderError(_bounded_provider_error(failure))
+  except TwitterProviderError as failure:
+    return failure
   raw_scope = token.get("scope", "")
   scopes = tuple(raw_scope.split()) if isinstance(raw_scope, str) else SCOPES
   return TwitterAccount(
@@ -489,7 +452,7 @@ async def oauth_callback(
     result = await _authorize(transaction, code, error)
     completed = await _finish_callback(transaction_id, transaction, result)
   except TwitterSetupConflict as conflict:
-    return _callback_html(400, "Twitter setup failed", _bounded_provider_error(conflict))
+    return _callback_html(400, "Twitter setup failed", str(conflict))
   if completed.status == "succeeded":
     return _callback_html(200, "Twitter connected", "Authorization completed successfully.")
   message = completed.error or "Twitter authorization failed"
