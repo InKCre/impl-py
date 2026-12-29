@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.39.1 - 2026-12-29
+
+### Fixed
+
+- 修复 PostgreSQL 18 在升级已有关系及写入普通关系名时可能提前执行 JSON 转换的问题。已安装 0.39.0 的实例也需要运行本次迁移。 (#pg18-bindings)
+
+
 ## 0.39.0 - 2026-12-29
 
 ### Added
