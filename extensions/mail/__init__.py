@@ -51,6 +51,7 @@ class Extension(
   @classmethod
   def _init_sources(cls) -> None:
     from .source import Source  # noqa: F401
+    from .archive_source import ArchiveSource  # noqa: F401
 
   @classmethod
   async def on_start_async(cls, app):
@@ -75,6 +76,10 @@ class Extension(
 
   @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
+    from .drafts import register_draft_apis
+
+    register_draft_apis(router)
+
     @router.post("/mime-parts/materialize")
     async def materialize_mime_part(
       body: MimePartMaterializeRequest,

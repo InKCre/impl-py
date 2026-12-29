@@ -6,6 +6,7 @@ from .main import (
   SEMANTIC_RETRIEVAL_CAPABILITY,
   SemanticRetrievalDelegationError,
   SemanticRetrievalError,
+  SemanticIndexPendingError,
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
@@ -24,6 +25,7 @@ __all__ = [
   "SEMANTIC_RETRIEVAL_CAPABILITY",
   "SemanticRetrievalDelegationError",
   "SemanticRetrievalError",
+  "SemanticIndexPendingError",
   "SemanticRetrievalManager",
   "SemanticRetrievalNotConfiguredError",
   "SEMANTIC_MAINTAIN_JOB_TYPE",

@@ -619,3 +619,267 @@ def test_manual_trial_never_schedules_an_unscoped_projection(async_runner):
       async_runner.run(SemanticRetrievalManager.prepare_query("private", None))
   finally:
     async_runner.run(_cleanup(provider_id, profile_id, (), previous))
+
+
+def test_segmented_profile_tracks_direct_writes_and_rejects_late_vectors(
+  async_runner, monkeypatch
+):
+  from inkcre_core.business.feature_retrieval import retrieve_features
+  from inkcre_core.schemas.feature_retrieval import FeatureQuery
+  from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
+
+  register_core_resolvers()
+  run = async_runner.run
+  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  ids = []
+  sent: list[str] = []
+  with TestSession() as db:
+    provider_id, profile_id = _profile(db)
+    a = BlockModel(resolver="core.text.v1", content="archive " + "x" * 2500 + "\n" + ALPHA)
+    b = BlockModel(resolver="core.text.v1", content=BETA)
+    db.add_all([a, b])
+    db.flush()
+    assert a.id and b.id
+    ids.extend((a.id, b.id))
+    db.add(RelationModel(from_=a.id, to_=b.id, content="owns"))
+    db.flush()
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
+      {"id": profile_id},
+    )
+    db.commit()
+
+  def update(content):
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("UPDATE inkcre.blocks SET content=:content WHERE id=:id"),
+        {"content": content, "id": ids[0]},
+      )
+      db.commit()
+
+  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
+    if purpose == "document":
+      sent.extend(inputs)
+      if any("in flight" in part for part in inputs):
+        update("final revision " + BETA)
+    return tuple(_vector(value) for value in inputs)
+
+  async def pending():
+    async with segment_uow() as repo:
+      return await repo.pending()
+
+  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  maintain = SemanticRetrievalManager.maintain
+
+  def matches():
+    return run(
+      SemanticRetrievalManager.retrieve_local(
+        ALPHA, profile_id, VectorRetrievalOptions(min_score=0.9)
+      )
+    ).matches
+
+  try:
+    assert profile_id in run(pending())
+    run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    run(maintain(profile_id, EmbeddingMaintenanceOptions(max_embeddings=1)))
+    assert profile_id in run(pending())
+    run(maintain(profile_id))
+    assert profile_id not in run(pending())
+    hits = matches()
+    assert len(hits) == 2 and hits[0].entity.id == a.id
+    assert hits[0].passage and hits[0].passage.start > 2000
+    assert hits[1].type == "relation" and hits[1].entity.id
+    relation = hits[1].entity.id
+    reader = run(SemanticRetrievalManager.relation_similarity_reader(ALPHA, profile_id))
+    assert run(reader((relation,)))[relation] == pytest.approx(0.95)
+    result = run(
+      retrieve_features(
+        FeatureQuery(query=ALPHA, profile=profile_id, features=("lexical", "semantic"))
+      )
+    )
+    assert not result.errors
+    assert result.items[0].entity == f"block:{a.id}"
+    assert {r.feature for r in result.items[0].reasons} == {"semantic", "lexical"}
+    sent.clear()
+    update("archive " + "x" * 2500 + "\n" + ALPHA + " edited")
+    assert not matches() and not run(reader((relation,)))
+    run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    run(maintain(profile_id))
+    assert matches() and not any("x" * 2000 in item for item in sent)
+    update("in flight " + ALPHA)
+    run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    run(maintain(profile_id))
+    assert not matches() and profile_id in run(pending())
+    run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    run(maintain(profile_id))
+    assert not any(hit.type == "block" for hit in matches())
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id=:id"), {"id": a.id}
+      )
+      db.commit()
+    assert not matches()
+    assert not run(reader((relation,)))
+  finally:
+    run(_cleanup(provider_id, profile_id, tuple(ids), previous))
+
+
+def test_automatic_index_and_grouped_representation(
+  async_runner, job_execution, monkeypatch
+):
+  import asyncio
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.business.semantic_retrieval.job import (
+    schedule_automatic_semantic_maintenance,
+  )
+  from inkcre_core.business.semantic_retrieval.main import query_execution
+  from inkcre_core.business.feature_retrieval import retrieve_features
+  from inkcre_core.schemas.feature_retrieval import FeatureQuery
+  from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
+  from inkcre_core.schemas.pagination import InvalidCursor
+  from inkcre_core.business.ai.budget import AIQuotaExceeded
+
+  register_core_resolvers()
+  run = async_runner.run
+  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  sent = []
+  block_ids = []
+  with TestSession() as db:
+    provider, profile = _profile(db)
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
+      {"id": profile},
+    )
+    owner = BlockModel(resolver="core.text.v1", content=BETA)
+    part = BlockModel(resolver="core.text.v1", content=ALPHA)
+    db.add_all((owner, part))
+    db.flush()
+    assert owner.id and part.id
+    block_ids.extend([owner.id, part.id])
+    db.add(
+      RelationModel(from_=owner.id, to_=part.id, content="core.representation.original")
+    )
+    db.commit()
+
+  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
+    sent.append((purpose, inputs))
+    if "no more budget" in inputs:
+      raise AIQuotaExceeded
+    return tuple(_vector(text) for text in inputs)
+
+  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+
+  async def scenario():
+    await DeploymentConfigService.replace(
+      SEMANTIC_RETRIEVAL_CONFIG_KEY,
+      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+      {"default_profile": profile},
+    )
+    await JobManager.sync_job_types()
+    await LexicalRetrievalManager.maintain(materialize_missing=False)
+    cold = await retrieve_features(
+      FeatureQuery(query=ALPHA, features=("lexical", "semantic"))
+    )
+    assert cold.items and cold.errors and cold.errors[0].feature == "semantic"
+    assert "no searchable passages" in cold.errors[0].message
+    assert not sent
+    options = EmbeddingMaintenanceOptions()
+    assert await schedule_automatic_semantic_maintenance(options)
+    async with asyncio.timeout(15):
+      while True:
+        async with segment_uow() as repo:
+          if profile not in await repo.pending():
+            # Claims also leave the pending set. Check committed readiness.
+            with TestSession() as db:
+              if (
+                db.connection()
+                .execute(
+                  sqlalchemy.text("""
+                SELECT count(*) FROM inkcre_internal.semantic_index_targets
+                WHERE profile=:profile AND block=ANY(:ids) AND indexed_at IS NOT NULL
+              """),
+                  {"profile": profile, "ids": block_ids},
+                )
+                .scalar()
+                == 2
+              ):
+                break
+        await asyncio.sleep(0.1)
+    assert sent and all(purpose == "document" for purpose, _ in sent)
+    with query_execution():
+      result = await retrieve_features(
+        FeatureQuery(query=ALPHA, features=("lexical", "semantic"))
+      )
+      assert not result.errors
+      assert result.items[0].entity == f"block:{owner.id}"
+      assert f"block:{part.id}" not in [item.entity for item in result.items]
+      first = await SemanticRetrievalManager.retrieve(
+        ALPHA, options=VectorRetrievalOptions(limit=1)
+      )
+      assert first.next_cursor
+      await SemanticRetrievalManager.relation_similarity_reader(ALPHA, None)
+      assert sum(purpose == "query" for purpose, _ in sent) == 1
+    with pytest.raises(InvalidCursor):
+      await SemanticRetrievalManager.retrieve(
+        ALPHA,
+        options=VectorRetrievalOptions(limit=1),
+        cursor=f"{profile + 1}/" + first.next_cursor.split("/", 1)[1],
+      )
+    assert sum(purpose == "query" for purpose, _ in sent) == 1
+    await retrieve_features(FeatureQuery(query=ALPHA, features=("lexical",)))
+    assert sum(purpose == "query" for purpose, _ in sent) == 1
+    limited = await retrieve_features(
+      FeatureQuery(query="no more budget", features=("lexical", "semantic"))
+    )
+    assert limited.errors and limited.errors[0].message == "AI budget unavailable"
+
+  try:
+    run(scenario())
+  finally:
+    run(_cleanup(provider, profile, tuple(block_ids), previous))
+
+
+def test_expired_claim_cannot_replace_a_new_attempt(async_runner):
+  from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
+
+  run = async_runner.run
+  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  with TestSession() as db:
+    provider, profile = _profile(db)
+    item = BlockModel(resolver="core.text.v1", content=ALPHA)
+    db.add(item)
+    db.flush()
+    assert item.id
+    identity = item.id
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
+      {"id": profile},
+    )
+    db.commit()
+
+  async def scenario():
+    async with segment_uow() as repo:
+      first = await repo.claim(profile, 100)
+      old = next(t for t in first if t.block == identity)
+    async with segment_uow() as repo:
+      assert all(t.block != identity for t in await repo.claim(profile, 100))
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("""
+          UPDATE inkcre_internal.semantic_index_targets SET due_at=now()-interval '1 second'
+          WHERE id=:id
+        """),
+        {"id": old.id},
+      )
+      db.commit()
+    async with segment_uow() as repo:
+      new = next(t for t in await repo.claim(profile, 100) if t.block == identity)
+      assert new.attempt != old.attempt
+      assert not await repo.finish(old, [], None)
+      assert await repo.finish(new, [], "rate_limited", 60)
+      assert profile not in await repo.pending()
+
+  try:
+    run(scenario())
+  finally:
+    run(_cleanup(provider, profile, (identity,), previous))

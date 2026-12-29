@@ -5142,6 +5142,16 @@
             "maximum": 1.0,
             "minimum": -1.0,
             "title": "Score"
+          },
+          "passage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PassageEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -5518,6 +5528,11 @@
           "ai_model": {
             "type": "integer",
             "title": "Ai Model"
+          },
+          "segmented": {
+            "type": "boolean",
+            "title": "Segmented",
+            "default": false
           },
           "dimensions": {
             "type": "integer",
@@ -6968,6 +6983,29 @@
         ],
         "title": "ObservationStatus"
       },
+      "PassageEvidence": {
+        "properties": {
+          "source": {
+            "type": "integer",
+            "title": "Source"
+          },
+          "start": {
+            "type": "integer",
+            "title": "Start"
+          },
+          "end": {
+            "type": "integer",
+            "title": "End"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "start",
+          "end"
+        ],
+        "title": "PassageEvidence"
+      },
       "PostgreSQLPosition": {
         "properties": {
           "backend": {
@@ -7217,6 +7255,16 @@
             "maximum": 1.0,
             "minimum": -1.0,
             "title": "Score"
+          },
+          "passage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PassageEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,

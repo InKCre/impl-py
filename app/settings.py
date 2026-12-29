@@ -87,7 +87,7 @@ class Settings(BaseSettings):
   )
   peer_http_timeout_seconds: float = Field(default=30, gt=0)
 
-  semantic_retrieval_maintenance_interval_seconds: int = Field(default=60, gt=0)
+  semantic_retrieval_maintenance_interval_seconds: int = Field(default=60, ge=0)
   semantic_retrieval_maintenance_max_embeddings: int = Field(default=100, gt=0)
   semantic_retrieval_maintenance_batch_size: int = Field(default=20, gt=0)
   semantic_retrieval_maintenance_scan_page_size: int = Field(default=100, gt=0)

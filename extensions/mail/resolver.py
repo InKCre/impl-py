@@ -465,6 +465,16 @@ class MailFlagResolver(
     return format_label("mail flag", flag.name)
 
 
+def resolve_mime_content(root: CanonicalMimePart, content: bytes) -> tuple[str, bytes]:
+  """Choose the same content Resolver for materialized live and archive MIME."""
+  declared = ResolverManager.match_media_type(root.media_type)
+  detected = ResolverManager.match_media_type(detect_media_type(content))
+  resolver_id = declared or detected or "core.file.v1"
+  if resolver_id in {TEXT_RESOLVER, HTML_RESOLVER}:
+    content = decode_part(content, root.charset).encode("utf-8")
+  return resolver_id, content
+
+
 class MailMimePartResolver(
   Resolver[SolvedMimePart, str],
   rso_type=MIME_PART_RESOLVER,
@@ -503,11 +513,7 @@ class MailMimePartResolver(
     except MailAdapterError as error:
       raise MailMaterializationUnavailable(str(error)) from error
     content = decode_transfer(raw, root.transfer_encoding)
-    declared = ResolverManager.match_media_type(root.media_type)
-    detected = ResolverManager.match_media_type(detect_media_type(content))
-    resolver_id = declared or detected or "core.file.v1"
-    if resolver_id in {TEXT_RESOLVER, HTML_RESOLVER}:
-      content = decode_part(content, root.charset).encode("utf-8")
+    resolver_id, content = resolve_mime_content(root, content)
 
     source_id = source.id
     async with source_uow() as uow:

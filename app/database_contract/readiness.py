@@ -408,6 +408,8 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
     internal_tables = _acl_rows(internal_table_acl_rows)
     for table, required in (
       ("publication_snapshots", {"SELECT", "INSERT", "DELETE", "TRUNCATE"}),
+      ("semantic_index_targets", {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"}),
+      ("semantic_segments", {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"}),
       ("ai_cost_reservations", {"SELECT", "INSERT", "UPDATE"}),
     ):
       if internal_tables.get((table, CORE_RUNTIME_ROLE)) != required:
