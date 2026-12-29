@@ -1,5 +1,4 @@
 from collections import Counter, defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
@@ -12,7 +11,6 @@ from .domain import (
   fail,
   is_transfer,
   period_bounds,
-  signed,
 )
 from .graph import Data, Graph, require_node, row_id, view
 from .ledger import (
@@ -49,27 +47,6 @@ def selected(rule: Data, account: Data) -> bool:
   )
 
 
-def metric_value(
-  metric: str,
-  kind: str,
-  data: Balance,
-  parties: Iterable[tuple[Fraction, Fraction]],
-) -> Fraction:
-  """Measure an account, or one posting's share of it when tracing.
-
-  Each party entry pairs the party's whole balance, which decides whether it counts,
-  with the amount to include.
-  """
-  if metric in {"party_debit", "party_credit"}:
-    direction = 1 if metric == "party_debit" else -1
-    return sum(
-      (amount for balance, amount in parties if balance * direction > 0), Fraction()
-    )
-  if kind == "income-statement":
-    metric = "income_movement" if metric == "closing" else f"income_{metric}"
-  return getattr(data, metric)
-
-
 def party_accounts(definition: Data, accounts: dict[int, Data]) -> set[int]:
   rules = [
     rule
@@ -101,8 +78,33 @@ class ReportDetails:
   flows: defaultdict[str | None, Fraction] = field(
     default_factory=lambda: defaultdict(Fraction)
   )
-  flow_trace: list[tuple[Data, str | None, Fraction]] = field(default_factory=list)
+  flow_trace: list[tuple[int, str | None, Fraction]] = field(default_factory=list)
   unclassified_count: int = 0
+
+  def apply(
+    self,
+    rules: list[tuple["Amount", str, int]],
+    identity: int,
+    balance: Balance,
+    posting: int | None = None,
+    party: int | None = None,
+  ) -> None:
+    """Apply the same rules to a balance or to one posting contributing to it."""
+    for amount, metric, sign in rules:
+      if metric in {"party_debit", "party_credit"}:
+        # Select a party by its total balance, even when explaining a single posting.
+        direction = 1 if metric == "party_debit" else -1
+        if posting is None:
+          value = sum(
+            (v for v in self.parties[identity].values() if v * direction > 0), Fraction()
+          )
+        elif self.parties[identity][party] * direction > 0:
+          value = balance.closing
+        else:
+          continue
+      else:
+        value = getattr(balance, metric)
+      amount.add(value * sign, posting)
 
   def add_flow(self, code: str | None, value: Fraction, count: int = 1) -> None:
     self.flows[code] += value
@@ -173,29 +175,34 @@ async def collect_details(
           code = flow_code(account, override)
           data.add_flow(code, value)
           if trace:
-            data.flow_trace.append((posting_source(doc, line, evidence), code, value))
+            data.flow_trace.append((line["id"], code, value))
   return details, history
 
 
-class RowSources:
-  """Reverse index for applying a row's calculation to its supporting postings."""
+@dataclass
+class Amount:
+  """A report line and the postings that explain its value."""
 
-  def __init__(self) -> None:
-    self.accounts: defaultdict[int, list[tuple[str, Data]]] = defaultdict(list)
-    self.builtins: defaultdict[str, list[str]] = defaultdict(list)
-    self.flows: defaultdict[str, list[tuple[str, int]]] = defaultdict(list)
+  value: Fraction = Fraction()
+  postings: dict[int, Fraction] = field(default_factory=dict)
 
+  def add(self, value: Fraction, posting: int | None = None) -> None:
+    if posting is None:
+      self.value += value
+    elif value:
+      self.postings[posting] = self.postings.get(posting, 0) + value
 
-def report_row(
-  key: str, label: str, value: Fraction, accounts: Iterable[int] = (), **fields: str
-) -> Data:
-  return {
-    "key": key,
-    "label": label,
-    "value": exact(value),
-    "accounts": sorted(accounts),
-    **fields,
-  }
+  def include(self, other: "Amount", sign: int) -> None:
+    self.value += sign * other.value
+    for identity, value in other.postings.items():
+      self.add(sign * value, identity)
+
+  def trace(self, sources: dict[int, Data]) -> list[Data]:
+    return [
+      {**sources[identity], "amount": exact(value)}
+      for identity, value in self.postings.items()
+      if value
+    ]
 
 
 async def build_report(  # noqa: PLR0913
@@ -215,28 +222,77 @@ async def build_report(  # noqa: PLR0913
   book = settings["id"]
   accounts = context.accounts
   summary = await balances(graph, book, start, end, periods=context.periods)
-  # One account contributes to both its category and, independently, cash.
   closing = defaultdict(Fraction)
   movement = defaultdict(Fraction)
   earned = defaultdict(Fraction)
   relevant: set[int] = set()
+  coverage = defaultdict(Counter)
+  flow_by_code = details.flows
+  rules: defaultdict[int, list[tuple[Amount, str, int]]] = defaultdict(list)
+  flows: defaultdict[str | None, list[tuple[Amount, int]]] = defaultdict(list)
+  amounts: dict[str, Amount] = {}
+  rows: list[Data] = []
+  builtins: defaultdict[str, Amount] = defaultdict(Amount)
+  for spec in definition["rows"]:
+    name = spec["key"]
+    amount = amounts[name] = builtins[spec["builtin"]] if spec["builtin"] else Amount()
+    used: set[int] = set()
+    for rule in spec["rules"]:
+      metric = rule["metric"]
+      if kind == "income-statement":
+        metric = "income_movement" if metric == "closing" else f"income_{metric}"
+      for identity, account in accounts.items():
+        if selected(rule, account):
+          used.add(identity)
+          rules[identity].append((amount, metric, rule["sign"]))
+          if not spec["supplemental"]:
+            coverage[identity][metric if metric.startswith("party_") else "normal"] += 1
+    for code in spec["cash_flows"]:
+      flows[code].append((amount, spec["cash_sign"]))
+    rows.append(dict(key=name, label=spec["label"], value=None, accounts=sorted(used)))
+  if kind == "cash-flow" and "unclassified" not in builtins:
+    fallback = "__unclassified__"
+    suffix = 1
+    while fallback in amounts:
+      suffix += 1
+      fallback = f"__unclassified__{suffix}"
+    amounts[fallback] = builtins["unclassified"]
+    rows.append(dict(key=fallback, label="未归类现金流", value=None, accounts=[]))
+
+  if "unclassified" in builtins:
+    flows[None].append((builtins["unclassified"], 1))
+
   cash_open = cash_close = Fraction()
   for identity, account in accounts.items():
     balance = summary[identity]
     category = account["category"]
     end_balance = balance.closing
-    activity = balance.income_movement
     closing[category] += end_balance
     movement[category] += end_balance - balance.opening
-    earned[category] += activity
+    earned[category] += balance.income_movement
+    if kind == "trial-balance":
+      name = f"account-{identity}"
+      amounts[name] = Amount()
+      rules[identity].append((amounts[name], "closing", 1))
+      label = f"{account['code']} {account['name']}"
+      rows.append(
+        dict(key=name, label=label, value=None, accounts=[identity], **balance.json())
+      )
     if account["cash"]:
       cash_open += balance.opening
       cash_close += end_balance
+      for metric in ("opening", "closing"):
+        if amount := builtins.get(f"{metric}_cash"):
+          rules[identity].append((amount, metric, 1))
     if category in {"income", "expense"}:
-      if kind == "income-statement" and activity:
+      if "earnings" in builtins:
+        rules[identity].append((builtins["earnings"], "closing", -1))
+      if kind == "income-statement" and balance.income_movement:
         relevant.add(identity)
     elif kind == "balance-sheet" and end_balance:
       relevant.add(identity)
+    if targets := rules.get(identity):
+      details.apply(targets, identity, balance)
 
   assets = closing["asset"] + closing["cost"]
   liabilities = -closing["liability"]
@@ -245,63 +301,44 @@ async def build_report(  # noqa: PLR0913
   profit = -earned["income"] - earned["expense"]
   equity_change = -movement["equity"] - movement["income"] - movement["expense"]
   other_equity_change = -earned["equity"]
-  parties = details.parties
-  flow_by_code = details.flows
-
-  known: dict[str, Fraction] = {}
-  rows: list[Data] = []
-  coverage = defaultdict(Counter)
-  sources = RowSources()
-  builtins = {
-    "earnings": unclosed_profit,
-    "unclassified": flow_by_code[None],
-    "opening_cash": cash_open,
-    "closing_cash": cash_close,
-  }
-  if kind == "trial-balance":
-    for identity, account in accounts.items():
-      balance = summary[identity]
-      rows.append(
-        report_row(
-          f"account-{identity}",
-          f"{account['code']} {account['name']}",
-          balance.closing,
-          (identity,),
-          **balance.json(),
+  sources: dict[int, Data] = {}
+  for doc, lines, evidence in history:
+    if doc["date"] > end:
+      continue
+    for line in lines:
+      identity, posting = line["account_id"], line["id"]
+      sources[posting] = posting_source(doc, line, evidence)
+      if targets := rules.get(identity):
+        share = Balance()
+        share.add(
+          line["side"],
+          Fraction(line["base_value"]),
+          opening=doc["date"] < start,
+          transfer=is_transfer(doc),
         )
-      )
+        details.apply(
+          targets,
+          identity,
+          share,
+          posting,
+          line["dimensions"].get("party"),
+        )
+  for code, targets in flows.items():
+    for amount, sign in targets:
+      amount.add(sign * flow_by_code[code])
+  for posting, code, value in details.flow_trace:
+    for amount, sign in flows.get(code, ()):
+      amount.add(sign * value, posting)
   for spec in definition["rows"]:
-    value = Fraction()
-    used: set[int] = set()
-    for rule in spec["rules"]:
-      for identity, account in accounts.items():
-        if selected(rule, account):
-          metric = rule["metric"]
-          value += rule["sign"] * metric_value(
-            metric,
-            kind,
-            summary[identity],
-            ((balance, balance) for balance in parties[identity].values()),
-          )
-          used.add(identity)
-          if trace:
-            sources.accounts[identity].append((spec["key"], rule))
-          if not spec["supplemental"]:
-            coverage[identity][metric if metric.startswith("party_") else "normal"] += 1
     for reference, sign in spec["terms"].items():
-      value += sign * known[reference]
-    for code in spec["cash_flows"]:
-      sign = spec["cash_sign"]
-      value += sign * flow_by_code[code]
-      sources.flows[code].append((spec["key"], sign))
-    if builtin := spec["builtin"]:
-      value += builtins[builtin]
-      sources.builtins[builtin].append(spec["key"])
-    known[spec["key"]] = value
-    rows.append(report_row(spec["key"], spec["label"], value, used))
+      amounts[spec["key"]].include(amounts[reference], sign)
+  for row in rows:
+    row["value"] = exact(amounts[row["key"]].value)
 
   if kind == "balance-sheet":
-    relevant.update(key for key, amounts in parties.items() if any(amounts.values()))
+    relevant.update(
+      key for key, amounts in details.parties.items() if any(amounts.values())
+    )
   mapping_issues = []
   for identity in sorted(relevant):
     counts = coverage[identity]
@@ -316,8 +353,8 @@ async def build_report(  # noqa: PLR0913
       )
   duplicate_flows = sorted(
     code
-    for code, targets in sources.flows.items()
-    if len(targets) > 1 and flow_by_code[code]
+    for code, targets in flows.items()
+    if code is not None and len(targets) > 1 and flow_by_code[code]
   )
   checks = [
     check("accounting_equation", assets - liabilities - equity - unclosed_profit),
@@ -338,15 +375,7 @@ async def build_report(  # noqa: PLR0913
         unclassified_count=details.unclassified_count,
       )
     )
-    if not sources.builtins["unclassified"]:
-      fallback = "__unclassified__"
-      suffix = 1
-      while fallback in known:
-        suffix += 1
-        fallback = f"__unclassified__{suffix}"
-      sources.builtins["unclassified"].append(fallback)
-      rows.append(report_row(fallback, "未归类现金流", flow_by_code[None]))
-  totals = {name: known[key] for name, key in definition.get("totals", {}).items()}
+  totals = {name: amounts[k].value for name, k in definition.get("totals", {}).items()}
   if "assets" in totals and "liabilities_and_equity" in totals:
     checks.append(
       check(
@@ -396,7 +425,7 @@ async def build_report(  # noqa: PLR0913
     },
   }
   if trace:
-    report["trace"] = trace_rows(definition, report, accounts, sources, details, history)
+    report["trace"] = {key: amount.trace(sources) for key, amount in amounts.items()}
   return report
 
 
@@ -410,80 +439,6 @@ def check(key: str, difference: Fraction | int, **details) -> Data:
     "difference": exact(Fraction(difference)),
     **details,
   }
-
-
-def trace_rows(  # noqa: PLR0913
-  definition: Data,
-  report: Data,
-  accounts: dict[int, Data],
-  sources: RowSources,
-  details: ReportDetails,
-  history: list[Entry],
-) -> dict:
-  kind = definition["kind"]
-  start, end = report["start"], report["end"]
-  base_rows: defaultdict[str, dict[int, Data]] = defaultdict(dict)
-  builtins = sources.builtins
-  cash = {i for i, row in accounts.items() if row["cash"]}
-  earnings = {i for i, row in accounts.items() if row["category"] in {"income", "expense"}}
-
-  def record(key: str, posting: Data, value: Fraction) -> None:
-    if not value:
-      return
-    rows = base_rows[key]
-    if entry := rows.get(posting["posting_id"]):
-      entry["amount"] += value
-    else:
-      rows[posting["posting_id"]] = {**posting, "amount": value}
-
-  for doc, lines, evidence in history:
-    if doc["date"] > end:
-      continue
-    opening = doc["date"] < start
-    for line in lines:
-      identity = line["account_id"]
-      posting = posting_source(doc, line, evidence)
-      if kind == "trial-balance":
-        record(f"account-{identity}", posting, signed(line))
-      if rules := sources.accounts.get(identity):
-        share = Balance()
-        share.add(
-          line["side"],
-          Fraction(line["base_value"]),
-          opening=opening,
-          transfer=is_transfer(doc),
-        )
-        party = (details.parties[identity][line["dimensions"].get("party")], signed(line))
-        for key, rule in rules:
-          value = metric_value(rule["metric"], kind, share, (party,))
-          record(key, posting, rule["sign"] * value)
-      if identity in earnings:
-        for key in builtins["earnings"]:
-          record(key, posting, -signed(line))
-      if identity in cash:
-        for key in builtins["closing_cash"]:
-          record(key, posting, signed(line))
-        if opening:
-          for key in builtins["opening_cash"]:
-            record(key, posting, signed(line))
-  for posting, code, value in details.flow_trace:
-    if code is None:
-      for key in builtins["unclassified"]:
-        record(key, posting, value)
-    else:
-      for key, sign in sources.flows[code]:
-        record(key, posting, value * sign)
-  for spec in definition["rows"]:
-    for reference, sign in spec["terms"].items():
-      for entry in base_rows[reference].values():
-        record(spec["key"], entry, sign * entry["amount"])
-  result: dict[str, list[Data]] = {}
-  for row in report["rows"]:
-    key = row["key"]
-    result[key] = [item for item in base_rows.pop(key, {}).values() if item["amount"]]
-    for item in result[key]:
-      item["amount"] = exact(item["amount"])
-  return result
 
 
 def comparison_window(mode: str, start: str, end: str, fiscal_month: int, *, annual: bool):
