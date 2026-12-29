@@ -1,12 +1,4 @@
 from .bootstrap import register_core_agent_tools
-from .compaction import (
-  CompactionConfig,
-  CompactionPlan,
-  estimate_message_tokens,
-  estimate_messages_tokens,
-  estimate_text_tokens,
-  select_compaction_cut,
-)
 from .contracts import (
   AgentError,
   AgentNotFoundError,
@@ -52,9 +44,7 @@ __all__ = [
   "AgentTurnActiveError",
   "BoundAgentTool",
   "BranchSummaryEntry",
-  "CompactionConfig",
   "CompactionEntry",
-  "CompactionPlan",
   "CustomEntry",
   "DuplicateAgentToolRegistrationError",
   "MessageEntry",
@@ -73,11 +63,7 @@ __all__ = [
   "branch_messages",
   "build_llm_messages",
   "entries_from_messages",
-  "estimate_message_tokens",
-  "estimate_messages_tokens",
-  "estimate_text_tokens",
   "get_branch",
   "register_core_agent_tools",
-  "select_compaction_cut",
   "validate_session_tree",
 ]

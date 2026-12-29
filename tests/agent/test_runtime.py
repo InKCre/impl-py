@@ -12,7 +12,6 @@ from inkcre_core.business.agent import (
   AgentTurnActiveError,
   BoundAgentTool,
   BranchSummaryEntry,
-  CompactionConfig,
   CompactionEntry,
   CustomEntry,
   Thread,
@@ -20,30 +19,16 @@ from inkcre_core.business.agent import (
   ToolExecutionError,
   ToolOutputTruncationConfig,
   TurnTermination,
-  build_llm_messages,
-  estimate_text_tokens,
-)
-from inkcre_core.business.agent.compaction import (
-  CompactionPlan,
-  estimate_messages_tokens,
-  select_compaction_cut,
-  summarize_for_compaction,
 )
 from inkcre_core.business.agent.session import entries_from_messages
-from inkcre_core.business.agent.truncation import truncate_tool_result
 from inkcre_core.business.ai import AIManager
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  AudioContentPart,
-  ImageContentPart,
   NamedToolChoice,
   SystemMessage,
-  TextContentPart,
   ToolCall,
-  ToolResult,
   ToolResultMessage,
   UserMessage,
-  VideoContentPart,
 )
 from tests.agent.runtime import make_thread, script_model
 
@@ -64,7 +49,7 @@ _user = UserMessage.from_text
 
 
 async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
-  lines = [f"line-{i:04d} " + "x" * 90 for i in range(250)]
+  lines = [f"line-{i:04d} 片段🌿 " + "x" * 90 + r"\n" for i in range(250)]
   payload = {"results": [{"result": "\n".join(lines) + "\nTAIL-MARKER"}]}
   logs = [f"log-{i:03d}\n" for i in range(250)]
   calls = tuple(
@@ -87,9 +72,7 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
       _tool("logs", lambda _: "".join(logs)),
       _tool("raw", lambda _: "Z" * 10_000, truncate_output=False),
     ),
-    runtime=AgentRuntimeConfig(
-      truncation=ToolOutputTruncationConfig(max_chars=4_000, max_lines=60)
-    ),
+    runtime=AgentRuntimeConfig(truncation=ToolOutputTruncationConfig(max_chars=4_000)),
   )
   assert await thread.start_turn(_user("go")) == TurnTermination.COMPLETED
 
@@ -98,7 +81,7 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
   assert READ_TOOL_OUTPUT_TOOL in {tool.id for tool in exposed.args[2]}
   document, short, head, raw = exposed.args[1][-1].results
   assert short.content == {"ok": True} and raw.content == "Z" * 10_000
-  assert head.content["content"] == "".join(logs[:60])
+  assert head.content == "".join(logs)
   (error,) = finished.args[1][-1].results
   assert error.is_error and error.content["error"] == "unknown_output_id"
 
@@ -118,11 +101,12 @@ async def test_tool_output_truncation_and_lossless_pagination(monkeypatch):
       break
     page = thread.read_tool_output(output_id=page["output_id"], offset=page["next_offset"])
   assert json.loads(rendered) == payload
+  assert page["total_lines"] == 1 and "片段🌿" in rendered
 
 
-@pytest.mark.parametrize("marker", ["note", "branch"])
-def test_saved_marker_for_replay_and_next_compaction(marker):
-  note = CustomEntry(id="note", custom_type="annotation")
+async def test_saved_summary_replays_selected_context_on_next_turn(monkeypatch):
+  system, hidden = entries_from_messages([SystemMessage(content="rule"), _user("old")])
+  note = CustomEntry(id="note", parent_id=hidden.id, custom_type="annotation")
   branch = BranchSummaryEntry(
     id="branch", parent_id=note.id, from_entry_id="fork", summary="kept"
   )
@@ -130,87 +114,51 @@ def test_saved_marker_for_replay_and_next_compaction(marker):
   summary = CompactionEntry(
     id="summary",
     parent_id=user.id,
-    first_kept_entry_id=marker,
+    first_kept_entry_id=note.id,
     summary="prior",
     tokens_before=20,
     compacted_count=1,
   )
   (tail,) = entries_from_messages([_user("after")], start_parent_id=summary.id)
-  entries = (note, branch, user, summary, tail)
-  prior, kept, *recent = build_llm_messages(entries, None)
+  state = ThreadState(
+    model=1,
+    tools=(),
+    tool_choice=None,
+    max_model_calls_per_turn=1,
+    entries=(system, hidden, note, branch, user, summary, tail),
+  )
+  chat = script_model(monkeypatch, AssistantMessage(content="ok"))
+  thread = Thread(ThreadState.model_validate_json(state.model_dump_json()), ())
+  await thread.start_turn(_user("next"))
+  (only_call,) = chat.await_args_list
+  rule, prior, kept, *recent = only_call.args[1]
+  assert rule == system.message and hidden.message in thread.messages
   assert isinstance(prior, UserMessage) and isinstance(kept, UserMessage)
   for message, expected in ((prior, "prior"), (kept, "kept")):
     assert any(part.type == "text" and expected in part.text for part in message.content)
-  assert recent == [user.message, tail.message]
-  plan = select_compaction_cut(
-    entries, None, keep_recent_tokens=1, min_messages_to_compact=2
-  )
-  if marker == "note":
-    assert plan is None
-  else:
-    assert plan is not None and plan.entries_to_summarize == (branch, user)
-    assert plan.first_kept_entry_id == tail.id
+  assert recent == [user.message, tail.message, _user("next")]
 
 
-@pytest.mark.parametrize("context_window_tokens", [2_048, None])
-async def test_auto_compaction_preserves_tool_pairs_and_history(
-  monkeypatch, context_window_tokens
-):
-  assert estimate_text_tokens("你好世界hello") > 2
-  calls = iter(
-    [
-      AssistantMessage(
-        tool_calls=(ToolCall(id=f"call-{step}", tool="echo", arguments={"value": "abc"}),)
-      )
-      for step in range(1, 5)
-    ]
-    + [AssistantMessage(content="finished")]
-  )
-  summaries: list[str] = []
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    if tools:
-      return next(calls)
-    assert tool_choice is None
-    summaries.append(f"SUMMARY-{len(summaries)}: kept facts")
-    return AssistantMessage(content=summaries[-1])
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
+async def test_small_context_adds_no_calls_and_preserves_the_original_task(monkeypatch):
+  calls = [
+    AssistantMessage(tool_calls=(ToolCall(id=str(i), tool="echo", arguments={}),))
+    for i in range(4)
+  ]
+  chat = script_model(monkeypatch, *calls, AssistantMessage(content="done"))
+  payload = "长文🌿" * 1_500
   thread = make_thread(
-    (_tool("echo", lambda input: {"echo": input.value * 750}),),
-    context_window_tokens=context_window_tokens,
-    runtime=AgentRuntimeConfig(
-      truncation=ToolOutputTruncationConfig(enabled=False),
-      compaction=CompactionConfig(
-        enabled=True,
-        keep_recent_tokens=300,
-        min_messages_to_compact=2,
-      ),
-    ),
+    (_tool("echo", lambda _: payload),), budget=5, context_window_tokens=1_024
   )
-  initial = "start " * 90_000 if context_window_tokens is None else "start"
-  outcome = await thread.start_turn(_user(initial))
-  assert outcome == TurnTermination.COMPLETED
-  assert thread.context_window_tokens == context_window_tokens
-  saved = thread.snapshot
-  compacted = [e for e in saved.entries if isinstance(e, CompactionEntry)]
-  if context_window_tokens is None:
-    assert not summaries and not compacted
-  else:
-    assert compacted[-1].summary == summaries[-1]
-    assert compacted[-1].details["tools_used"] == ["echo"]
-    llm_view = build_llm_messages(saved.entries, saved.leaf_id)
-    assert isinstance(llm_view[0], SystemMessage)
-    assert isinstance(llm_view[1], UserMessage)
-    assert isinstance(llm_view[1].content[0], TextContentPart)
-    assert "[Context Compaction Summary]" in llm_view[1].content[0].text
-    assert not isinstance(llm_view[2], ToolResultMessage)
-
-  assert any(
-    isinstance(m, ToolResultMessage) and m.results[0].tool_call_id == "call-1"
-    for m in thread.messages
-  )
+  initial = _user("read all four")
+  assert await thread.start_turn(initial) == TurnTermination.COMPLETED
+  assert chat.await_count == 5
+  history = chat.await_args_list[-1].args[1]
+  assert history == thread.messages[:-1] and history[1] == initial
+  assert [m.results[0].content for m in history if isinstance(m, ToolResultMessage)] == [
+    payload
+  ] * 4
+  saved = ThreadState.model_validate_json(thread.snapshot.model_dump_json())
+  assert saved.messages == thread.messages and not saved.entries
 
 
 async def test_abort_preserves_only_committed_steps(monkeypatch):
@@ -236,18 +184,6 @@ async def test_abort_preserves_only_committed_steps(monkeypatch):
   assert thread.messages[-1] == answer
 
   assert not thread.abort()
-
-
-def test_json_line_limit_distinguishes_escaped_newlines_from_literal_text():
-  result, record = truncate_tool_result(
-    "list_tool",
-    ToolResult(tool_call_id="c1", content=["literal \\n and a\nb", "c\nd"]),
-    lambda: "out_1",
-    ToolOutputTruncationConfig(max_lines=4),
-  )
-  assert record is not None and record.total_lines == 6
-  assert isinstance(result.content, dict) and result.content["truncated"]
-  assert str(result.content["content"]).endswith("c\\n")
 
 
 async def test_cancel_discards_unfinished_batch_including_spilled_output(monkeypatch):
@@ -292,6 +228,9 @@ async def test_restored_history_only_exposes_pages_from_selected_path(monkeypatc
   await thread.start_turn(_user("abandoned"))
   await thread.start_turn(_user("chosen"))
   raw = json.loads(thread.snapshot.model_dump_json())
+  raw["entries"] = [
+    e.model_dump(mode="json") for e in entries_from_messages(thread.messages)
+  ]
   entries = raw["entries"]
   chosen = next(
     e for e in entries if e["message"] == _user("chosen").model_dump(mode="json")
@@ -319,99 +258,3 @@ async def test_restored_history_only_exposes_pages_from_selected_path(monkeypatc
   raw["tool_outputs"] *= 2
   with pytest.raises(pydantic.ValidationError, match="tool output IDs must be unique"):
     ThreadState.model_validate(raw)
-
-
-@pytest.mark.parametrize("context_window_tokens", [1_024, 96_000])
-async def test_summary_folds_full_transcript_in_order(monkeypatch, context_window_tokens):
-  arguments = "argument-" * 250
-  string_result = "string-result-" * 350
-  json_result = {"document": "全文🙂" * 1_100}
-  assistant = "assistant text " * 80
-  earlier_branch = "earlier branch summary " * 80
-  user = "user request " * 250
-  entries = (
-    BranchSummaryEntry(id="earlier", from_entry_id="other", summary=earlier_branch),
-    *entries_from_messages(
-      (
-        UserMessage(
-          content=(
-            TextContentPart(text=user),
-            ImageContentPart(mime_type="image/png", data=b"image"),
-            AudioContentPart(mime_type="audio/wav", data=b"audio"),
-            VideoContentPart(mime_type="video/mp4", data=b"video"),
-            TextContentPart(text="after media"),
-          )
-        ),
-        AssistantMessage(
-          content=assistant,
-          tool_calls=(
-            ToolCall(id="c1", tool="inspect", arguments={"query": arguments}),
-            ToolCall(id="c2", tool="inspect", arguments={}),
-          ),
-        ),
-        ToolResultMessage(
-          results=(
-            ToolResult(tool_call_id="c1", content=string_result),
-            ToolResult(tool_call_id="c2", content=json_result, is_error=True),
-          )
-        ),
-      )
-    ),
-  )
-  expected = (
-    f"[branch_summary from other]: {earlier_branch}\n"
-    f"[user]: {user} [image: image/png] [audio: audio/wav] [video: video/mp4] after media\n"
-    f"[assistant]: {assistant} | tool_calls="
-    f'[inspect({{"query": "{arguments}"}}), inspect({{}})]\n'
-    f"[tool_result]: c1 (error=False): {string_result} ; c2 (error=True): "
-    + json.dumps(json_result, ensure_ascii=False)
-  )
-  chunks: list[str] = []
-
-  async def chat(cls, model, messages, tools, tool_choice):
-    assert tools == () and tool_choice is None
-    prompt = messages[1].content[0].text
-    prefix, chunk = prompt.split("\n\nMessages to compact:\n", 1)
-    if chunks:
-      assert f"Previous summary:\nfold-{len(chunks)}" in prefix
-    else:
-      assert "Previous summary:\nprior compaction" in prefix
-    assert estimate_messages_tokens(messages) <= context_window_tokens - 256
-    assert chunk
-    chunks.append(chunk)
-    return AssistantMessage(content=f"fold-{len(chunks)}")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-
-  summary = await summarize_for_compaction(
-    1,
-    CompactionPlan("prior compaction", entries, None, 0, {}),
-    context_window_tokens=context_window_tokens,
-    reserve_tokens=256,
-  )
-  assert "".join(chunks) == expected
-  assert (len(chunks) == 1) == (context_window_tokens == 96_000)
-  assert summary == f"fold-{len(chunks)}"
-
-
-async def test_empty_summary_keeps_original_context(monkeypatch):
-  old = _user("oversized " * 2_000)
-  recent = _user("recent " * 300)
-  reply = AssistantMessage(content="old reply")
-  chat = script_model(
-    monkeypatch,
-    reply,
-    AssistantMessage(content="partial"),
-    AssistantMessage(content=" "),
-    AssistantMessage(content="done"),
-  )
-  thread = make_thread(
-    (),
-    context_window_tokens=1_024,
-    runtime=AgentRuntimeConfig(compaction=CompactionConfig(min_messages_to_compact=2)),
-  )
-  await thread.start_turn(old)
-  await thread.start_turn(recent)
-  assert chat.await_count == 4
-  assert chat.await_args_list[-1].args[1][1:] == (old, reply, recent)
-  assert all(e.type == "message" for e in thread.snapshot.entries)

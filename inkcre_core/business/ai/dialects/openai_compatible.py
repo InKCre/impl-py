@@ -113,12 +113,15 @@ class _TranscriptionResponse(pydantic.BaseModel, from_attributes=True):
 
 
 def tool_arguments(call: ToolCall) -> str:
-  return json.dumps(call.arguments, separators=(",", ":"), sort_keys=True)
+  return json.dumps(
+    call.arguments, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+  )
 
 
 def tool_output(result: ToolResult) -> str:
   return json.dumps(
     {"content": result.content, "is_error": result.is_error},
+    ensure_ascii=False,
     separators=(",", ":"),
     sort_keys=True,
   )

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 import typing
 import uuid
 
@@ -154,25 +154,6 @@ def _format_branch_summary_message(entry: BranchSummaryEntry) -> UserMessage:
   return UserMessage.from_text(text)
 
 
-def retained_history(
-  branch: tuple[SessionEntry, ...],
-  *,
-  can_start: Callable[[SessionEntry], bool] = lambda _: True,
-) -> tuple[CompactionEntry | None, tuple[SessionEntry, ...]]:
-  """The latest summary replaces the prefix before its first retained entry."""
-  latest = next((e for e in reversed(branch) if isinstance(e, CompactionEntry)), None)
-  if latest is None:
-    return None, branch
-  # Replay accepts any saved marker. A new summary can only resume at an
-  # entry it can summarize. Missing markers fall back to the latest summary.
-  start = next(
-    i
-    for i, entry in enumerate(branch)
-    if entry is latest or (entry.id == latest.first_kept_entry_id and can_start(entry))
-  )
-  return latest, branch[start:]
-
-
 def build_llm_messages(
   entries: Sequence[SessionEntry], leaf_id: str | None
 ) -> tuple[Message, ...]:
@@ -186,10 +167,15 @@ def build_llm_messages(
         result.append(entry.message)
       break
 
-  compaction, retained = retained_history(branch)
-  if compaction is not None:
-    result.append(_format_compaction_message(compaction))
-  for entry in retained:
+  # Replay the selected path of an old snapshot, including its last saved summary.
+  summary = next((e for e in reversed(branch) if isinstance(e, CompactionEntry)), None)
+  if summary is not None:
+    result.append(_format_compaction_message(summary))
+    start = next(
+      i for i, e in enumerate(branch) if e is summary or e.id == summary.first_kept_entry_id
+    )
+    branch = branch[start:]
+  for entry in branch:
     if isinstance(entry, MessageEntry) and entry.id != system_entry_id:
       result.append(entry.message)
     elif isinstance(entry, BranchSummaryEntry):

@@ -37,15 +37,16 @@
 - 注册 Agent 工具时，只校验该工具本身的输入模型。具体解析器由用户选的块或类型决定。先用 `resolver` 的 `describe` 或 `get_draft_graph_schema` 查参数，再在调用时由当前实现验证。热加载替换同名实现后，旧线程也使用新实现。若原参数不适用，返回 `invalid_resolver_input` 和当前 Schema。停用的扩展仍可解释历史块，不能再草拟新图。
 - 检查改动的两面。故意接错，证明类型检查或动态绑定能拦住。再从真实注册表导出 ID、说明、完整 Schema 和能力，逐项对照。即使字段一样，改变继承关系也可能改变 Agent 读到的方法说明。
 
-相同的判断也适用于两处都在解释历史记录的代码。Agent 的[模型回放](../../inkcre_core/business/agent/session.py)和[下一次压缩](../../inkcre_core/business/agent/compaction.py)共用最近一次压缩和保留起点的查找规则。两者对起点的要求不同。回放可以从历史中的自定义记录开始，下一次压缩只能从可以摘要的条目开始。合并前先把两种结果分别记下来，再用相同输入比对，避免把真实的差异一起删掉。
-
 ## Agent 的任务与历史
 
 [Agent 线程](../../inkcre_core/business/agent/thread.py)由发起任务的代码持有。问答把结果交给 Job，整理和媒体解读把选中的事实交给图。任务结束后，Core 不再按线程 ID 缓存提示词、原件片段或工具输出。需要保留历史的 Python 调用方自行保存 `thread.snapshot`，其中可能有原文和私人数据。
 
-- 用 `await AgentManager.create_thread(agent_id)` 按当前配置启动，`await thread.start_turn(message)` 执行。要补充材料，等上一轮结束再调用 `start_turn`。中止用 `thread.abort()`。模型或工具吞掉取消异常时，仍要在下一次工具执行、历史更新或分段摘要前停下。
+- 用 `await AgentManager.create_thread(agent_id)` 按当前配置启动，`await thread.start_turn(message)` 执行。要补充材料，等上一轮结束再调用 `start_turn`。中止用 `thread.abort()`。模型或工具吞掉取消异常时，仍要在下一次工具执行或历史更新前停下。
 - 业务代码需要判断一轮的结果时，向 `start_turn` 传入同步的 `on_step_committed`。一批并行工具全部返回后才按调用声明顺序交付。回调异常会终止任务。文本答复后，回调可返回一条 `UserMessage`，在当轮剩余额度内继续。媒体解读只在既没收到有效提交也没明确弃权时提醒一次。没有跨轮次的待发队列。
-- 旧快照用 `ThreadState.model_validate_json` 读取。`messages` 投影到保存时的分支，`entries` 和 `tool_outputs` 包括其他分支。向模型提供分页必须经过 `thread.read_tool_output`，工具调用 ID 和输出 ID 都要匹配。用 `Thread(state, tools)` 恢复时由调用方提供可信、匹配的工具绑定。不要把未经信任的历史直接交给可写工具。
+- 一轮的 `max_model_calls_per_turn` 限制线程直接发起的 `AIManager.chat` 调用次数。线程不再另请模型压缩上下文。工具内部的模型调用、供应商重试和词元用量另计。`context_window_tokens` 记录模型声明的窗口，不保证请求一定装得下。长任务可能被模型拒绝。优先缩小输入和工具返回范围，分开启动独立任务，或改用窗口更大的模型。
+- 工具默认保留首屏 8,000 个 Unicode 字符。超长时用 `read_tool_output` 和返回的 `next_offset` 续读。按顺序拼接 `content` 再解析 JSON，单页可以停在转义序列中间。`total_lines` 按保存文本中的实际换行计算，紧凑 JSON 算一行。旧分页仍从原来保存的文本读取，沿用旧的行数记录。
+- 保存用 `thread.snapshot.model_dump_json()`，读取用 `ThreadState.model_validate_json`。新任务只写一份消息，看 `state.messages`。旧快照仍以 `entries` 和 `leaf_id` 选择分支，恢复时沿用最后一次保存的摘要。`state.model_messages()` 可查看该分支送给模型的内容。旧树和 `tool_outputs` 可能包含其他分支。向模型提供分页必须经过 `thread.read_tool_output`，工具调用 ID 和输出 ID 都要匹配。
+- 恢复时用 `Thread(state, tools)`，由调用方提供可信、匹配的工具绑定。不要把未经信任的历史直接交给可写工具。升级 Python 脚本时移除 `AgentRuntimeConfig(compaction=...)` 和 `ToolOutputTruncationConfig(max_lines=...)`。旧版也可以从新快照中的 `messages` 恢复。
 - 排查执行过程用既有追踪或开发调试日志。Python 进程内的事件订阅、调用拦截、主动分叉、手工摘要和自定义记录写入已移除。工具权限由工具注册与绑定决定，不能靠旁路回调阻止越权调用。扩展的热启停与这个接口无关。
 
 ## 部署配置由谁解释

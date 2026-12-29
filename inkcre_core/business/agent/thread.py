@@ -30,13 +30,6 @@ from inkcre_core.schemas.ai import (
   UserMessage,
 )
 
-from .compaction import (
-  CompactionConfig,
-  effective_compaction_budgets,
-  estimate_messages_tokens,
-  select_compaction_cut,
-  summarize_for_compaction,
-)
 from .contracts import (
   AgentTurnActiveError,
   BoundAgentTool,
@@ -46,7 +39,6 @@ from .contracts import (
 )
 from .debug import trace
 from .persistence import ThreadState
-from .session import CompactionEntry, build_llm_messages, new_entry_id
 from .truncation import (
   READ_TOOL_OUTPUT_TOOL,
   ReadToolOutputInput,
@@ -70,7 +62,6 @@ type StepCommitted = Callable[
 @dataclass(frozen=True)
 class AgentRuntimeConfig:
   truncation: ToolOutputTruncationConfig = ToolOutputTruncationConfig()
-  compaction: CompactionConfig = CompactionConfig()
 
 
 class TurnTermination(StrEnum):
@@ -227,63 +218,6 @@ class Thread:
       choice = "auto"
     return (*self.tools, self._output_reader_tool.definition), choice
 
-  async def _model_messages(self) -> tuple[Message, ...]:
-    state = self._state
-    messages = build_llm_messages(state.entries, state.leaf_id)
-    config = self._runtime.compaction
-    window = self.context_window_tokens
-    if not config.enabled or window is None:
-      return messages
-    threshold, reserve, keep = effective_compaction_budgets(window, config)
-    before = estimate_messages_tokens(messages)
-    if before <= threshold:
-      return messages
-    plan = select_compaction_cut(
-      state.entries,
-      state.leaf_id,
-      keep_recent_tokens=keep,
-      min_messages_to_compact=config.min_messages_to_compact,
-      tokens_before=before,
-    )
-    if plan is None:
-      return messages
-    try:
-      summary = await summarize_for_compaction(
-        self.model,
-        plan,
-        context_window_tokens=window,
-        reserve_tokens=reserve,
-        check_abort=self._check_abort,
-      )
-    except Exception:
-      logger.warning(
-        "Auto compaction summarization failed; skipping compaction", exc_info=True
-      )
-      return messages
-    if summary is None:
-      return messages
-    entry = CompactionEntry(
-      id=new_entry_id({e.id for e in state.entries}),
-      parent_id=state.leaf_id,
-      summary=summary,
-      first_kept_entry_id=plan.first_kept_entry_id,
-      tokens_before=before,
-      compacted_count=len(plan.entries_to_summarize),
-      details=plan.details,
-    )
-    self._state = state.with_history((*state.entries, entry), entry.id, state.tool_outputs)
-    compacted = build_llm_messages(self._state.entries, self._state.leaf_id)
-    trace(
-      "agent.compaction.completed",
-      self.id,
-      turn=self._turn_index,
-      reason="auto",
-      tokens_before=before,
-      tokens_after=estimate_messages_tokens(compacted),
-      compacted_count=entry.compacted_count,
-    )
-    return compacted
-
   async def _run_turn(
     self, input: UserMessage, model_call_limit: int, on_step_committed: StepCommitted | None
   ) -> TurnTermination:
@@ -330,8 +264,8 @@ class Thread:
     self._check_abort()
     self._state = self._state.discard_pending_call().append(input)
     while self._model_calls < model_call_limit:
-      llm_messages = await self._model_messages()
       self._check_abort()
+      llm_messages = self._state.model_messages()
       self._model_calls += 1
       with operation("agent.step", attributes=self._step_attributes()):
         self._trace_call("agent.model.started")

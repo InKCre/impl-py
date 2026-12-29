@@ -16,6 +16,7 @@ from inkcre_core.schemas.ai import (
 
 from .session import (
   CustomEntry,
+  build_llm_messages,
   MessageEntry,
   SessionEntry,
   entries_from_messages,
@@ -65,34 +66,40 @@ class ThreadState(pydantic.BaseModel, extra="forbid", frozen=True):
     return value
 
   @pydantic.model_validator(mode="after")
-  def sync_session_tree(self) -> typing.Self:
+  def validate_history(self) -> typing.Self:
     if self.entries:
       branch = get_branch(self.entries, self.leaf_id, validate_all=True)
       messages = validate_thread_message_history(messages_from_branch(branch))
       object.__setattr__(self, "leaf_id", branch[-1].id)
       object.__setattr__(self, "messages", messages)
-    elif self.messages:
-      validate_thread_message_history(self.messages)
-      synthesized = entries_from_messages(self.messages)
-      object.__setattr__(self, "entries", synthesized)
-      object.__setattr__(self, "leaf_id", synthesized[-1].id)
     elif self.leaf_id is not None:
       raise ValueError(f"Session leaf_id {self.leaf_id!r} does not exist in empty tree")
+    else:
+      validate_thread_message_history(self.messages)
     return self
+
+  def model_messages(self) -> tuple[Message, ...]:
+    """Read the current context, applying any summary saved by an older thread."""
+    if self.entries:
+      return build_llm_messages(self.entries, self.leaf_id)
+    return validate_tool_pairs(self.messages)
 
   def with_history(
     self,
     entries: tuple[SessionEntry, ...],
     leaf_id: str | None,
     tool_outputs: tuple[StoredToolOutput, ...],
+    *,
+    messages: tuple[Message, ...] = (),
   ) -> ThreadState:
-    """Project messages from the selected branch, preserving the definition snapshot."""
+    """New tasks use messages only. Continue an imported tree in its original format."""
     return ThreadState(
       model=self.model,
       tools=self.tools,
       tool_choice=self.tool_choice,
       max_model_calls_per_turn=self.max_model_calls_per_turn,
       context_window_tokens=self.context_window_tokens,
+      messages=messages,
       entries=entries,
       leaf_id=leaf_id,
       tool_outputs=tool_outputs,
@@ -101,6 +108,10 @@ class ThreadState(pydantic.BaseModel, extra="forbid", frozen=True):
   def append(
     self, first: Message, *rest: Message, outputs: tuple[StoredToolOutput, ...] = ()
   ) -> ThreadState:
+    if not self.entries:
+      return self.with_history(
+        (), None, self.tool_outputs + outputs, messages=(*self.messages, first, *rest)
+      )
     entries = entries_from_messages(
       (first, *rest), start_parent_id=self.leaf_id, existing=(e.id for e in self.entries)
     )
@@ -113,6 +124,8 @@ class ThreadState(pydantic.BaseModel, extra="forbid", frozen=True):
     last = self.messages[-1] if self.messages else None
     if not isinstance(last, AssistantMessage) or not last.tool_calls:
       return self
+    if not self.entries:
+      return self.with_history((), None, self.tool_outputs, messages=self.messages[:-1])
     branch = get_branch(self.entries, self.leaf_id)
     pending = next(entry for entry in reversed(branch) if isinstance(entry, MessageEntry))
     if pending.parent_id is not None:

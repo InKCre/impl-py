@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 import json
-import re
 import typing
 
 import pydantic
@@ -18,7 +17,6 @@ READ_TOOL_OUTPUT_TOOL = "read_tool_output"
 class ToolOutputTruncationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   enabled: bool = True
   max_chars: int = pydantic.Field(default=8_000, ge=100, le=200_000)
-  max_lines: int = pydantic.Field(default=200, ge=1, le=20_000)
   max_page_chars: int = pydantic.Field(default=16_000, ge=100, le=200_000)
   expose_reader: typing.Literal["on_truncation", "always", "never"] = "on_truncation"
 
@@ -38,28 +36,8 @@ class StoredToolOutput(pydantic.BaseModel, extra="forbid", frozen=True):
   total_lines: int
   is_json: bool
 
-  def _page_end(self, offset: int, limit: int, max_lines: int | None) -> int:
-    text = self.serialized
-    end = min(offset + limit, len(text))
-    last_break = None
-    for line, boundary in enumerate(_line_breaks(text, self.is_json, offset, end), 1):
-      if line == max_lines:
-        return boundary.end()
-      if boundary.start() > offset:
-        last_break = boundary.end()
-    if end == len(text):
-      return end
-    if last_break is not None:
-      return last_break
-    # Even a single-character request must advance the cursor.
-    if self.is_json and end > offset + 1 and _open_escape(text, end, offset):
-      return end - 1
-    return end
-
-  def page(
-    self, *, offset: int, limit: int, max_lines: int | None = None
-  ) -> dict[str, JSONValue]:
-    end = self._page_end(offset, limit, max_lines)
+  def page(self, *, offset: int, limit: int) -> dict[str, JSONValue]:
+    end = min(offset + limit, len(self.serialized))
     content = self.serialized[offset:end]
     return {
       "output_id": self.output_id,
@@ -71,31 +49,6 @@ class StoredToolOutput(pydantic.BaseModel, extra="forbid", frozen=True):
       "has_more": end < len(self.serialized),
       "content": content,
     }
-
-
-def _open_escape(text: str, end: int, start: int = 0) -> bool:
-  cursor = end
-  while cursor > start and text[cursor - 1] == "\\":
-    cursor -= 1
-  return (end - cursor) % 2 == 1
-
-
-_LINE_BREAK = re.compile(r"\n|\\n")
-
-
-def _line_breaks(text: str, is_json: bool, start: int, end: int) -> Iterator[re.Match[str]]:
-  # JSON strings encode a line break as \n, while \\n denotes literal text.
-  for boundary in _LINE_BREAK.finditer(text, start, end):
-    if boundary[0] == "\n" or (is_json and not _open_escape(text, boundary.start())):
-      yield boundary
-
-
-def serialize_tool_content(content: JSONValue) -> tuple[str, int, bool]:
-  if isinstance(content, str):
-    return content, content.count("\n") + 1, False
-  serialized = json.dumps(content, ensure_ascii=False, indent=2)
-  total_lines = sum(1 for _ in _line_breaks(serialized, True, 0, len(serialized))) + 1
-  return serialized, total_lines, True
 
 
 def truncate_tool_result(  # noqa: PLR0913
@@ -110,24 +63,27 @@ def truncate_tool_result(  # noqa: PLR0913
   if not config.enabled or not truncate_output:
     return result, None
 
-  serialized, total_lines, is_json = serialize_tool_content(result.content)
-  if len(serialized) <= config.max_chars and total_lines <= config.max_lines:
+  # Count and page exactly the same string. A nested JSON field may itself contain newlines.
+  value = result.content
+  text = (
+    value
+    if isinstance(value, str)
+    else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+  )
+  if len(text) <= config.max_chars:
     return result, None
 
   record = StoredToolOutput(
     output_id=allocate_output_id(),
     tool=tool_name,
     tool_call_id=result.tool_call_id,
-    serialized=serialized,
-    total_chars=len(serialized),
-    total_lines=total_lines,
-    is_json=is_json,
+    serialized=text,
+    total_chars=len(text),
+    total_lines=text.count("\n") + 1,
+    is_json=not isinstance(value, str),
   )
-  page = record.page(offset=0, limit=config.max_chars, max_lines=config.max_lines)
-  notice = (
-    f"Tool output truncated ({page['returned_chars']}/{record.total_chars} chars, "
-    f"{record.total_lines} lines"
-  )
+  page = record.page(offset=0, limit=config.max_chars)
+  notice = f"Tool output truncated ({page['returned_chars']}/{record.total_chars} chars"
   if reader_available:
     notice += (
       f"). Call {READ_TOOL_OUTPUT_TOOL}"

@@ -1,7 +1,7 @@
 import pydantic
 import pytest
 
-from inkcre_core.business.agent import ThreadState
+from inkcre_core.business.agent import ThreadState, entries_from_messages
 from inkcre_core.schemas.ai import validate_message_history
 
 
@@ -29,10 +29,11 @@ def test_only_thread_snapshots_can_end_with_a_pending_call():
   assert complete.messages == validate_message_history([pending, result])
   # A restored snapshot might point to an incomplete prefix before a saved result.
   saved = complete.model_dump()
-  saved["leaf_id"] = complete.entries[0].id
+  saved["entries"] = entries_from_messages(complete.messages)
+  saved["leaf_id"] = saved["entries"][0].id
   resumed = ThreadState.model_validate(saved).discard_pending_call()
   assert not resumed.messages
-  assert resumed.entries[:2] == complete.entries
+  assert resumed.entries[:2] == saved["entries"]
 
   with pytest.raises(pydantic.ValidationError, match="must be unique"):
     snapshot({"type": "assistant", "tool_calls": [call, call]})
