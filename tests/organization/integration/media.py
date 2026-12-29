@@ -2,7 +2,8 @@
 
 from inkcre_core.business.organization import SUBMIT_GRAPH_TOOL
 from inkcre_core.schemas.ai import AIModelModel, AssistantMessage, ChatCapability, ToolCall
-from tests.database import TestSession
+from inkcre_core.schemas.info_base.block import BlockModel
+from tests.database import TestSession, read_relations
 
 
 TEXT_CHAT = ChatCapability(
@@ -29,3 +30,21 @@ def use_text_only_model(model_id: int) -> None:
     model = db.get(AIModelModel, model_id)
     assert model is not None
     model.capabilities = (TEXT_CHAT,)
+
+
+def children(block: int, role: str) -> tuple[BlockModel, ...]:
+  """Read persisted children in creation order, including versioned media edges."""
+  with TestSession() as db:
+    edges = read_relations(block, include_in=False, db_session=db)
+    return tuple(
+      child
+      for edge in sorted(edges, key=lambda e: e.id or 0)
+      if (
+        edge.content == role
+        or (
+          role in {"subtitle", "text", "transcript"} and edge.content.startswith(f"{role}:")
+        )
+      )
+      and (child := db.get(BlockModel, edge.to_block_id)) is not None
+      and (role != "subtitle" or child.resolver == "core.text.v1")
+    )

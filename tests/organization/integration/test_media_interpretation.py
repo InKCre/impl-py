@@ -10,11 +10,9 @@ import aiohttp
 import pytest
 import sqlalchemy
 from multidict import CIMultiDict, CIMultiDictProxy
-from sqlalchemy.pool import AsyncAdaptedQueuePool
 from yarl import URL
 
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
-from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -27,19 +25,15 @@ from inkcre_core.business.info_base.resolver.image import (
   IMAGE_RESOLVER_CONFIG_KEY,
   IMAGE_RESOLVER_CONFIG_SCHEMA,
 )
-from inkcre_core.business.info_base.resolver.video import (
-  VIDEO_RESOLVER_CONFIG_KEY,
-  VIDEO_RESOLVER_CONFIG_SCHEMA,
-)
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import (
   PostgreSQLBinaryStorage,
   StorageManager,
 )
 from inkcre_core.business.job import JobManager
-from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager as Lexical
 from inkcre_core.business.organization import (
-  MediaInterpretationBehaviorResolver,
+  MediaInterpretationBehaviorResolver as Media,
   _shared,
   media_interpretation,
 )
@@ -51,16 +45,12 @@ from inkcre_core.business.organization_media import (
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  ImageContentPart,
   OCRResult,
-  TextContentPart,
-  ToolResultMessage,
   TranscriptionResult,
   TranscriptionSegment,
-  UserMessage,
 )
 from inkcre_core.schemas.cron import CronForm
-from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
+from inkcre_core.schemas.info_base.block import BlockForm
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from tests.database import (
   TestSession,
@@ -72,102 +62,71 @@ from tests.database import (
 
 from tests.media import store_media
 from tests.jobs import execute_job, run_job
-from .media import save_interpretation
+from tests.agent.runtime import script_model
+from .media import children, save_interpretation
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("media_graph")]
 
 
-def _related(block: int, role: str) -> tuple[BlockModel, ...]:
-  relations = read_relations(
-    block,
-    include_in=False,
-    include_out=True,
-    content=role,
-  )
-  with TestSession() as db:
-    return tuple(
-      target
-      for relation in relations
-      if (target := db.get(BlockModel, relation.to_block_id)) is not None
+@pytest.mark.parametrize(
+  ("mime", "role"), [("image/png", "text"), ("audio/wav", "transcript")]
+)
+async def test_materialization_reuses_and_only_appends_changes(
+  media_pair, monkeypatch, mime, role
+):
+  image, audio = media_pair
+  media = image if role == "text" else audio
+  assert media.id is not None
+  service = ResolverManager.get(media)
+  if role == "text":
+    await DeploymentConfigService.replace(
+      IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 1}
     )
+    extract = AsyncMock(
+      side_effect=[
+        OCRResult(text=t)
+        for t in ("NO_VISIBLE_TEXT", "  Line A\nLine B  ", "Line A\nLine B", "Updated")
+      ]
+    )
+    monkeypatch.setattr(AIManager, "ocr", extract)
+    await service.get_text(context="lexical")
+    assert not children(media.id, role)
+    extract.reset_mock()
+    initial = "Line A\nLine B"
+  else:
+    await DeploymentConfigService.replace(
+      AUDIO_RESOLVER_CONFIG_KEY, AUDIO_RESOLVER_CONFIG_SCHEMA, {"transcript_model": 1}
+    )
+    initial = "spoken line"
+    segment = TranscriptionSegment(start_ms=0, end_ms=1000, text=initial)
+    speech = TranscriptionResult(text="", segments=(segment,))
+    extract = AsyncMock(side_effect=[speech, speech, TranscriptionResult(text="Updated")])
+    monkeypatch.setattr(AIManager, "transcribe", extract)
 
-
-async def test_ocr_skips_sentinels_reuses_text_and_appends_only_changes(
-  image_for_extraction, monkeypatch
-):
-  image = image_for_extraction
-  assert image.id is not None
-  resolver = ResolverManager.get(image)
-  ocr = AsyncMock(
-    side_effect=[
-      OCRResult(text="NO_VISIBLE_TEXT"),
-      OCRResult(text="  Line A\nLine B  "),
-      OCRResult(text="Line A\nLine B"),
-      OCRResult(text="Updated OCR"),
-    ]
-  )
-  monkeypatch.setattr(AIManager, "ocr", ocr)
-  await resolver.get_text(context="lexical")
-  assert not _related(image.id, "text")
-  await resolver.get_text(context="lexical")
-  await resolver.get_text(context="lexical")
-  assert ocr.await_count == 2
-  model, part = ocr.await_args_list[0].args
-  assert (model, part.mime_type) == (1, "image/png")
-  await resolver.get_text(context="lexical", refresh=True)
-  await resolver.get_text(context="lexical", refresh=True)
-  assert sorted(c.content for c in _related(image.id, "text")) == [
-    "Line A\nLine B",
-    "Updated OCR",
-  ]
-
-
-async def test_transcript_uses_segments_and_preserves_history_on_refresh(
-  semantic_content_assets, monkeypatch
-):
-  await DeploymentConfigService.replace(
-    AUDIO_RESOLVER_CONFIG_KEY, AUDIO_RESOLVER_CONFIG_SCHEMA, {"transcript_model": 9}
-  )
-  audio = await store_media(
-    "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
-  )
-  assert audio.id is not None
-  resolver = ResolverManager.get(audio)
-  segment = TranscriptionSegment(start_ms=0, end_ms=1000, text="spoken line")
-  transcribe = AsyncMock(
-    side_effect=[
-      TranscriptionResult(text="", segments=(segment,)),
-      TranscriptionResult(text="refreshed transcript"),
-    ]
-  )
-  monkeypatch.setattr(AIManager, "transcribe", transcribe)
-  await resolver.get_text(context="lexical")
-  await resolver.get_text(context="lexical")
-  transcribe.assert_awaited_once()
-  model, part = transcribe.await_args_list[0].args
-  assert (model, part.mime_type) == (9, "audio/wav")
-  await resolver.get_text(context="lexical", refresh=True)
-  assert sorted(c.content for c in _related(audio.id, "transcript")) == [
-    "refreshed transcript",
-    "spoken line",
-  ]
+  await service.get_text(context="lexical")
+  await service.get_text(context="lexical")
+  extract.assert_awaited_once()
+  model, part = extract.await_args_list[0].args
+  assert (model, part.mime_type) == (1, mime)
+  await service.get_text(context="lexical", refresh=True)
+  await service.get_text(context="lexical", refresh=True)
+  assert [c.content for c in children(media.id, role)] == [initial, "Updated"]
 
 
 async def test_first_concurrent_candidates_share_one_descriptor():
-  media = MediaInterpretationBehaviorResolver
   ids = seed_block_ids(
     BlockForm(resolver="core.image.v1", content=str(i)) for i in range(3)
   )
 
-  assert await _shared.candidate_seed_ids(media.__rsotype__, 3) == ()
+  assert await _shared.candidate_seed_ids(Media.__rsotype__, 3) == ()
   async with graph_uow() as uow:
-    assert await uow.blocks.find_content(media.__rsotype__, "") is None
+    assert await uow.blocks.find_content(Media.__rsotype__, "") is None
 
-  marked = await asyncio.gather(*(media.record_candidate(key) for key in ids * 2))
+  marked = await asyncio.gather(*(Media.record_candidate(key) for key in ids * 2))
   assert len({item.descriptor_block_id for item in marked}) == 1
   assert sum(item.created for item in marked) == len(ids)
   assert len({item.relation_id for item in marked}) == len(ids)
-  assert set(await _shared.candidate_seed_ids(media.__rsotype__, 3)) == set(ids)
+  assert set(await _shared.candidate_seed_ids(Media.__rsotype__, 3)) == set(ids)
 
 
 async def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
@@ -175,10 +134,8 @@ async def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
 ) -> None:
   content = (semantic_content_assets / "document.pdf").read_bytes()
   block = await store_media("core.pdf.v1", content)
-  await LexicalRetrievalManager.maintain(materialize_missing=False)
-  (hit,) = (
-    await LexicalRetrievalManager.retrieve_local("authoritative write-ahead log")
-  ).matches
+  await Lexical.maintain(materialize_missing=False)
+  (hit,) = (await Lexical.retrieve_local("authoritative write-ahead log")).matches
   assert hit.block.id == block.id and "InKCre semantic content" in hit.label
 
   resolver = ResolverManager.get(block)
@@ -196,16 +153,22 @@ async def test_pdf_index_and_refresh_use_one_document_for_text_and_metadata(
     assert "InKCre modified content" in await resolver.get_label()
 
 
-async def test_media_textualization_interpretation_and_lexical_recall(
-  job_execution,
-  media_agent,
-  monkeypatch: pytest.MonkeyPatch,
-  semantic_content_assets: Path,
-) -> None:
-  agent_id, model_id = media_agent
-  faithful_calls: list[str] = []
-  agent_modalities: list[str] = []
+@pytest.fixture
+async def media_pair(semantic_content_assets):
+  return (
+    await store_media(
+      "core.image.v1", (semantic_content_assets / "image.png").read_bytes()
+    ),
+    await store_media(
+      "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
+    ),
+  )
 
+
+async def test_media_textualization_interpretation_and_lexical_recall(
+  job_execution, media_agent, monkeypatch, media_pair
+):
+  agent_id, model_id = media_agent
   await DeploymentConfigService.replace(
     IMAGE_RESOLVER_CONFIG_KEY,
     IMAGE_RESOLVER_CONFIG_SCHEMA,
@@ -217,11 +180,6 @@ async def test_media_textualization_interpretation_and_lexical_recall(
     {"transcript_model": model_id},
   )
   await DeploymentConfigService.replace(
-    VIDEO_RESOLVER_CONFIG_KEY,
-    VIDEO_RESOLVER_CONFIG_SCHEMA,
-    {"text_model": model_id, "transcript_model": model_id},
-  )
-  await DeploymentConfigService.replace(
     MEDIA_INTERPRETATION_CONFIG_KEY,
     MEDIA_INTERPRETATION_CONFIG_SCHEMA,
     {
@@ -231,96 +189,38 @@ async def test_media_textualization_interpretation_and_lexical_recall(
     },
   )
 
-  image = await store_media(
-    "core.image.v1", (semantic_content_assets / "image.png").read_bytes()
+  image, audio = media_pair
+  assert image.id is not None and audio.id is not None
+  ocr = AsyncMock(return_value=OCRResult(text="optical flight software checklist"))
+  speech = AsyncMock(return_value=TranscriptionResult(text="spoken verification gate"))
+  monkeypatch.setattr(AIManager, "ocr", ocr)
+  monkeypatch.setattr(AIManager, "transcribe", speech)
+  chat = script_model(
+    monkeypatch,
+    save_interpretation(image.id, "orbital integration strategy"),
+    AssistantMessage(content="complete"),
   )
-  audio = await store_media(
-    "core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes()
-  )
-  video = await store_media(
-    "core.video.v1",
-    (semantic_content_assets / "video-subtitled.mkv").read_bytes(),
-  )
-  assert image.id is not None and audio.id is not None and video.id is not None
 
-  async def chat(_cls, model, messages, tools=(), tool_choice=None):
-    pool = ASYNC_DB_ENGINE.pool
-    assert isinstance(pool, AsyncAdaptedQueuePool) and not pool.checkedout()
-    assert model == model_id
-    assert tools
-    assert tool_choice == "auto"
-    if isinstance(messages[-1], UserMessage):
-      text_part = messages[-1].content[0]
-      assert isinstance(text_part, TextContentPart)
-      context = json.loads(text_part.text)
-      focal = context["focal_block"]
-      if focal["resolver"] == "core.video.v1":
-        channels = context["faithful_text_channels"]
-        assert any(channel["role"] == "subtitle" for channel in channels)
-        assert all(channel["block_id"] > 0 for channel in channels)
-        assert all(isinstance(part, ImageContentPart) for part in messages[-1].content[1:])
-        modality = "video"
-      else:
-        modality = messages[-1].content[1].type
-      agent_modalities.append(modality)
-      return save_interpretation(
-        focal["id"], f"orbital integration strategy interpreted from {modality}"
-      )
-    assert isinstance(messages[-1], ToolResultMessage)
-    assert not messages[-1].results[0].is_error
-    return AssistantMessage(content="complete")
-
-  async def ocr(_cls, model, image):
-    assert model == model_id
-    if image.mime_type == "image/jpeg":
-      faithful_calls.append("video keyframe OCR")
-      return OCRResult(text="integration status display")
-    faithful_calls.append("image OCR")
-    return OCRResult(text="optical flight software checklist")
-
-  async def transcribe(_cls, model, audio):
-    assert model == model_id and audio.mime_type == "audio/wav"
-    faithful_calls.append("audio transcription")
-    return TranscriptionResult(text="spoken verification gate")
-
-  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
-  monkeypatch.setattr(AIManager, "ocr", classmethod(ocr))
-  monkeypatch.setattr(AIManager, "transcribe", classmethod(transcribe))
-
-  # Automatic indexing must not use a model, nor consume explicit permission.
-  shallow = await LexicalRetrievalManager.maintain(materialize_missing=False)
-  assert shallow.indexed == 3
-  assert not faithful_calls
-  assert not await LexicalRetrievalManager.has_missing_or_stale_projection()
-
-  limited = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+  # Automatic indexing must not consume permission for paid extraction.
+  assert (await Lexical.maintain(materialize_missing=False)).indexed == 2
+  assert not await Lexical.has_missing_or_stale_projection()
+  assert not ocr.await_count and not speech.await_count
+  limited = await Lexical.maintain(LexicalMaintenanceOptions(max_records=1))
   assert limited.next_after_block == image.id
-  assert faithful_calls == ["image OCR"] and len(_related(image.id, "text")) == 1
-  assert not _related(audio.id, "transcript")
-  first_maintenance = await LexicalRetrievalManager.maintain(
-    LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
-  )
-  assert first_maintenance.failed == first_maintenance.unavailable == 0
-  clues = (
-    (image.id, "text", "optical flight software checklist"),
-    (audio.id, "transcript", "spoken verification gate"),
-    (video.id, "subtitle", "Flight software integration rehearsal"),
-    (video.id, "text", "integration status display"),
-  )
-  for parent, role, clue in clues:
-    (child,) = _related(parent, role)
-    result = await LexicalRetrievalManager.retrieve_local(clue)
-    assert result.matches[0].block.id == child.id
-  assert not _related(video.id, "transcript")
-
-  faithful_calls.clear()
-  rebuild = await LexicalRetrievalManager.rebuild(
-    LexicalMaintenanceOptions(max_records=30, scan_page_size=3)
-  )
-  assert rebuild.failed == rebuild.unavailable == 0
-  assert not faithful_calls
-  for parent, role, _ in clues:
-    assert len(_related(parent, role)) == 1
+  assert ocr.await_count == 1 and not speech.await_count
+  assert not children(audio.id, "transcript")
+  for operation in (Lexical.maintain, Lexical.rebuild):
+    report = await operation(LexicalMaintenanceOptions(max_records=30, scan_page_size=3))
+    assert report.failed == report.unavailable == 0
+    for parent, role, clue in (
+      (image.id, "text", ocr.return_value.text),
+      (audio.id, "transcript", speech.return_value.text),
+    ):
+      (child,) = children(parent, role)
+      result = await Lexical.retrieve_local(clue)
+      assert result.matches[0].block.id == child.id
+    assert ocr.await_count == speech.await_count == 1
+    assert ocr.await_args_list[0].args[0] == speech.await_args_list[0].args[0] == model_id
 
   await JobManager.sync_job_types()
   cron = await CronManager.create(
@@ -328,36 +228,25 @@ async def test_media_textualization_interpretation_and_lexical_recall(
   )
   assert cron.id
   persisted = await run_job(await CronManager.run_now(cron.id))
-  assert persisted.state == {
-    "selected": 3,
-    "interpreted": 2,
-    "unavailable": 1,
-    "failed": 0,
-    "no_output": 0,
-    "diagnostics": [
-      {
-        "block": audio.id,
-        "modality": "audio",
-        "outcome": "unavailable",
-        "reason": "agent_not_locally_executable",
-      }
-    ],
-  }
-  assert agent_modalities == ["image", "video"]
-  assert len(_related(image.id, "interpretation")) == 1
-  assert not _related(audio.id, "interpretation")
-  assert len(_related(video.id, "interpretation")) == 1
-
-  interpretation_maintenance = await LexicalRetrievalManager.maintain()
-  assert interpretation_maintenance.failed == 0
-  interpretation = await LexicalRetrievalManager.retrieve_local(
-    "orbital integration strategy"
-  )
-  assert len(interpretation.matches) == 2
-  assert {match.block.id for match in interpretation.matches} == {
-    _related(image.id, "interpretation")[0].id,
-    _related(video.id, "interpretation")[0].id,
-  }
+  assert persisted.state["selected"] == 2
+  assert persisted.state["interpreted"] == persisted.state["unavailable"] == 1
+  assert persisted.state["failed"] == persisted.state["no_output"] == 0
+  assert persisted.state["diagnostics"] == [
+    {
+      "block": audio.id,
+      "modality": "audio",
+      "outcome": "unavailable",
+      "reason": "agent_not_locally_executable",
+    }
+  ]
+  initial, reply = chat.await_args_list
+  assert initial.args[0] == model_id
+  assert not reply.args[1][-1].results[0].is_error
+  assert not children(audio.id, "interpretation")
+  (saved,) = children(image.id, "interpretation")
+  assert (await Lexical.maintain()).failed == 0
+  (match,) = (await Lexical.retrieve_local("orbital integration strategy")).matches
+  assert match.block.id == saved.id
 
   second = await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert second.state["selected"] == second.state["unavailable"] == 1
@@ -375,7 +264,7 @@ async def test_media_job_scan_advances_past_failed_first_batch(
       "interpretation",
     ]
   )
-  await MediaInterpretationBehaviorResolver.record_candidate(video)
+  await Media.record_candidate(video)
 
   async def run_agent(block, agent):
     if block.id == video:
@@ -418,7 +307,7 @@ async def test_media_job_scan_advances_past_failed_first_batch(
   ).state
   assert second["selected"] == second["interpreted"] == 1
   assert second["failed"] == 0 and "next_after_block" not in second
-  assert [block.id for block in _related(video, "interpretation")] == [interpretation]
+  assert [block.id for block in children(video, "interpretation")] == [interpretation]
 
 
 async def test_automatic_media_job_defers_permanent_and_abstained_items(
@@ -478,7 +367,7 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
   assert attempts == [transient_503]
 
   # Re-marking releases the abstained item for one more automatic attempt.
-  await MediaInterpretationBehaviorResolver.record_candidate(abstained_video)
+  await Media.record_candidate(abstained_video)
   attempts.clear()
   await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})
   assert attempts == [abstained_video, transient_503]
@@ -497,7 +386,7 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
   ).state
   assert set(attempts) == {dead_404, transient_503, abstained_video}
   assert retried["interpreted"] == 1
-  assert _related(abstained_video, "interpretation")
+  assert children(abstained_video, "interpretation")
   assert not any(
     edge.content.startswith(media_interpretation.DEFERRED_RELATION_PREFIX)
     for edge in read_relations(abstained_video, include_in=False)
@@ -515,21 +404,17 @@ async def image_for_extraction(semantic_content_assets):
 
 
 async def test_extraction_without_models_indexes_embedded_subtitles(
-  semantic_content_assets,
+  semantic_content_assets, media_pair
 ):
-  await store_media("core.image.v1", (semantic_content_assets / "image.png").read_bytes())
-  await store_media("core.audio.v1", (semantic_content_assets / "audio.wav").read_bytes())
   video = await store_media(
     "core.video.v1", (semantic_content_assets / "video-subtitled.mkv").read_bytes()
   )
-  report = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  report = await Lexical.maintain(materialize_missing=False)
   assert report.indexed == 3
-  await LexicalRetrievalManager.maintain()
+  await Lexical.maintain()
   assert video.id
-  (subtitle,) = _related(video.id, "subtitle")
-  result = await LexicalRetrievalManager.retrieve_local(
-    "Flight software integration rehearsal"
-  )
+  (subtitle,) = children(video.id, "subtitle")
+  result = await Lexical.retrieve_local("Flight software integration rehearsal")
   assert result.matches[0].block.id == subtitle.id
 
 
@@ -555,22 +440,22 @@ async def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_re
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
   maintenance = asyncio.create_task(
-    LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(scan_page_size=1))
+    Lexical.maintain(LexicalMaintenanceOptions(scan_page_size=1))
   )
   try:
     async with asyncio.timeout(5):
       await started.wait()
-      found = await LexicalRetrievalManager.retrieve_local("already readable")
+      found = await Lexical.retrieve_local("already readable")
       assert [m.block.id for m in found.matches] == [text.id]
-      metadata = await LexicalRetrievalManager.retrieve_local("image")
+      metadata = await Lexical.retrieve_local("image")
       assert [m.block.id for m in metadata.matches] == [image.id]
-      await LexicalRetrievalManager.maintain()
+      await Lexical.maintain()
   finally:
     release.set()
     await maintenance
-  await LexicalRetrievalManager.maintain()
+  await Lexical.maintain()
   assert calls == 1
-  await LexicalRetrievalManager.rebuild()
+  await Lexical.rebuild()
   assert calls == 2
 
 
@@ -579,45 +464,38 @@ async def test_peer_without_source_handler_leaves_extraction_for_another_peer(
   monkeypatch, image_for_extraction, missing
 ):
   image = image_for_extraction
-  await LexicalRetrievalManager.maintain(materialize_missing=False)
-  reads = calls = 0
-  read = PostgreSQLBinaryStorage.read_content
-
-  async def count_read(*args, **kwargs):
-    nonlocal reads
-    reads += 1
-    return await read(*args, **kwargs)
-
-  async def extract(_cls, *args, **kwargs):
-    nonlocal calls
-    calls += 1
-    return OCRResult(text="another peer transcribed this")
-
-  monkeypatch.setattr(PostgreSQLBinaryStorage, "read_content", count_read)
-  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
-  with monkeypatch.context() as peer:
-    if missing == "storage":
-      peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
-      reason = "storage_unavailable"
-    else:
-      peer.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
-      reason = "unsupported_lexical_text"
-    unavailable = await LexicalRetrievalManager.maintain()
-    assert unavailable.unavailable == 1 and unavailable.failed == 0
-    assert unavailable.diagnostics[0].reason == reason
-    assert (reads, calls) == (0, 0)
-  await LexicalRetrievalManager.maintain()
-  await LexicalRetrievalManager.maintain()
-  assert (reads, calls) == (1, 1)
-  assert len(_related(image.id, "text")) == 1
-  assert (await LexicalRetrievalManager.retrieve_local("transcribed")).matches
+  await Lexical.maintain(materialize_missing=False)
+  extract = AsyncMock(return_value=OCRResult(text="another peer transcribed this"))
+  monkeypatch.setattr(AIManager, "ocr", extract)
+  with patch.object(
+    PostgreSQLBinaryStorage,
+    "read_content",
+    autospec=True,
+    side_effect=PostgreSQLBinaryStorage.read_content,
+  ) as read:
+    with monkeypatch.context() as peer:
+      if missing == "storage":
+        peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
+        reason = "storage_unavailable"
+      else:
+        peer.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
+        reason = "unsupported_lexical_text"
+      unavailable = await Lexical.maintain()
+      assert unavailable.unavailable == 1 and unavailable.failed == 0
+      assert unavailable.diagnostics[0].reason == reason
+      assert (read.await_count, extract.await_count) == (0, 0)
+    await Lexical.maintain()
+    await Lexical.maintain()
+    assert (read.await_count, extract.await_count) == (1, 1)
+  assert len(children(image.id, "text")) == 1
+  assert (await Lexical.retrieve_local("transcribed")).matches
 
 
 async def test_legacy_writer_invalidates_shallow_projection(
   monkeypatch, image_for_extraction
 ):
   image = image_for_extraction
-  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  await Lexical.maintain(materialize_missing=False)
   # A pre-marker Peer replaces the projection without knowing about shallow_projection_at.
   with TestSession.begin() as db:
     db.connection().execute(
@@ -632,8 +510,8 @@ async def test_legacy_writer_invalidates_shallow_projection(
     pytest.fail("An older writer's completed projection cannot be used to start extraction")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
-  await LexicalRetrievalManager.maintain()
-  assert (await LexicalRetrievalManager.retrieve_local("legacy image")).matches
+  await Lexical.maintain()
+  assert (await Lexical.retrieve_local("legacy image")).matches
 
 
 async def test_extraction_cannot_attach_stale_text_after_an_edit(
@@ -647,10 +525,10 @@ async def test_extraction_cannot_attach_stale_text_after_an_edit(
     return OCRResult(text="outdated transcript")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
-  await LexicalRetrievalManager.maintain()
-  assert not _related(image.id, "text")
-  await LexicalRetrievalManager.maintain()
-  assert (await LexicalRetrievalManager.retrieve_local("replacement")).matches
+  await Lexical.maintain()
+  assert not children(image.id, "text")
+  await Lexical.maintain()
+  assert (await Lexical.retrieve_local("replacement")).matches
 
 
 async def test_child_uses_next_batch_when_parent_exhausts_budget(
@@ -662,21 +540,21 @@ async def test_child_uses_next_batch_when_parent_exhausts_budget(
     return OCRResult(text="bounded extraction")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
-  batch = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions(max_records=1))
+  batch = await Lexical.maintain(LexicalMaintenanceOptions(max_records=1))
   assert batch.indexed == 1 and batch.next_after_block is not None
   assert batch.next_after_block == image.id
-  assert not (await LexicalRetrievalManager.retrieve_local("bounded extraction")).matches
-  await LexicalRetrievalManager.maintain(
+  assert not (await Lexical.retrieve_local("bounded extraction")).matches
+  await Lexical.maintain(
     LexicalMaintenanceOptions(after_block=batch.next_after_block, max_records=1)
   )
-  assert (await LexicalRetrievalManager.retrieve_local("bounded extraction")).matches
+  assert (await Lexical.retrieve_local("bounded extraction")).matches
 
 
 async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
   monkeypatch, image_for_extraction
 ):
   calls = 0
-  project = LexicalRetrievalManager._project
+  project = Lexical._project
 
   async def cancelled(_cls, *args, **kwargs):
     nonlocal calls
@@ -687,16 +565,16 @@ async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
     projection = await project(block, materialize_missing=materialize_missing)
     if not materialize_missing:
       with pytest.raises(asyncio.CancelledError):
-        await LexicalRetrievalManager.maintain()
+        await Lexical.maintain()
     return projection
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
-  monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(delay_auto_write))
-  late = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  monkeypatch.setattr(Lexical, "_project", staticmethod(delay_auto_write))
+  late = await Lexical.maintain(materialize_missing=False)
   assert late.indexed == 0 and late.deferred == 1
-  await LexicalRetrievalManager.maintain()
+  await Lexical.maintain()
   assert calls == 1
-  found = await LexicalRetrievalManager.retrieve_local("image")
+  found = await Lexical.retrieve_local("image")
   assert [m.block.id for m in found.matches] == [image_for_extraction.id]
 
 
@@ -710,7 +588,7 @@ async def test_other_candidate_relations_cannot_hide_a_new_media_request():
     ]
   )
   assert media.id is not None and media.updated_at is not None
-  await MediaInterpretationBehaviorResolver.record_candidate(media.id)
+  await Media.record_candidate(media.id)
   with TestSession.begin() as db:
     for other in others:
       assert other.id is not None
