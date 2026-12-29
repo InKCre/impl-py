@@ -283,12 +283,6 @@ def _wait_for_runtime(state: Mapping[str, Any], timeout: int = 180) -> None:
   raise TimeoutError(f"database runtime {state['identity']} did not become ready")
 
 
-def _peer_authorization(credentials: Mapping[str, Any]) -> str:
-  from inkcre_core.auth import create_peer_jwt
-
-  return f"Bearer {create_peer_jwt(str(credentials['JWT_SECRET']))}"
-
-
 def _peer_snapshot_ready(peer: Mapping[str, Any], core_url: str) -> bool:
   from scripts.configure_peer_runtime import (
     DEVELOPMENT_CAPABILITIES,
@@ -323,37 +317,45 @@ def _configure_peer_advertisement(
 ) -> None:
   import httpx
 
+  from inkcre_core.auth import create_peer_jwt
+
   core_url = str(state["urls"]["core"])
   base_url = core_url.rstrip("/")
   peer = {"id": f"eq.{DEVELOPMENT_PEER_ID}"}
   fields = "config,updated_at,capabilities,lease_expires_at"
   deadline = time.monotonic() + timeout
-  with httpx.Client(
-    base_url=state["urls"]["postgrest"],
-    headers={"Authorization": _peer_authorization(credentials)},
-    trust_env=False,
-    timeout=5,
-  ) as client:
-    while time.monotonic() < deadline:
-      response = client.get("peers", params={**peer, "select": fields})
-      rows = response.raise_for_status().json()
-      if len(rows) != 1:
-        raise RuntimeError("core Peer registration is missing")
-      row = rows[0]
-      config = row["config"]
-      if not isinstance(config, dict):
-        raise RuntimeError("core Peer config must be a JSON object")
-      if config.get("http_public_base_url") != base_url:
-        # Re-read after a concurrent edit or lease renewal instead of replacing it.
-        client.patch(
-          "peers",
-          params={**peer, "updated_at": f"eq.{row['updated_at']}"},
-          headers={"Content-Profile": "inkcre"},
-          json={"config": {**config, "http_public_base_url": base_url}},
-        ).raise_for_status()
-      elif _peer_snapshot_ready(row, core_url):
-        return
-      time.sleep(0.25)
+  token = create_peer_jwt(str(credentials["JWT_SECRET"]))
+  try:
+    with httpx.Client(
+      base_url=state["urls"]["postgrest"],
+      headers={"Authorization": f"Bearer {token}"},
+      trust_env=False,
+      timeout=5,
+    ) as client:
+      while time.monotonic() < deadline:
+        response = client.get("peers", params={**peer, "select": fields})
+        rows = response.raise_for_status().json()
+        if len(rows) != 1:
+          raise RuntimeError("core Peer registration is missing")
+        row = rows[0]
+        config = row["config"]
+        if not isinstance(config, dict):
+          raise RuntimeError("core Peer config must be a JSON object")
+        if config.get("http_public_base_url") != base_url:
+          # Re-read after a concurrent edit or lease renewal instead of replacing it.
+          client.patch(
+            "peers",
+            params={**peer, "updated_at": f"eq.{row['updated_at']}"},
+            headers={"Content-Profile": "inkcre"},
+            json={"config": {**config, "http_public_base_url": base_url}},
+          ).raise_for_status()
+        elif _peer_snapshot_ready(row, core_url):
+          return
+        time.sleep(0.25)
+  except httpx.HTTPError as error:
+    raise RuntimeError(
+      f"Could not configure development Peer via PostgREST. {error}"
+    ) from error
   raise TimeoutError("core Peer did not publish the expected development capabilities")
 
 

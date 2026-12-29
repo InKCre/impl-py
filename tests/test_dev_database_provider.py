@@ -50,7 +50,12 @@ def test_stop_refuses_a_different_docker_daemon(tmp_path, monkeypatch):
 def test_only_builds_need_core_sources(tmp_path):
   environment = tmp_path / "compose.env"
   environment.write_text("INKCRE_COMPOSE_PROJECT_NAME='test-context'\n")
-  for args in (("port", "core", "8000"), ("down",), ("up", "--no-build", "postgres")):
+  for args in (
+    ("port", "core", "8000"),
+    ("down",),
+    ("up", "--no-build", "postgres"),
+    ("run", "--rm", "--no-deps", "init", "python", "scripts/container.py", "db", "ready"),
+  ):
     with tarfile.open(
       fileobj=BytesIO(provider._remote_payload(environment, args))
     ) as small:

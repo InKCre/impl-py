@@ -317,11 +317,8 @@ def _remote_payload(
     argument_info.mode = 0o600
     archive.addfile(argument_info, BytesIO(encoded_arguments))
 
-    # A port lookup, teardown or an explicit --no-build never builds the Core.
-    needs_source = not arguments or arguments[0] not in {"port", "down"}
-    if needs_source and not (
-      arguments and arguments[0] == "up" and "--no-build" in arguments
-    ):
+    # Non-build commands use the image tagged for this instance.
+    if (arguments and arguments[0] == "build") or "--build" in arguments:
       for path in iter_build_context_files():
         archive.add(path, arcname=f"context/{path.relative_to(PROJECT_ROOT)}")
   return payload.getvalue()
