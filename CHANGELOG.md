@@ -4,6 +4,14 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.37.0 - 2026-12-29
+
+### Added
+
+- 扩展宿主的 Block 仓储新增按入边目标集合和来源 Resolver 读取的去重分页能力，按来源块 ID 倒序翻页。Core SDK 升级至 0.3.23。 (#incoming-block-page)
+- 支持按月计费的 Heroku 多语言向量模型和自动维护的分段索引。启用后，既有资料、新增资料和有向关系随库内变更更新，语义和混合检索可定位命中片段。现有单向量配置继续沿用原来的维护方式。 (#managed-semantic-search)
+
+
 ## 0.36.0 - 2026-12-27
 
 ### Added
