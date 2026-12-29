@@ -39,7 +39,14 @@
 
 相同的判断也适用于两处都在解释历史记录的代码。Agent 的[模型回放](../../inkcre_core/business/agent/session.py)和[下一次压缩](../../inkcre_core/business/agent/compaction.py)共用最近一次压缩和保留起点的查找规则。两者对起点的要求不同。回放可以从历史中的自定义记录开始，下一次压缩只能从可以摘要的条目开始。合并前先把两种结果分别记下来，再用相同输入比对，避免把真实的差异一起删掉。
 
-[Agent 线程](../../inkcre_core/business/agent/thread.py)接纳中止后，即使模型或扩展吞掉了取消异常，也要在下次写入、工具执行或分段摘要前停止。通知监听器是可选步骤，发不出事件也要检查中止。已提交的步骤仍交给业务回调。回放同一组输入时，分别在无监听、正常监听、事件构造失败三种情况下核对模型请求、工具调用、会话快照和待处理队列。
+## Agent 的任务与历史
+
+[Agent 线程](../../inkcre_core/business/agent/thread.py)由发起任务的代码持有。问答把结果交给 Job，整理和媒体解读把选中的事实交给图。任务结束后，Core 不再按线程 ID 缓存提示词、原件片段或工具输出。需要保留历史的 Python 调用方自行保存 `thread.snapshot`，其中可能有原文和私人数据。
+
+- 用 `await AgentManager.create_thread(agent_id)` 按当前配置启动，`await thread.start_turn(message)` 执行。要补充材料，等上一轮结束再调用 `start_turn`。中止用 `thread.abort()`。模型或工具吞掉取消异常时，仍要在下一次工具执行、历史更新或分段摘要前停下。
+- 业务代码需要判断一轮的结果时，向 `start_turn` 传入同步的 `on_step_committed`。一批并行工具全部返回后才按调用声明顺序交付。回调异常会终止任务。文本答复后，回调可返回一条 `UserMessage`，在当轮剩余额度内继续。媒体解读只在既没收到有效提交也没明确弃权时提醒一次。没有跨轮次的待发队列。
+- 旧快照用 `ThreadState.model_validate_json` 读取。`messages` 投影到保存时的分支，`entries` 和 `tool_outputs` 包括其他分支。向模型提供分页必须经过 `thread.read_tool_output`，工具调用 ID 和输出 ID 都要匹配。用 `Thread(state, tools)` 恢复时由调用方提供可信、匹配的工具绑定。不要把未经信任的历史直接交给可写工具。
+- 排查执行过程用既有追踪或开发调试日志。Python 进程内的事件订阅、调用拦截、主动分叉、手工摘要和自定义记录写入已移除。工具权限由工具注册与绑定决定，不能靠旁路回调阻止越权调用。扩展的热启停与这个接口无关。
 
 ## 部署配置由谁解释
 

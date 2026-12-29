@@ -28,7 +28,6 @@ from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   ImageContentPart,
-  TextContentPart,
   UserContentPart,
   UserMessage,
 )
@@ -356,10 +355,12 @@ async def _run_agent(
   submitted = nudged = False
   abstained_reason: str | None = None
 
-  def on_step(assistant: AssistantMessage, executions: tuple[ToolExecution, ...]) -> None:
+  def on_step(
+    assistant: AssistantMessage, executions: tuple[ToolExecution, ...]
+  ) -> UserMessage | None:
     nonlocal submitted, nudged, abstained_reason
     if submitted:
-      return
+      return None
     if assistant.tool_calls:
       submitted = any(
         item.call.tool == SUBMIT_GRAPH_TOOL
@@ -371,18 +372,11 @@ async def _run_agent(
       abstained_reason = _abstention_reason(assistant.content)
       if abstained_reason is None and has_submit and not nudged:
         nudged = True
-        thread.follow_up(
-          UserMessage(
-            content=(
-              TextContentPart(
-                text=(
-                  "If you have a grounded interpretation, call submit_graph now so "
-                  f"it is saved. {_ABSTENTION_GUIDANCE}"
-                )
-              ),
-            )
-          )
+        return UserMessage.from_text(
+          "If you have a grounded interpretation, call submit_graph now so "
+          f"it is saved. {_ABSTENTION_GUIDANCE}"
         )
+    return None
 
   termination = await thread.start_turn(message, on_step_committed=on_step)
   if submitted:

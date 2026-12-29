@@ -64,7 +64,7 @@ async def test_trace_retains_tool_errors_and_actual_budget_outcome(
 
   tool = BoundAgentTool.from_handler("sample", _Input, handler, description="sample")
   async with debug_trace():
-    thread = await make_thread((tool,), budget=budget)
+    thread = make_thread((tool,), budget=budget)
     token = TRACE_ID.set("job.debug-example")
     try:
       outcome = await thread.start_turn(UserMessage.from_text("input"))
@@ -105,7 +105,7 @@ async def test_trace_records_cancellation_without_turn_recovery(monkeypatch, cap
 
   monkeypatch.setattr(AIManager, "chat", classmethod(chat))
   async with debug_trace():
-    thread = await make_thread((), tool_choice=None, budget=2)
+    thread = make_thread((), tool_choice=None, budget=2)
     task = thread.start_turn(UserMessage.from_text("input"))
     await asyncio.wait_for(entered.wait(), 2)
     assert thread.abort()
@@ -145,7 +145,7 @@ async def test_turn_does_not_wait_for_a_stalled_debug_destination(monkeypatch):
     trace("disabled", uuid.uuid4(), text="private")
   assert not delivered
   async with debug_trace():
-    thread = await make_thread((), tool_choice=None, budget=1)
+    thread = make_thread((), tool_choice=None, budget=1)
     trace("malformed", thread.id, unsupported=object())
     try:
       turn = thread.start_turn(UserMessage.from_text("input"))

@@ -88,6 +88,6 @@ Agent 将频道正文与图标签当作来源数据处理，保留时间戳、�
 单个频道不可用时继续处理其他频道。媒体解析、提供方调用和 Agent Turn 在图事务外执行。
 
 `get_faithful_text_channels` 返回每个频道的角色、持久化 Block ID、总字符数、来源（`confirmed`、`linked_subtitle`、`external_lookup`、`asr`、`ocr`）、完整性标记（`complete`）及可选覆盖统计（`coverage`）与出处元数据（`provenance`），不在首轮消息内联大段预览。
-Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text` 读取正文；单次工具输出超过运行时阈值（默认 8,000 字符 / 200 行）时会被确定性截断并持久化，
+Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text` 读取正文；单次工具输出超过运行时阈值（默认 8,000 字符 / 200 行）时会被确定性截断，完整结果保留在本次任务的快照中，
 Agent 可按返回的 `output_id` 与 `next_offset` 调用 `read_tool_output` 翻页续读，直到 `has_more` 为 `false`。
 视频本块以媒体事实参与词法检索，忠实文本和解读子块分别独立索引。

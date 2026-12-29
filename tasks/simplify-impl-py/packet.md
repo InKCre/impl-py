@@ -34,7 +34,7 @@
 | 从 GitHub 收藏的账号、仓库与列表身份直接构图 | 119 组合成对照一致。运行实现仍占 706 行、56 个分支，已超过含测试减半的 572 行、31 个分支预算。 |
 | 直接由账本事实算报表 | 2,400 条合成分录的五份输出相同。只省 119 行、27 个分支，普通报表从 1–2 次查询升至 5–6 次。 |
 | 复用已有 Rust Peer | 同输入 60 个请求有 5 个状态码不同，涉及检索程序、受限 MCP、批量写图。逐次转发图写入不能加入既有 Python 事务，扩展失败回滚后另一端已提交的记录仍在。 |
-| 只按执行路径挑测试 | 第一次完整运行可以少选 224 个测试函数。注入 Cookie 泄漏和 Peer 遗漏游标两个错误后，相关三个文件全选时 74 项中有 3 项报错，按路径筛出的 46 项全绿。保留能识别独立故障的断言。 |
+| 只按执行路径挑测试 | 使用 greenlet 与线程并发追踪重新采样。按执行路径筛选后，注入的 Peer 游标错误仍能被发现，网页重定向传递 Cookie 的错误漏报。不能按覆盖路径机械删除测试。 |
 
 以上实验没有进入产品。现有证据只排除了这些具体做法。先用完整业务操作验证替换能否守住预算，逐项对照回滚、历史读取、跨 Peer 行为和失败后的重试。见[业务与事务边界](../../docs/30-unit-tdd/business-pipeline-and-authority.md)。
 
@@ -42,7 +42,7 @@
 
 - [扩展和宿主](../../docs/40-deployment/first-party-extension-distribution.md)仍支持独立分发与热启停。先升级到提供 Python Host SDK **0.3.25** 的 Core，再装要求这个版本的 11 个扩展。People 和 Google Drive 分别允许 0.3.21 和 0.3.7 起的 0.3.x 版本。回退时先恢复兼容扩展。停用后的历史读取只适用于[已审核的精确版本](../../app/version.py)。Accounting 0.4.0、CalDAV 0.8.0、Mail 0.10.0、Memos 0.4.5 和 People 0.1.0 均未新增许可。
 - 普通 HTTP 响应和 Agent 的[关系字段](../../.changes/relation-fields.changed.md)改用 `from_block_id`、`to_block_id`。旧输入、已发布扩展的旧属性和 Peer 语义检索 v1 旧响应保留。94 个 Core HTTP 方法与路径组合相同，不能据此推断所有响应结构相同。
-- 私有扩展需核对[配置保存](../../.changes/extension-config.changed.md)、[来源状态](../../.changes/source-instance.fixed.md)、[同步事件通知](../../.changes/agent-async-listeners.removed.md)。`ExtensionHost` 去掉三个只找到测试调用的构造参数 `release_client`、`distribution_consumer`、`registry_origin_resolver`。未验收仓外私有扩展。
+- 私有扩展需核对[配置保存](../../.changes/extension-config.changed.md)、[来源状态](../../.changes/source-instance.fixed.md)、[Agent 接口迁移](../../.changes/agent-tasks.removed.md)。`ExtensionHost` 去掉三个只找到测试调用的构造参数 `release_client`、`distribution_consumer`、`registry_origin_resolver`。未验收仓外私有扩展。
 - [邮件](../../docs/30-unit-tdd/mail-extension.md)在同一来源下判断身份，保留歧义记录、原文和附件。账单预览与生成复用付款匹配。受限 MCP 只允许指定账簿，排除导入账单和新建个人账簿。
 - **数据库**。相对 `aebd62c8` 没有新增或改写迁移版本。自接手起从主线同步了 AI 费用预占 `1ba642a7980c` 和分段索引 `c51f8d9a7a02`。后者新增费用预占字段、分段开关、目标与分段表、索引和变更触发器。没有操作生产数据库。
 

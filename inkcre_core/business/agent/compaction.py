@@ -249,32 +249,31 @@ def _take_summary_chunk(
   return "".join(pieces), offset
 
 
-async def _fold_summary(  # noqa: PLR0913
+async def summarize_for_compaction(
   model: AIModelID,
-  entries: Sequence[MessageEntry | BranchSummaryEntry],
+  plan: CompactionPlan,
   *,
-  system_prompt: str,
-  instructions: str,
-  transcript_label: str,
-  context_window_tokens: int | None,
+  context_window_tokens: int,
   reserve_tokens: int,
-  custom_instructions: str | None,
-  running_summary: str | None = None,
   check_abort: Callable[[], None] = check_cancelled,
 ) -> str | None:
+  system_prompt = (
+    "You are a precise context compaction assistant. Output plain summary text."
+  )
+  reserve = _effective_reserve(context_window_tokens, reserve_tokens)
+  instructions = (
+    "Update the conversation summary from the history below and any previous summary. "
+    "Preserve: (1) user goal and constraints, (2) key verified facts, entity/block IDs, "
+    "and retained tool output IDs, (3) completed actions, and (4) remaining open work. "
+    f"Keep the summary within {reserve} tokens."
+  )
+  running_summary = plan.previous_summary
   blocks = deque(
     block if index == 0 else "\n" + block
-    for index, block in enumerate(_render_entries_for_summary(entries))
+    for index, block in enumerate(_render_entries_for_summary(plan.entries_to_summarize))
   )
 
-  input_budget = 96_000
-  if context_window_tokens is not None:
-    reserve = _effective_reserve(context_window_tokens, reserve_tokens)
-    input_budget = context_window_tokens - reserve
-    instructions += f" Keep the summary within {reserve} tokens."
-  if custom_instructions:
-    instructions += f"\n\nAdditional instructions: {custom_instructions}"
-
+  input_budget = context_window_tokens - reserve
   # Account for two message envelopes and fixed prompt text on every request.
   prompt_overhead = 8 + estimate_text_tokens(system_prompt)
   offset = 0
@@ -282,7 +281,7 @@ async def _fold_summary(  # noqa: PLR0913
     prefix = instructions
     if running_summary:
       prefix += f"\n\nPrevious summary:\n{running_summary}"
-    prefix += f"\n\n{transcript_label}:\n"
+    prefix += "\n\nMessages to compact:\n"
     transcript_budget = input_budget - prompt_overhead - estimate_text_tokens(prefix)
     if transcript_budget <= 0:
       return None
@@ -302,63 +301,3 @@ async def _fold_summary(  # noqa: PLR0913
       return None
 
   return running_summary
-
-
-async def summarize_for_compaction(  # noqa: PLR0913
-  model: AIModelID,
-  plan: CompactionPlan,
-  *,
-  custom_instructions: str | None = None,
-  context_window_tokens: int | None = None,
-  reserve_tokens: int = 16_384,
-  check_abort: Callable[[], None] = check_cancelled,
-) -> str | None:
-  return await _fold_summary(
-    model,
-    plan.entries_to_summarize,
-    system_prompt=(
-      "You are a precise context compaction assistant. Output plain summary text."
-    ),
-    instructions=(
-      "Update the conversation summary from the history below and any previous summary. "
-      "Preserve: (1) user goal and constraints, (2) key verified facts, entity/block IDs, "
-      "and retained tool output IDs, (3) completed actions, and (4) remaining open work."
-    ),
-    transcript_label="Messages to compact",
-    context_window_tokens=context_window_tokens,
-    reserve_tokens=reserve_tokens,
-    custom_instructions=custom_instructions,
-    running_summary=plan.previous_summary,
-    check_abort=check_abort,
-  )
-
-
-async def summarize_branch(
-  model: AIModelID,
-  entries: Sequence[SessionEntry],
-  *,
-  custom_instructions: str | None = None,
-  context_window_tokens: int | None = None,
-  reserve_tokens: int = 16_384,
-) -> str:
-  message_entries = tuple(e for e in entries if _can_summarize(e))
-  if not message_entries:
-    return "Empty branch."
-
-  summary = await _fold_summary(
-    model,
-    message_entries,
-    system_prompt=(
-      "You are a precise branch summarization assistant. Output plain summary text."
-    ),
-    instructions=(
-      "Update the summary of what was explored and concluded in this abandoned branch "
-      "using the history below and any previous summary, so another branch can "
-      "reference it without repeating work."
-    ),
-    transcript_label="Branch messages",
-    context_window_tokens=context_window_tokens,
-    reserve_tokens=reserve_tokens,
-    custom_instructions=custom_instructions,
-  )
-  return summary or f"Abandoned branch with {len(message_entries)} messages."

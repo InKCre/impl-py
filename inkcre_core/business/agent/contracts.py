@@ -85,5 +85,5 @@ class ToolExecution:
 
   call: ToolCall
   result: ToolResult
-  # Only a successful handler can attest to execution. Hooks may rewrite the result.
+  # Only a successful handler can attest to execution.
   successful_input: pydantic.BaseModel | None = None

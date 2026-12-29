@@ -1,0 +1,1 @@
+内置 Agent 按任务保存会话。Python 的 `Thread` 不再支持订阅、插话、排队追问、主动分叉、手工摘要或写入自定义记录，移除 `AgentExtension` 的调用拦截和共享的 `ThreadPersistenceBackend`。使用这些接口的脚本须先迁移。对工具的访问限制要落实在绑定或工具本身。读取旧快照、等待下一轮以及处理已完成批次的用法见`docs/30-unit-tdd/business-pipeline-and-authority.md` 中的「Agent 的任务与历史」。扩展热加载不受影响。

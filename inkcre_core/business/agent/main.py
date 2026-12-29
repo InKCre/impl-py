@@ -25,13 +25,8 @@ from .contracts import (
   DuplicateAgentToolRegistrationError,
   MissingAgentToolError,
 )
-from .hooks import AgentRuntimeConfig
-from .persistence import (
-  InMemoryThreadPersistenceBackend,
-  ThreadPersistenceBackend,
-  ThreadState,
-)
-from .thread import Thread
+from .persistence import ThreadState
+from .thread import AgentRuntimeConfig, Thread
 from .debug import trace
 
 
@@ -87,7 +82,6 @@ class AgentManager:
   """Agent-definition execution and peer-local exact Tool registry."""
 
   _TOOLS: dict[str, _ToolRegistration] = {}
-  _persistence: ThreadPersistenceBackend = InMemoryThreadPersistenceBackend()
 
   @classmethod
   async def get_definition(cls, agent_id: AgentID) -> AgentDefinitionModel | None:
@@ -252,15 +246,15 @@ class AgentManager:
       max_model_calls_per_turn=definition.max_model_calls_per_turn,
       messages=(SystemMessage(content=definition.system_prompt),),
     )
-    thread_id, persisted = await cls._persistence.create(state)
+    thread = Thread(state, bound_tools, runtime=runtime)
     trace(
       "agent.thread.created",
-      thread_id,
+      thread.id,
       agent_id=agent_id,
       agent_name=definition.name,
-      state=persisted,
+      state=state,
     )
-    return Thread(thread_id, persisted, cls._persistence, bound_tools, runtime=runtime)
+    return thread
 
   @classmethod
   async def run(

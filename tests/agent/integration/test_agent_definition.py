@@ -9,7 +9,6 @@ import sqlalchemy.exc
 
 from inkcre_core.business.agent import (
   AgentManager,
-  InMemoryThreadPersistenceBackend,
   TurnTermination,
 )
 from inkcre_core.business.ai import AIManager
@@ -35,7 +34,6 @@ class _ProbeInput(pydantic.BaseModel):
 
 class _IntegrationAgentManager(AgentManager):
   _TOOLS = {}
-  _persistence = InMemoryThreadPersistenceBackend()
 
 
 @_IntegrationAgentManager.tool("alpha", description="Return a probe value")
@@ -107,8 +105,6 @@ async def test_agent_definition_round_trip_and_active_thread_snapshot(
     UserMessage.from_text("initial input"),
   )
   assert thread.context_window_tokens == 2_048
-  persisted = await _IntegrationAgentManager._persistence.read(thread.id)
-  assert persisted.context_window_tokens == 2_048
   assert thread.current_turn is not None
   assert await thread.current_turn == TurnTermination.COMPLETED
   assert isinstance(thread.messages[0], SystemMessage)

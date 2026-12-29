@@ -1,11 +1,11 @@
 import pydantic
 import pytest
 
-from inkcre_core.business.agent import InMemoryThreadPersistenceBackend, ThreadState
+from inkcre_core.business.agent import ThreadState
 from inkcre_core.schemas.ai import validate_message_history
 
 
-async def test_only_thread_snapshots_can_end_with_a_pending_call():
+def test_only_thread_snapshots_can_end_with_a_pending_call():
   def snapshot(*messages):
     return ThreadState.model_validate(
       {
@@ -20,18 +20,19 @@ async def test_only_thread_snapshots_can_end_with_a_pending_call():
   call = {"id": "a", "tool": "read", "arguments": {}}
   pending = {"type": "assistant", "tool_calls": [call]}
   result = {"type": "tool_result", "results": [{"tool_call_id": "a", "content": 0}]}
-  backend = InMemoryThreadPersistenceBackend()
-  tid, state = await backend.create(snapshot(pending))
+  state = snapshot(pending)
   with pytest.raises(ValueError, match="adjacent ToolResultMessage"):
     validate_message_history(state.messages)
-  assert not (await backend.discard_trailing_incomplete_tool_calls(tid)).messages
+  assert not state.discard_pending_call().messages
 
-  tid, complete = await backend.create(snapshot(pending, result))
+  complete = snapshot(pending, result)
   assert complete.messages == validate_message_history([pending, result])
-  await backend.set_leaf(tid, complete.entries[0].id)
-  resumed = await backend.discard_trailing_incomplete_tool_calls(tid)
+  # A restored snapshot might point to an incomplete prefix before a saved result.
+  saved = complete.model_dump()
+  saved["leaf_id"] = complete.entries[0].id
+  resumed = ThreadState.model_validate(saved).discard_pending_call()
   assert not resumed.messages
-  assert (await backend.set_leaf(tid, complete.leaf_id)).messages == complete.messages
+  assert resumed.entries[:2] == complete.entries
 
   with pytest.raises(pydantic.ValidationError, match="must be unique"):
     snapshot({"type": "assistant", "tool_calls": [call, call]})

@@ -11,8 +11,7 @@ from fastapi.testclient import TestClient
 from app.business.peer.routes import peer_inbounds
 from app.routes.organization import ROUTER
 from inkcre_core.business.agent import (
-  AgentExtension,
-  BeforeToolCallDecision,
+  AgentManager,
   ToolExecutionError,
 )
 from inkcre_core.business.organization import (
@@ -28,7 +27,6 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   ToolCall,
-  ToolResult,
   UserMessage,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -102,11 +100,11 @@ async def test_video_peer_delegation_and_http_inbound(monkeypatch):
 
 
 @pytest.mark.parametrize(
-  ("requested", "executed", "failed"),
-  [("1", "1", False), ("9", "1", False), ("1", "9", False), ("1", "1", True)],
+  ("source", "failed"),
+  [("1", False), ("9", False), ("1", True)],
 )
 async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_step(
-  monkeypatch, requested, executed, failed
+  monkeypatch, source, failed
 ):
   block = BlockModel(id=1, resolver="core.image.v1", content="pic.png")
   submitted: list[GraphForm] = []
@@ -123,26 +121,11 @@ async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_s
   monkeypatch.setattr(tools, "persist_submitted_graph", submit)
   monkeypatch.setattr(media_interpretation, "_message", fake_message)
 
-  def graph_for(source):
-    return {
-      "graph": {
-        "blocks": [{"id": -1, "resolver": "core.text.v1", "content": "saved"}],
-        "relations": [{"from_": source, "to_": -1, "content": "interpretation"}],
-      }
-    }
-
-  class Rewrite(AgentExtension):
-    def before_tool_call(self, thread, call):
-      if requested != executed:
-        return BeforeToolCallDecision(action="modify", arguments=graph_for(executed))
-      return None
-
-    def after_tool_call(self, thread, call, result):
-      if failed:
-        return ToolResult(tool_call_id=call.id, content="masked")
-      return None
-
-  call = ToolCall(id="s1", tool=SUBMIT_GRAPH_TOOL, arguments=graph_for(requested))
+  graph = {
+    "blocks": [{"id": -1, "resolver": "core.text.v1", "content": "saved"}],
+    "relations": [{"from_": source, "to_": -1, "content": "interpretation"}],
+  }
+  call = ToolCall(id="s1", tool=SUBMIT_GRAPH_TOOL, arguments={"graph": graph})
   chat = AsyncMock(
     side_effect=[
       AssistantMessage(content="Forgot to save on step 1."),
@@ -150,14 +133,14 @@ async def test_media_interpretation_uses_the_graph_actually_saved_on_the_final_s
     ]
   )
   install_agent(
-    monkeypatch, chat, tools=(SUBMIT_GRAPH_TOOL,), budget=2, extensions=(Rewrite(),)
+    monkeypatch, chat, tools=AgentManager._bind_tools((SUBMIT_GRAPH_TOOL,)), budget=2
   )
 
-  if executed == "1" and not failed:
+  if source == "1" and not failed:
     assert await media_interpretation._run_agent(block, 5) == "completed"
   else:
     with pytest.raises(OrganizationBudgetExceededError):
       await media_interpretation._run_agent(block, 5)
   assert [graph.relations[0].from_block_id for graph in submitted] == (
-    [] if failed else [int(executed)]
+    [] if failed else [int(source)]
   )
