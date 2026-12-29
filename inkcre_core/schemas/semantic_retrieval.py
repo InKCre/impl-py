@@ -1,5 +1,7 @@
 import math
 import typing
+from dataclasses import dataclass
+from inkcre_core.schemas.info_base.main import Vector
 
 import pydantic
 
@@ -69,12 +71,27 @@ class SemanticRetrievalRequest(RankedRequest):
     return self.options.limit, conditions
 
 
+@dataclass(frozen=True)
+class QueryEmbedding:
+  first: Vector
+  rest: tuple[Vector, ...] = ()
+
+
+class PassageEvidence(pydantic.BaseModel):
+  source: int
+  start: int
+  end: int
+
+
 class BlockSemanticRetrievalMatch(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   type: typing.Literal["block"] = "block"
   entity: BlockModel
   score: float = pydantic.Field(ge=-1, le=1)
+  passage: PassageEvidence | None = pydantic.Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
 class RelationSemanticRetrievalMatch(pydantic.BaseModel):
@@ -83,6 +100,9 @@ class RelationSemanticRetrievalMatch(pydantic.BaseModel):
   type: typing.Literal["relation"] = "relation"
   entity: RelationModel
   score: float = pydantic.Field(ge=-1, le=1)
+  passage: PassageEvidence | None = pydantic.Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
 SemanticRetrievalMatch: typing.TypeAlias = typing.Annotated[

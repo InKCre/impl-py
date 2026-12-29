@@ -235,6 +235,20 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     id="crons.check",
     replace_existing=True,
   )
+  if settings.semantic_retrieval_maintenance_interval_seconds:
+    from app.demand import maintain_semantic_index
+
+    scheduler.add_job(
+      with_trace_id(
+        "semantic.maintain_automatic", maintain_semantic_index, enable_backend=False
+      ),
+      "interval",
+      args=(settings,),
+      seconds=settings.semantic_retrieval_maintenance_interval_seconds,
+      next_run_time=datetime.datetime.now(datetime.timezone.utc),
+      id="semantic.maintain_automatic",
+      replace_existing=True,
+    )
   if settings.lexical_maintenance_interval_seconds:
     scheduler.add_job(
       with_trace_id(

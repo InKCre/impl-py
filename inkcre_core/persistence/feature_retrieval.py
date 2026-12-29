@@ -11,7 +11,7 @@ from inkcre_core.persistence.semantic_retrieval.repository import (
 from inkcre_core.persistence.uow import statement_unit_of_work
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
-from inkcre_core.schemas.info_base.main import Vector
+from inkcre_core.schemas.semantic_retrieval import QueryEmbedding
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
@@ -21,7 +21,7 @@ class FeatureRepository(Repository):
     self,
     request: FeatureQuery,
     profile: EmbeddingProfileModel,
-    vector: Vector,
+    vector: QueryEmbedding,
     *,
     rules,
     excluded_resolvers,
@@ -36,7 +36,10 @@ class FeatureRepository(Repository):
 
     semantic = SemanticRetrievalRepository(self._session, excluded_resolvers)
     candidates = semantic.candidates(
-      profile, vector, VectorRetrievalOptions(filters=request.filters)
+      profile,
+      vector,
+      VectorRetrievalOptions(filters=request.filters),
+      rules=rules,
     )
     assert candidates is not None  # Feature queries always include Blocks.
     vectors = sa.select(
@@ -62,6 +65,11 @@ class FeatureRepository(Repository):
         vectors.c.vector_rank,
         vectors.c.distance,
         score.label("rrf"),
+        *(
+          [vectors.c.source_id, vectors.c.start_offset, vectors.c.end_offset]
+          if profile.segmented
+          else []
+        ),
       )
       .select_from(text)
       .join(vectors, text.c.target == vectors.c.block_id, full=True)
@@ -79,6 +87,11 @@ class FeatureRepository(Repository):
         page.c.vector_rank,
         page.c.distance,
         page.c.rrf,
+        *(
+          [page.c.source_id, page.c.start_offset, page.c.end_offset]
+          if profile.segmented
+          else []
+        ),
         sa.select(items.c.id).exists().label("has_text"),
         RelationModel,
       )
