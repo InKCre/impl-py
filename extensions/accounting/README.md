@@ -14,7 +14,7 @@
 
 ## 通过 MCP 使用
 
-个人和公司共用信息库时，按[指定账簿授权](../../docs/40-deployment/mcp-sink.md#只授权指定账簿)创建 `core.mcp-extension.v1` Sink。在 `blocks` 中填写账簿块 ID。用 `accounting_books()` 确认范围，`accounting_accounts` 查看科目，`accounting_vouchers` 和 `accounting_voucher` 查看凭证、分录与凭据引用。受限入口无法打开任意块、创建账簿或导入文件。制单、记账和冲销时，凭据与维度须归属同一账簿，`party` 必须指向本账簿的往来单位。已有的外部引用仍会显示 ID，涉及这些引用的操作可由受信的 Peer 处理。
+个人和公司共用信息库时，按[指定账簿授权](../../docs/40-deployment/mcp-sink.md#只授权指定账簿)创建 `core.mcp-extension.v1` Sink。在 `blocks` 中填写账簿块 ID。用 `accounting_books()` 确认范围，`accounting_accounts` 查看科目，`accounting_vouchers` 和 `accounting_voucher` 查看凭证、分录与凭据引用。受限入口无法打开任意块、创建账簿或导入文件。制单、记账和冲销时，凭据与维度须归属同一账簿，`party` 必须指向本账簿的往来单位。已有的外部引用仍会显示 ID。草稿或其分录被其他块引用时，受限入口会拒绝编辑和删除，避免丢失凭据或维度关系。涉及这些引用的操作可由受信的 Peer 处理。
 
 对于可访问整个信息库的客户端，在 `core.mcp.v1` Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 

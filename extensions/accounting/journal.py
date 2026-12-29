@@ -383,7 +383,19 @@ async def require_draft(graph: Graph, book: int, tx: int):
 
 
 async def remove_draft_parts(graph: Graph, tx: int) -> None:
-  for line in await graph.outgoing((tx,), "posting"):
+  lines = await graph.outgoing((tx,), "posting")
+  if graph.restrict_references:
+    # Replacing postings or deleting the draft cascades to incoming edges.
+    # Lock the targets first so concurrent FK writers cannot slip in between
+    # this check and deletion. Only our own posting edges may refer to them.
+    targets = [tx, *(line.to_ for line in lines)]
+    await graph.uow.blocks.get_many(targets, lock=True)
+    incoming = await graph.uow.relations.read_incident_edges(
+      targets, direction="in", contents=None, disabled_contents=(), limit=len(lines) + 1
+    )
+    if {link for _, link, *_ in incoming} != {row_id(line) for line in lines}:
+      fail("transaction", "cannot replace or delete a referenced draft", 409)
+  for line in lines:
     await graph.uow.blocks.delete(line.to_)
   links = [
     *await graph.outgoing((tx,), "currency"),

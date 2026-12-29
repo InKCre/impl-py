@@ -207,3 +207,46 @@ def test_book_scope_on_mcp_wire(async_runner, monkeypatch):
       await query(f"accounting_voucher({args!r})", error=True)
 
   async_runner.run(journey())
+
+
+@pytest.mark.database
+def test_scoped_draft_changes_preserve_incoming_references(async_runner, monkeypatch):
+  async def journey():
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      book, _, referenced_tx, body = await seed(graph, "个人")
+      other, _, _, foreign = await seed(graph, "公司专属资料")
+      line_owner = await journal.draft(graph, book, Voucher.model_validate(body))
+      free = await journal.draft(graph, book, Voucher.model_validate(body))
+      # A full Peer can link arbitrary evidence and dimension targets. Only one
+      # of these two drafts is referenced directly; the other via its posting.
+      foreign["evidence"] = [referenced_tx]
+      foreign["lines"][1]["dimensions"] = {"project": line_owner["lines"][0]["id"]}
+      linked = await journal.draft(graph, other, Voucher.model_validate(foreign))
+      before = await journal.transaction(graph, other, linked["id"])
+
+    async with serve_extension(monkeypatch, "inkcre/accounting", blocks=[book]) as mcp:
+      mcp.grant(write=True)
+      replacement = {**body, "memo": "修改个人凭证"}
+      for tx in (referenced_tx, line_owner["id"]):
+        key = {"book": book, "tx": tx}
+        edit = {**key, "voucher": replacement}
+        for script in (
+          f"accounting_edit_draft({edit!r})",
+          f"accounting_delete_draft({key!r})",
+        ):
+          failure = await mcp.action(script, error=True)
+          assert "referenced" in failure["message"]
+          assert "公司专属资料" not in failure["message"]
+        assert (await mcp.query(f"accounting_voucher({key!r})"))["memo"] == "个人"
+
+      key = {"book": book, "tx": free["id"]}
+      edit = {**key, "voucher": replacement}
+      result = await mcp.action(f"accounting_edit_draft({edit!r})")
+      assert result["memo"] == replacement["memo"]
+      assert (await mcp.action(f"accounting_delete_draft({key!r})"))["deleted"]
+
+    async with graph_uow() as uow:
+      assert await journal.transaction(Graph(uow), other, linked["id"]) == before
+
+  async_runner.run(journey())
