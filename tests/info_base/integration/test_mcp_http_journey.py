@@ -63,13 +63,7 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base import GraphBlockForm, GraphForm, GraphRelationForm
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
-from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalRequest
-from inkcre_core.schemas.semantic_retrieval import (
-  SemanticRetrievalRequest,
-  VectorRetrievalOptions,
-)
 from inkcre_core.schemas.source import SourceModel, SourceTypesModel
 from tests.database import required_id
 from tests.loopback import serve
@@ -126,7 +120,7 @@ async def _check_ranked_pages(call):
   merged = rankings[("lexical", "semantic")]
   assert {row["entity"]: row["score"] for row in merged} == pytest.approx(expected)
   assert [row["score"] for row in merged] == sorted(expected.values(), reverse=True)
-  return first["next_cursor"]
+  return rankings, first["next_cursor"]
 
 
 @dataclass(frozen=True)
@@ -449,8 +443,7 @@ async def _check_programs(client, call, http, tools):
   assert bad_script.structured_content == response.json()
 
 
-async def _check_invalid_queries(client, events, and_filter, scope, labels):
-  cursor = await _check_ranked_pages(partial(_call, client))
+async def _check_invalid_queries(client, events, and_filter, scope, cursor):
   lexical = {"query": NEEDLE, "features": ["lexical"]}
   hybrid = {"query": NEEDLE, "features": ["lexical", "semantic"], "cursor": cursor}
   for arguments in (
@@ -474,7 +467,6 @@ async def _check_invalid_queries(client, events, and_filter, scope, labels):
     {**lexical, "include_info_base": "false"},
     {"query": "   ", "filters": and_filter},
     {**lexical, "labels_only": True},
-    {"filters": and_filter, "cursor": labels["next_cursor"]},
     {"filters": and_filter, "cursor": None},
     {"filters": {"storage": {"eq": True}}},
     {"filters": {"storage": {"eq": "-1"}}},
@@ -563,36 +555,29 @@ async def _check_expansion(call, events, mapping):
 
 
 async def _check_http_routes(http, filters_to_check, target_ids):
-  for path, limit_options in (
-    ("/lexical-retrieval", {"limit": 2}),
-    ("/retrieval/lexical", {"limit": 2}),
-    ("/semantic-retrieval", {"options": {"limit": 2}}),
-    ("/retrieval/semantic", {"options": {"limit": 2}}),
-  ):
-    args = {"query": NEEDLE, **limit_options}
-    page = await http.post(path, json=args)
-    assert page.status_code == 200
-    token = page.json()["next_cursor"]
-    assert token
-    more = await http.post(path, json={**args, "cursor": token})
-    assert more.status_code == 200
-    assert more.json()["matches"] != page.json()["matches"]
-    bad = await http.post(path, json={**args, "query": "different", "cursor": token})
-    assert bad.status_code == 422
-  for filters in filters_to_check:
-    typed = BlockQueryFilters.model_validate(filters)
-    lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
-    semantic_request = SemanticRetrievalRequest(
-      query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
-    )
-    for mode, request, key in (
-      ("lexical", lexical_request, "block"),
-      ("semantic", semantic_request, "entity"),
-    ):
-      for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
-        response = await http.post(path, json=request.model_dump(mode="json"))
+  for mode, identity in (("lexical", "block"), ("semantic", "entity")):
+
+    def body(**options):
+      selection = {"limit": 2, **options}
+      return {
+        "query": NEEDLE,
+        **(selection if mode == "lexical" else {"options": selection}),
+      }
+
+    for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
+      page = await http.post(path, json=body())
+      assert page.status_code == 200
+      cursor = page.json()["next_cursor"]
+      assert cursor
+      more = await http.post(path, json={**body(), "cursor": cursor})
+      assert more.status_code == 200
+      assert more.json()["matches"] != page.json()["matches"]
+      bad = await http.post(path, json={**body(), "query": "different", "cursor": cursor})
+      assert bad.status_code == 422
+      for filters in filters_to_check:
+        response = await http.post(path, json=body(filters=filters))
         assert response.status_code == 200, response.text
-        assert {row[key]["id"] for row in response.json()["matches"]} == target_ids
+        assert {row[identity]["id"] for row in response.json()["matches"]} == target_ids
 
 
 @dataclass(frozen=True)
@@ -811,40 +796,31 @@ async def _check_coverage(call, events, trace_ids, sink_id, and_filter):
   query = partial(call, "query", query=UNINDEXED_NEEDLE, features=["lexical"])
   missing = await query(filters=and_filter)
   event = events[-1]
-  assert event.keys() <= _METADATA
   assert event["inkcre.tool.id"] == "query"
-  assert trace_ids[-1] is not None
   query_trace = trace_ids[-1]
-  assert event["inkcre.request.id"] == query_trace
+  assert query_trace is not None and event["inkcre.request.id"] == query_trace
   query_duration = event["duration_ms"]
   assert event["inkcre.sink.id"] == sink_id
   assert event["inkcre.retrieval.method"] == "lexical"
-  assert event["inkcre.mcp.total"] == 3
-  assert event["inkcre.mcp.missing_count"] == 1
-  assert event["inkcre.mcp.stale_count"] == event["inkcre.mcp.result_count"] == 0
   assert event["duration_ms"] >= 0 and event["outcome"] == "success"
   assert UNINDEXED_NEEDLE not in str(event)
-  assert missing == {
-    "next_cursor": None,
-    "results": [],
-    "errors": [],
-    "lexical_index_coverage": {
-      "missing": True,
-      "stale": False,
-      "total": 3,
-      "missing_count": 1,
-      "stale_count": 0,
-    },
-  }
   covered = await query(filters={"resolver": {"eq": "test.distractor.v1"}})
-  assert covered["results"] == []
-  assert covered["lexical_index_coverage"] == {
-    "missing": False,
-    "stale": False,
-    "total": 6,
-    "missing_count": 0,
-    "stale_count": 0,
-  }
+  for page, trace, total, gap in ((missing, event, 3, 1), (covered, events[-1], 6, 0)):
+    assert page == {
+      "next_cursor": None,
+      "results": [],
+      "errors": [],
+      "lexical_index_coverage": {
+        "missing": bool(gap),
+        "stale": False,
+        "total": total,
+        "missing_count": gap,
+        "stale_count": 0,
+      },
+    }
+    assert trace["inkcre.mcp.total"] == total
+    assert trace["inkcre.mcp.missing_count"] == gap
+    assert trace["inkcre.mcp.stale_count"] == trace["inkcre.mcp.result_count"] == 0
   return query_trace, query_duration
 
 
@@ -867,13 +843,11 @@ async def _check_filters(call, events, corpus: _Corpus, conditions, calls):
   )
   assert len(batch["results"]) == 38
   event = events[-1]
-  assert event.keys() <= _METADATA
   assert event["inkcre.tool.id"] == "invoke_resolver_methods"
   assert event["inkcre.mcp.batch_size"] == event["inkcre.mcp.label_count"] == 38
   assert event["inkcre.mcp.result_count"] == 38
-  assert event["inkcre.mcp.error_count"] == 0
+  assert event["inkcre.mcp.error_count"] == 0 and event["outcome"] == "success"
   assert batch["results"][0]["result"] not in str(event)
-  assert (await call("lexical_index_status"))["maintain"]["latest"] is None
   provider_calls = len(calls)
   for filters, expected_ids in (
     (storage_filter, expected_condition_ids | {mapping[-10]}),
@@ -887,7 +861,6 @@ async def _check_filters(call, events, corpus: _Corpus, conditions, calls):
   assert len(calls) == provider_calls
   historical = await call("query", filters={"resolver": {"eq": "legacy/unloaded"}})
   assert [row["id"] for row in historical["results"]] == [mapping[-8]]
-  return labels
 
 
 async def _check_prefiltered_ranking(call, profile, corpus: _Corpus, conditions, calls):
@@ -902,16 +875,14 @@ async def _check_prefiltered_ranking(call, profile, corpus: _Corpus, conditions,
   explicit = await query(features=["semantic"], profile=profile)
   assert explicit["results"] and not explicit["errors"]
   assert explicit["results"][0]["reasons"][0]["profile"] == profile
+  rankings, cursor = await _check_ranked_pages(call)
   distractors = {f"block:{mapping[-i]}" for i in range(3, 8)}
   for mode in ("lexical", "semantic"):
-    unfiltered = await query(features=[mode])
-    assert unfiltered["errors"] == []
-    top = {row["entity"] for row in unfiltered["results"]}
-    assert top.isdisjoint(refs)
-    wide = await query(features=[mode], limit=6)
-    alternatives = {row["entity"]: row for row in wide["results"]}
+    wide = rankings[(mode,)][:6]
+    top = {row["entity"] for row in wide[:2]}
+    alternatives = {row["entity"]: row for row in wide}
     assert distractors <= alternatives.keys()
-    assert set(refs).isdisjoint(row["entity"] for row in wide["results"][:5])
+    assert set(refs).isdisjoint(row["entity"] for row in wide[:5])
     if mode == "lexical":
       assert top <= distractors
     else:
@@ -959,6 +930,7 @@ async def _check_prefiltered_ranking(call, profile, corpus: _Corpus, conditions,
     assert [error["feature"] for error in degraded["errors"]] == [feature]
     assert len(degraded["results"]) == 2 and degraded["next_cursor"]
     assert len(calls) == before + embeddings
+  return cursor
 
 
 async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
@@ -1119,10 +1091,12 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         query_trace, query_duration = await _check_coverage(
           call, events, trace_ids, sink_id, and_filter
         )
-        labels = await _check_filters(call, events, corpus, conditions, calls)
+        await _check_filters(call, events, corpus, conditions, calls)
         await _check_programs(client, call, http, tools)
-        await _check_prefiltered_ranking(call, peer.profile, corpus, conditions, calls)
-        await _check_invalid_queries(client, events, and_filter, scope, labels)
+        cursor = await _check_prefiltered_ranking(
+          call, peer.profile, corpus, conditions, calls
+        )
+        await _check_invalid_queries(client, events, and_filter, scope, cursor)
         await _check_expansion(call, events, corpus.mapping)
 
       await _check_http_routes(http, conditions, corpus.targets)

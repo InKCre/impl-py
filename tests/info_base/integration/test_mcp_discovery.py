@@ -215,6 +215,10 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
             "query",
             {"filters": {"storage": {"eq": -1}}, "cursor": first["next_cursor"]},
           ),
+          (
+            "query",
+            {"filters": filters, "cursor": first["next_cursor"], "labels_only": True},
+          ),
           ("query", {"filters": filters, "cursor": "not-a-cursor"}),
         ):
           failed = await client.call_tool(tool, arguments)

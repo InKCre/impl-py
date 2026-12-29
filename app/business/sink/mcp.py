@@ -218,6 +218,10 @@ def _tool_error(code: str, message: str, *, reason: str | None = None) -> CallTo
   return _tool_result(_error(code, message), is_error=True)
 
 
+def _invalid(reason: str, message: str) -> CallToolResult:
+  return _tool_error("invalid_arguments", message, reason=reason)
+
+
 type EntityRef = tuple[typing.Literal["block", "relation"], int]
 
 
@@ -408,22 +412,14 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
 async def _block_page(arguments: QueryArguments) -> CallToolResult:
   filters, limit = arguments.filters, arguments.limit
   if arguments.source_scopes or not arguments.include_info_base:
-    return _tool_error(
-      "invalid_arguments",
-      "Source scopes require a lexical text query",
-      reason="missing_query",
-    )
+    return _invalid("missing_query", "Source scopes require a lexical text query")
   if filters is None or not filters.has_conditions:
-    return _tool_error(
-      "invalid_arguments",
-      "Without text, provide at least one exact Block filter",
-      reason="missing_filter",
+    return _invalid(
+      "missing_filter", "Without text, provide at least one exact Block filter"
     )
   if arguments.features is not None:
-    return _tool_error(
-      "invalid_arguments",
-      "Condition-only queries do not accept retrieval features",
-      reason="unexpected_features",
+    return _invalid(
+      "unexpected_features", "Condition-only queries do not accept retrieval features"
     )
   scope = {
     "tool": "query",
@@ -433,7 +429,7 @@ async def _block_page(arguments: QueryArguments) -> CallToolResult:
   try:
     after = page_after(arguments.cursor, scope, int)
   except ValueError as error:
-    return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
+    return _invalid("invalid_cursor", str(error))
   if arguments.labels_only:
     rows = await LexicalRetrievalManager.label_page(filters, limit=limit, after=after)
   else:
@@ -447,55 +443,35 @@ async def _block_page(arguments: QueryArguments) -> CallToolResult:
 
 
 async def _query_entities(arguments: QueryArguments) -> CallToolResult:
-  query, features, filters = arguments.query, arguments.features, arguments.filters
-  if arguments.profile is not None and (
-    query is None
-    or not features
-    or "semantic" not in features
-    or not arguments.include_info_base
-  ):
-    return _tool_error(
-      "invalid_arguments",
-      "An explicit profile requires local semantic retrieval",
-      reason="incompatible_scope",
+  scopes = arguments.source_scopes
+  features = arguments.features or ()
+  local = features if arguments.include_info_base else ()
+  if arguments.profile is not None and (arguments.query is None or "semantic" not in local):
+    return _invalid(
+      "incompatible_scope", "An explicit profile requires local semantic retrieval"
     )
-  limit = arguments.limit
-  source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
-  if {"matches_limit", "evidence_for"} & arguments.model_fields_set and (
-    not include_info_base or not features or "lexical" not in features
-  ):
-    return _tool_error(
-      "invalid_arguments",
-      "Evidence options require local lexical retrieval",
-      reason="incompatible_scope",
+  if {
+    "matches_limit",
+    "evidence_for",
+  } & arguments.model_fields_set and "lexical" not in local:
+    return _invalid(
+      "incompatible_scope", "Evidence options require local lexical retrieval"
     )
-  if query is None:
+  if arguments.query is None:
     return await _block_page(arguments)
-
   if arguments.labels_only:
-    return _tool_error(
-      "invalid_arguments",
-      "labels_only requires filters without text",
-      reason="labels_with_text",
-    )
+    return _invalid("labels_with_text", "labels_only requires filters without text")
   if not features:
-    return _tool_error(
-      "invalid_arguments", "Text query requires features", reason="missing_features"
-    )
-  if arguments.cursor is not None and not include_info_base:
-    return _tool_error(
-      "invalid_arguments",
-      "For a Source, pass its cursor inside source_scopes",
-      reason="invalid_cursor",
-    )
-  if (source_scopes and "lexical" not in features) or (
-    not include_info_base and (not source_scopes or set(features) != {"lexical"} or filters)
+    return _invalid("missing_features", "Text query requires features")
+  if arguments.cursor is not None and not local:
+    return _invalid("invalid_cursor", "For a Source, pass its cursor inside source_scopes")
+  if (scopes and "lexical" not in features) or (
+    not local and (not scopes or set(features) != {"lexical"} or arguments.filters)
   ):
-    return _tool_error(
-      "invalid_arguments",
+    return _invalid(
+      "incompatible_scope",
       "Source scopes require the lexical feature; Source-only queries require scopes "
       "and omit Block filters and other features",
-      reason="incompatible_scope",
     )
 
   try:
@@ -504,24 +480,19 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
     record_safely(validation_reason, error)
     return _tool_error("invalid_arguments", str(error))
 
-  payload: dict[str, object]
-  if include_info_base:
-    result, source_results = await asyncio.gather(
-      retrieve_features(request),
-      _query_sources(source_scopes, request.query, limit),
-    )
-    payload = _ranked_page(request, result)
-    if result.empty_lexical:
-      try:
-        coverage = await LexicalRetrievalManager.projection_coverage(filters)
-        payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
-      except Exception:
-        logger.exception("MCP lexical index coverage unavailable")
-        payload["lexical_index_coverage"] = None
-  else:
-    payload = {"results": [], "errors": []}
-    source_results = await _query_sources(source_scopes, request.query, limit)
-  if source_scopes:
+  sources = _query_sources(scopes, request.query, request.limit)
+  if not local:
+    return _tool_result({"results": [], "errors": [], "source_results": await sources})
+  result, source_results = await asyncio.gather(retrieve_features(request), sources)
+  payload = _ranked_page(request, result)
+  if result.empty_lexical:
+    try:
+      coverage = await LexicalRetrievalManager.projection_coverage(request.filters)
+      payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
+    except Exception:
+      logger.exception("MCP lexical index coverage unavailable")
+      payload["lexical_index_coverage"] = None
+  if scopes:
     payload["source_results"] = source_results
   return _tool_result(payload)
 
@@ -777,7 +748,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       try:
         payload = await discover(collection, limit=limit, cursor=cursor)
       except ValueError as error:
-        return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
+        return _invalid("invalid_cursor", str(error))
       return _tool_result(payload)
 
     @server.tool(
@@ -871,11 +842,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       cursors: dict[str, SearchCursor] | None = None,
     ) -> CallToolResult:
       if cursors and cursors.keys() - set(entities):
-        return _tool_error(
-          "invalid_arguments",
-          "Cursor keys must be requested entities",
-          reason="invalid_cursor",
-        )
+        return _invalid("invalid_cursor", "Cursor keys must be requested entities")
       keys: dict[str, NeighborhoodKey] = {}
       results: dict[str, dict[str, object]] = {}
       scopes = {}
@@ -1086,11 +1053,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           collection, id_=id, cursor=cursor, limit=limit, job_filters=job_filters
         )
       except ValueError:
-        return _tool_error(
-          "invalid_arguments",
-          "Invalid resource identity, cursor or filter",
-          reason="invalid_selector",
-        )
+        return _invalid("invalid_selector", "Invalid resource identity, cursor or filter")
       return _tool_result(payload)
 
     @server.tool(

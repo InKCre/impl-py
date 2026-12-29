@@ -22,13 +22,14 @@ def events(monkeypatch):
   recorded = []
 
   def record(name, attributes, **kwargs):
-    assert attributes.keys() <= _METADATA
-    assert SENTINEL not in str(attributes)
-    recorded.append(attributes)
+    recorded.append(dict(attributes))
 
   monkeypatch.setattr(telemetry, "record_event", record)
   monkeypatch.setattr(telemetry, "_current_runtime", lambda: telemetry._Runtime())
-  return recorded
+  yield recorded
+  # The exporter can fail silently. Check privacy outside the telemetry callback.
+  assert all(event.keys() <= _METADATA for event in recorded)
+  assert SENTINEL not in str(recorded)
 
 
 def _call(name, arguments, payload, *, failed=False, reason=None):
@@ -43,16 +44,13 @@ def _call(name, arguments, payload, *, failed=False, reason=None):
 
 def test_batch_outcome_and_bounded_codes(events):
   label = {"method": "get_label", "result": {"error": SENTINEL}}
-  _call("invoke_resolver_methods", {"calls": [label] * 38}, {"results": [label] * 38})
-  assert events[-1]["inkcre.mcp.batch_size"] == events[-1]["inkcre.mcp.label_count"] == 38
-  assert events[-1]["outcome"] == "success"
   bad = {
     "method": "search",
     "error": {"code": "authentication_failed", "message": SENTINEL},
   }
   other = {"method": SENTINEL, "error": {"code": SENTINEL}}
   hit = {"method": "search", "result": {"hits": [SENTINEL], "coverage": "partial"}}
-  _call("invoke_resolver_methods", {}, {"results": [bad, hit, other, bad]})
+  _call("invoke_resolver_methods", {}, {"results": [label, bad, hit, other, bad]})
   event = events[-1]
   assert event["outcome"] == "partial"
   assert event["inkcre.mcp.error_count"] == 3
@@ -99,23 +97,9 @@ def test_programs_do_not_expose_values_or_messages(events):
   args = {"script": SENTINEL}
   _call("query_extensions", args, {"value": {"error": SENTINEL, "results": [SENTINEL]}})
   assert events[-1]["outcome"] == "success"
-  _call(
-    "run_retrieval_program",
-    args,
-    {
-      "diagnostics": [
-        {
-          "message": SENTINEL,
-          "feature_error": {
-            "feature": "semantic",
-            "code": "unavailable",
-            "message": SENTINEL,
-          },
-        }
-      ],
-      "value": SENTINEL,
-    },
-  )
+  failure = {"feature": "semantic", "code": "unavailable", "message": SENTINEL}
+  diagnostic = {"message": SENTINEL, "feature_error": failure}
+  _call("run_retrieval_program", args, {"diagnostics": [diagnostic], "value": SENTINEL})
   assert events[-1]["outcome"] == "partial"
   assert events[-1]["inkcre.mcp.stage"] == "semantic"
   assert events[-1]["inkcre.mcp.error_code"] == "unavailable"
