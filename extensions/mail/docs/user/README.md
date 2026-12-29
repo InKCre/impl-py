@@ -1,6 +1,6 @@
 # Mail 使用指南
 
-[接入邮箱](https://inkcre.dev/guide/sources/mail) · [邮件与刊物边界](../../../../docs/30-unit-tdd/mail-extension.md)
+[接入邮箱](https://inkcre.dev/guide/sources/mail) · [邮件与刊物边界](../../../../docs/30-unit-tdd/mail-extension.md) · [往来记录](correspondence.md)
 
 ## 管理已收录的邮件列表
 
