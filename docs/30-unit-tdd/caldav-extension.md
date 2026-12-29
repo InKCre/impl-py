@@ -2,6 +2,26 @@
 
 原生账户、集合与对象身份决定同步与权限。共享保存的日程和任务可独立查看；客户端账号与外部服务器不因此取得部署权限。同一信息在日历读取和任务工具里的展现应保持原义。
 
+## 导入本地日历、任务和联系人
+
+启用并配置 CalDAV 扩展后，可从本机将已有的 UTF-8 iCalendar (`.ics`)、vCard (`.vcf`) 或 vdir 目录导入指定 DAV 集合。在本机 Core 源码 checkout 中准备 Python 环境（`bash scripts/automation/repository_check.sh prepare core`），核对目标集合的 DAV 地址、原有 `inkcre` DAV 账号和密码。建议先从无敏感内容的测试资料开始。
+
+默认执行在线预览，只向所选集合发送 PROPFIND 和 GET，比较原生 UID 与已存在的正文。预览和实际导入分别运行，首次 DAV 登录时服务端可能初始化默认集合。一次命令指定一个集合。例如将事件、任务、联系人分别导入 `calendar`、`tasks`、`contacts`：
+
+```bash
+pdm run python scripts/import_dav.py --collection https://peer.example/caldav/inkcre/calendar/ /private/export/events
+pdm run python scripts/import_dav.py --collection https://peer.example/caldav/inkcre/tasks/ /private/export/tasks.ics
+pdm run python scripts/import_dav.py --collection https://peer.example/caldav/inkcre/contacts/ /private/export/contacts.vcf
+```
+
+在确认预览和目的地后，给相应命令加 `--apply` 才会创建新资源。密码通过交互终端隐藏输入，自动化可由调用进程设置 `INKCRE_DAV_PASSWORD`。使用 HTTPS，或本机回环 HTTP。工具不接受 URL 内的凭据，不跟随重定向，也不使用环境代理。
+
+文件可以包含多张 vCard、多个 VCALENDAR 或同一 VCALENDAR 中多个 UID。目录中的 `.ics`、`.vcf` 文件会递归读取，其他 vdir 元数据文件会跳过。不同 UID 拆成独立 DAV 对象，同 UID 的重复事件主条目和例外，以及其时区定义保存在同一个对象中。多个输入中有相同 UID 时，只合并相同日历元数据下无冲突的组件。每条资源都需要非空原生 UID。缺失 UID、相同 UID 的不同正文、无效格式或无法确认无损解析（例如部分 vCard 4.0 URI 写法）都会报告错误，不自动补齐或重写资料。源文件校验失败时，整批不提交。
+
+输出按 UID 显示 `create`（预览计划创建）、`skip`（目标已有相同 UID 和内容）、`conflict`（已有不同内容、集合类型不支持或目标地址冲突）、`created`（创建并核对回读）和 `failed`（请求或回读未确认成功）。比较保留组件边界和原生属性值，允许折行及不同属性之间的顺序变化。差异无法确认等价时报告冲突，保留源文件和目标原文。日志含原生 UID，请将其作为私有资料保管。
+
+实际写入使用由 UID 派生的稳定文件名和 `If-None-Match: *`，现有地址和 UID 都由 DAV 服务端检查，导入工具不会覆盖、删除或新建集合。其他无冲突对象仍可创建。网络中断、冲突或失败时命令返回非零退出码，已确认创建的对象会保留。重新预览和运行可以跳过已存在的相同对象。若创建后的回读内容存在差异，需核对原文件和 DAV 对象，再决定如何人工处理。
+
 ## Nextcloud 异步回写
 
 本地受理与远端成功可分别失败。异步回写以原账号及条件校验远端对象，无法确认时核对最新版本，不将冲突静默覆盖。等待回写和远端拒绝要保留原资料与可恢复的本地输入。
