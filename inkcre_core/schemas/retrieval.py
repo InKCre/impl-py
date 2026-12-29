@@ -46,7 +46,9 @@ class RetrievalContract(BaseModel):
   model_config = ConfigDict(extra="forbid", frozen=True, validate_by_alias=True)
 
 
-type FeatureName = Literal["lexical", "semantic"]
+type FeatureName = Literal[
+  "lexical", "semantic", "exact", "duplicate", "shape", "sound", "words"
+]
 
 
 class SeedReason(BaseModel):
@@ -57,6 +59,18 @@ class SeedReason(BaseModel):
 class LexicalReasonEvidence(BaseModel):
   kind: str
   entity: EntityRef
+  resolver: str | None = Field(default=None, exclude_if=lambda value: value is None)
+  label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class MediaReasonEvidence(BaseModel):
+  """The exact sample, its original block and the other locations of the file."""
+
+  kind: str
+  entity: EntityRef
+  at_ms: int | None = None
+  text_block: int | None = None
+  copies: list[int]
 
 
 class FeatureReason(BaseModel):
@@ -66,7 +80,7 @@ class FeatureReason(BaseModel):
   score: float | None = None
   profile: int | None = None
   excerpt: str | None = None
-  evidence: LexicalReasonEvidence | None = None
+  evidence: MediaReasonEvidence | LexicalReasonEvidence | None = None
   matches_total: int | None = None
   matches_shown: int | None = None
   summary: str | None = None
@@ -107,8 +121,11 @@ class RetrievalItem(BaseModel):
 
 class FeatureError(BaseModel):
   feature: FeatureName
-  code: Literal["unavailable", "failed"]
+  code: Literal[
+    "unavailable", "failed", "rejected", "budget", "rate_limited", "declined", "pending"
+  ]
   message: str
+  retry_after: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RetrievalResult(BaseModel):

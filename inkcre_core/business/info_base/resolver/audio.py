@@ -105,6 +105,7 @@ class AudioResolver(
   Resolver[AudioSolvedContent, bytes],
   rso_type="core.audio.v1",
 ):
+  media_kind = "audio"
   materializes_lexical_children = True
 
   _get_solved_content = inspect_bytes(_inspect_audio)

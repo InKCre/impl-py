@@ -26,6 +26,11 @@ from mcp_types import (
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from inkcre_core.business.media_retrieval.search import (
+  MediaSearchError,
+  coverage,
+)
+from inkcre_core.schemas.media_retrieval import MediaStatusRequest
 from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -36,6 +41,7 @@ from inkcre_core.business.info_base.resolver import (
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
+from inkcre_core.schemas.pagination import InvalidCursor
 from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
@@ -463,13 +469,8 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
     remaining -= len(json.dumps(row, ensure_ascii=False).encode()) + 2
     if remaining < 0 and rows:
       window = request.window
-      for item in result.items:
-        for reason in item.reasons:
-          if reason.kind == "feature" and reason.profile is not None:
-            window = window.for_profile(reason.profile)
-            break
-        if window.profile is not None:
-          break
+      if result.selected_profile is not None:
+        window = window.for_profile(result.selected_profile)
       cursor = window.cursor_after(len(rows))
       break
     rows.append(row)
@@ -483,19 +484,16 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
 async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   query, features, filters = arguments.query, arguments.features, arguments.filters
   if arguments.profile is not None and (
-    query is None
-    or not features
-    or "semantic" not in features
-    or not arguments.include_info_base
+    not features or set(features) == {"lexical"} or not arguments.include_info_base
   ):
     return _tool_error(
       "invalid_arguments",
-      "An explicit profile requires local semantic retrieval",
+      "An explicit profile requires semantic or media features",
       reason="incompatible_scope",
     )
   limit, cursor = arguments.limit, arguments.cursor
   source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
-  if {"matches_limit", "evidence_for"} & arguments.model_fields_set and (
+  if "evidence_for" in arguments.model_fields_set and (
     not include_info_base or not features or "lexical" not in features
   ):
     return _tool_error(
@@ -503,7 +501,11 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
       "Evidence options require local lexical retrieval",
       reason="incompatible_scope",
     )
-  if query is None:
+  if query is None and arguments.reference is None:
+    if arguments.target or "matches_limit" in arguments.model_fields_set:
+      return _tool_error(
+        "invalid_arguments", "Supply query text or a reference", reason="missing_query"
+      )
     if source_scopes or not include_info_base:
       return _tool_error(
         "invalid_arguments",
@@ -553,7 +555,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
     )
   if not features:
     return _tool_error(
-      "invalid_arguments", "Text query requires features", reason="missing_features"
+      "invalid_arguments", "Ranked query requires features", reason="missing_features"
     )
   if cursor is not None and not include_info_base:
     return _tool_error(
@@ -573,6 +575,8 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
 
   try:
     request = arguments.feature_query()
+  except InvalidCursor as error:
+    return _tool_error("invalid_arguments", str(error))
   except pydantic.ValidationError as error:
     validation_reason(error)
     return _tool_error("invalid_arguments", str(error))
@@ -581,7 +585,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   if include_info_base:
     result, source_results = await asyncio.gather(
       retrieve_features(request),
-      _query_sources(source_scopes, request.query, limit),
+      _query_sources(source_scopes, request.query or "", limit),
     )
     payload = _ranked_page(request, result)
     if result.empty_lexical:
@@ -593,7 +597,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
         payload["lexical_index_coverage"] = None
   else:
     payload = {"results": [], "errors": []}
-    source_results = await _query_sources(source_scopes, request.query, limit)
+    source_results = await _query_sources(source_scopes, request.query or "", limit)
   if source_scopes:
     payload["source_results"] = source_results
   return _tool_result(payload)
@@ -825,12 +829,40 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
   def _register_retrieval_tools(self, server: MCPServer) -> None:
     # Read original params from Context before SDK argument coercion can hide errors.
     @server.tool(
+      name="media_index_status",
+      description=(
+        "Inspect media coverage without calling AI. Pass block to see the archived "
+        "original and frame or sound window states. Rejected frames keep local evidence."
+      ),
+      structured_output=False,
+      annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, open_world_hint=False
+      ),
+    )
+    async def media_status(ctx: Context) -> CallToolResult:
+      try:
+        body = MediaStatusRequest.model_validate(_wire_arguments(ctx))
+        status = await coverage(body.profile, body.block)
+      except pydantic.ValidationError as error:
+        validation_reason(error)
+        return _tool_error("invalid_arguments", "Invalid media status parameters")
+      except MediaSearchError as error:
+        return _tool_error("invalid_arguments", str(error))
+      return _tool_result(status.model_dump(mode="json", exclude_none=True))
+
+    @server.tool(
       name="query",
       description=(
-        "Search lexical or semantic features with RRF scores and reasons. "
-        "For semantic search, profile selects an embedding profile. "
+        "Search features with RRF scores and reasons. Choose lexical, semantic, "
+        "exact (same file), duplicate (near image), shape, words (OCR/subtitles/"
+        "transcript), sound. Use query for text, reference for a block, image_base64 "
+        "or audio_base64, optionally region or at_ms. For text to image choose "
+        "target=media and semantic. For individual lexical hits use target=block. "
+        "Semantic may send the reference to a metered "
+        "provider. profile selects the index. Check errors and evidence for positions. "
         f"Pages hold 1..{SEARCH_PAGE_SIZE} hits subject to preview size. "
-        "Pass next_cursor as cursor with the same query, features, profile and filters. "
+        "Pass next_cursor as cursor with the same query, reference, target, "
+        "features, profile and filters. "
         "Exact resolver.eq/storage.eq filters exclude Relations before ranking. For names "
         "use filters and labels_only=true without query or features. Indexed labels are "
         "previews, null if missing or stale. Empty lexical hits include index coverage. "
@@ -880,6 +912,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     # override on @tool. Publish each raw contract on its registered tool record.
     for name, model in (
       ("query", QueryArguments),
+      ("media_index_status", MediaStatusRequest),
       ("run_retrieval_program", RetrievalProgramRequest),
     ):
       tool = server._tool_manager.get_tool(name)

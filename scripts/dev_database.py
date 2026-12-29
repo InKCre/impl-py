@@ -42,7 +42,8 @@ DEVELOPMENT_PEER_ID = "00000000-0000-4000-8000-000000000002"
 DEVELOPMENT_CAPABILITIES = {
   "core.extension.management.v2": "/extension-management/v2",
   "core.organization.rumination.v1": "/organization/ruminate",
-  "core.semantic_retrieval.v1": "/semantic-retrieval",
+  "core.feature_retrieval.v1": "/retrieval/features",
+  "core.retrieval_program.v4": "/retrieval/programs",
 }
 INSTANCE_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 

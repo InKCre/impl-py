@@ -105,21 +105,12 @@ class Index:
     """Page ranked projection matches (1–500 per page)."""
     ...
 
-def lexical(text: str, limit: int=20, matches_limit: int=8, offset: int=0, evidence_for: int | None=None) -> Query:
-  """Page lexical targets (1–100) with 1–100 evidence previews per target.
-  To page all matching Blocks of one target, start at offset 0 with its
-  numeric ID in evidence_for. Advance offset until a short page.
-  """
-  ...
-
-def semantic(text: str, limit: int=20, offset: int=0) -> Query:
-  """Page semantic candidates (1–100). Advance offset until a short page."""
-  ...
-
-def hybrid(text: str, limit: int=20, offset: int=0, matches_limit: int=8) -> Query:
-  """Fuse full lexical and semantic rankings before paging (1–100). If one
-  feature fails, check diagnostics for its error and use the remaining ranking.
-  Use | to combine the selected candidates of two query expressions.
+def features(names: list[Literal['lexical', 'semantic', 'exact', 'duplicate', 'shape', 'words', 'sound']], query: str | None=None, block: int | None=None, profile: int | None=None, target: Literal['media', 'block'] | None=None, at_ms: int | None=None, region: tuple[float, float, float, float] | None=None, resolver: str | None=None, storage: int | None=None, min_score: float | None=None, entity_types: list[Literal['block', 'relation']] | None=None, evidence_for: int | None=None, limit: int=20, offset: int=0, matches_limit: int=8) -> Query:
+  """Rank the selected features together before paging. Reference a saved block
+  and optionally its time or normalized (left, top, right, bottom) region.
+  Set target="block" for individual lexical hits or target="media" for text to image.
+  Semantic can call a metered provider.
+  Example: features(["shape", "words"], query="sea", block=42).expand(direction="in")
   """
   ...
 

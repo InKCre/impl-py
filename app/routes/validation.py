@@ -6,12 +6,6 @@ import pydantic
 import psycopg.errors
 from sqlalchemy.exc import IntegrityError
 
-from inkcre_core.business.ai.budget import AIQuotaExceeded
-from inkcre_core.business.ai.contracts import AIRateLimited
-from inkcre_core.business.semantic_retrieval import (
-  EmbeddingProfileNotFoundError,
-  SemanticRetrievalNotConfiguredError,
-)
 from inkcre_core.business.retrieval_delegation import RetrievalDelegationError
 from inkcre_core.schemas.pagination import InvalidCursor
 
@@ -72,16 +66,6 @@ def ranked_retrieval():
   """Translate errors at the executing Peer, including when routers are mounted alone."""
   try:
     yield
-  except SemanticRetrievalNotConfiguredError as error:
-    raise fastapi.exceptions.HTTPException(409, str(error)) from error
-  except EmbeddingProfileNotFoundError as error:
-    raise fastapi.exceptions.HTTPException(404, str(error)) from error
-  except AIQuotaExceeded as error:
-    raise fastapi.exceptions.HTTPException(429, "AI budget unavailable") from error
-  except AIRateLimited as error:
-    raise fastapi.exceptions.HTTPException(
-      429, str(error), headers={"Retry-After": str(error.retry_after)}
-    ) from error
   except InvalidCursor as error:
     raise fastapi.exceptions.RequestValidationError(
       [{"loc": ("body", "cursor"), "msg": str(error), "type": "value_error"}]

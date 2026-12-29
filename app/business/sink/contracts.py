@@ -4,7 +4,13 @@ import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.feature_retrieval import FeatureQuery, FeatureSelection
+from inkcre_core.schemas.media_retrieval import MediaReference
+from inkcre_core.schemas.feature_retrieval import (
+  FeatureQuery,
+  FeatureSelection,
+  MinScore,
+  EntityTypes,
+)
 from inkcre_core.schemas.retrieval import (
   EvidenceTarget,
   ProfileID,
@@ -39,10 +45,14 @@ class LexicalSourceScope(pydantic.BaseModel):
 
 
 class QueryArguments(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+  reference: MediaReference | SkipJsonSchema[None] = None
+  target: typing.Literal["media", "block"] | SkipJsonSchema[None] = None
 
   query: QueryText | SkipJsonSchema[None] = None
   profile: ProfileID | SkipJsonSchema[None] = None
+  min_score: MinScore | SkipJsonSchema[None] = None
+  entity_types: EntityTypes | SkipJsonSchema[None] = None
   features: FeatureSelection | SkipJsonSchema[None] = None
   filters: BlockQueryFilters | SkipJsonSchema[None] = None
   limit: StrictSearchLimit = DEFAULT_SEARCH_LIMIT
@@ -56,10 +66,23 @@ class QueryArguments(pydantic.BaseModel):
   labels_only: pydantic.StrictBool = False
 
   _require_values = pydantic.field_validator(
-    "query", "features", "profile", "filters", "cursor", "evidence_for", mode="before"
+    "query",
+    "reference",
+    "target",
+    "features",
+    "min_score",
+    "entity_types",
+    "profile",
+    "filters",
+    "cursor",
+    "evidence_for",
+    mode="before",
   )(require_supplied_value)
 
   def feature_query(self) -> FeatureQuery:
-    return FeatureQuery.model_validate(
+    request = FeatureQuery.model_validate(
       self.model_dump(include=set(FeatureQuery.model_fields), exclude_none=True)
     )
+    if self.cursor is not None:
+      _ = request.window
+    return request

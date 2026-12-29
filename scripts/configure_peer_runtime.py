@@ -24,9 +24,9 @@ from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 CAPABILITY_PATHS = {
   "core.extension.management.v2": "/extension-management/v2",
-  "core.feature_retrieval.lexical.v1": "/lexical-retrieval",
   "core.organization.rumination.v1": "/organization/ruminate",
-  "core.semantic_retrieval.v1": "/semantic-retrieval",
+  "core.feature_retrieval.v1": "/retrieval/features",
+  "core.retrieval_program.v4": "/retrieval/programs",
 }
 
 

@@ -33,7 +33,7 @@ from app.business.sink.skill import SKILL_URI
 from app.core import CoreMiddleware
 from app.database_contract import INTERNAL_SCHEMA
 from app.database_contract.connection import normalized_database_url
-from app.routes import lexical_retrieval, retrieval, semantic_retrieval
+from app.routes import retrieval
 from inkcre_core import Core
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
@@ -68,13 +68,7 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.extension import ExtensionModel
 from inkcre_core.schemas.info_base import GraphBlockForm, GraphForm, GraphRelationForm
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
-from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalRequest
-from inkcre_core.schemas.semantic_retrieval import (
-  SemanticRetrievalRequest,
-  VectorRetrievalOptions,
-)
 from inkcre_core.schemas.source import SourceModel, SourceTypesModel
 from tests.database import TEST_ENGINE
 
@@ -83,6 +77,7 @@ pytestmark = pytest.mark.database
 TOOLS = {
   "meta_discover",
   "query",
+  "media_index_status",
   "run_retrieval_program",
   "open_entities",
   "read_blocks",
@@ -316,8 +311,6 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
     app.add_middleware(TelemetryMiddleware)
     app.add_middleware(CoreMiddleware, core=core)
     app.include_router(retrieval.ROUTER)
-    app.include_router(lexical_retrieval.ROUTER)
-    app.include_router(semantic_retrieval.ROUTER)
     server = ReadyServer(uvicorn.Config(app, log_level="error", lifespan="on"))
     transport_logger = logging.getLogger("uvicorn.error")
     transport_logger.addHandler(caplog.handler)
@@ -348,6 +341,11 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           profile = connection.execute(
             sqlalchemy.insert(EmbeddingProfileModel)
             .values(name="MCP journey", ai_model=model, dimensions=3)
+            .returning(sqlmodel.col(EmbeddingProfileModel.id))
+          ).scalar_one()
+          media_profile = connection.execute(
+            sqlalchemy.insert(EmbeddingProfileModel)
+            .values(name="MCP media", ai_model=model, dimensions=3, media=True)
             .returning(sqlmodel.col(EmbeddingProfileModel.id))
           ).scalar_one()
         with sqlmodel.Session(owner) as db:
@@ -524,6 +522,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
           ) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
             assert set(tools) == TOOLS
+            assert "reference" in tools["query"].input_schema["properties"]
             assert "features" in tools["query"].input_schema["properties"]
             assert "modes" not in tools["query"].input_schema["properties"]
             assert "class Query:" in (tools["run_retrieval_program"].description or "")
@@ -559,6 +558,21 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
                 )
               return response.structured_content
 
+            media = await call(
+              "query", profile=media_profile, query="needle", features=["words"]
+            )
+            assert media["results"] == [] and media["errors"] == []
+            assert (await call("media_index_status", profile=media_profile))[
+              "profile"
+            ] == media_profile
+            invalid_media = await client.call_tool(
+              "query",
+              {
+                "features": ["shape"],
+                "reference": {"image_base64": "private-data", "block": 1},
+              },
+            )
+            assert invalid_media.is_error and "private-data" not in str(invalid_media)
             sources = await call("system_resources", collection="sources")
             assert [row["id"] for row in sources["results"]] == [source_id, test_source.id]
             (telegram,) = (
@@ -860,7 +874,7 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               assert help_response.text in (
                 tools["run_retrieval_program"].description or ""
               )
-              invalid = "for item in lexical('q'):\n  pass"
+              invalid = "for item in features(['lexical'], query='q'):\n  pass"
               response = await http.post(
                 f"{base}/retrieval/programs", json={"script": invalid}
               )
@@ -1102,44 +1116,35 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
               ).is_error
 
         async with httpx.AsyncClient(base_url=base) as http:
-          for path, limit_options in (
-            ("/lexical-retrieval", {"limit": 2}),
-            ("/retrieval/lexical", {"limit": 2}),
-            ("/semantic-retrieval", {"options": {"limit": 2}}),
-            ("/retrieval/semantic", {"options": {"limit": 2}}),
-          ):
-            args = {"query": NEEDLE, **limit_options}
+          path = "/retrieval/features"
+          for feature in ("lexical", "semantic"):
+            args = {"query": NEEDLE, "features": [feature], "limit": 2}
             page = await http.post(path, json=args)
             assert page.status_code == 200
             token = page.json()["next_cursor"]
             assert token
             more = await http.post(path, json={**args, "cursor": token})
             assert more.status_code == 200
-            assert more.json()["matches"] != page.json()["matches"]
+            assert more.json()["items"] != page.json()["items"]
             bad = await http.post(
               path, json={**args, "query": "different", "cursor": token}
             )
             assert bad.status_code == 422
           for filters in (storage_filter, resolver_filter, and_filter):
-            typed = BlockQueryFilters.model_validate(filters)
-            lexical_request = LexicalRetrievalRequest(query=NEEDLE, limit=2, filters=typed)
-            semantic_request = SemanticRetrievalRequest(
-              query=NEEDLE, options=VectorRetrievalOptions(limit=2, filters=typed)
-            )
-            for path in ("/retrieval/lexical", "/lexical-retrieval"):
-              response = await http.post(path, json=lexical_request.model_dump(mode="json"))
-              assert response.status_code == 200, response.text
-              assert {
-                row["block"]["id"] for row in response.json()["matches"]
-              } == target_ids
-            for path in ("/retrieval/semantic", "/semantic-retrieval"):
+            for feature in ("lexical", "semantic"):
               response = await http.post(
-                path, json=semantic_request.model_dump(mode="json")
+                path,
+                json={
+                  "query": NEEDLE,
+                  "features": [feature],
+                  "limit": 2,
+                  "filters": filters,
+                },
               )
               assert response.status_code == 200, response.text
-              assert {
-                row["entity"]["id"] for row in response.json()["matches"]
-              } == target_ids
+              assert {row["entity"] for row in response.json()["items"]} == {
+                f"block:{i}" for i in target_ids
+              }
         async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as http:
           async with Client(
             streamable_http_client(url, http_client=http), mode="legacy"

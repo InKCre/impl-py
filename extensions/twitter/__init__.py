@@ -84,7 +84,12 @@ class Extension(
     from . import media_collection  # noqa: F401
     from .setup_flow import _reconcile_oauth_state
 
+    from inkcre_core.persistence.info_base.uow import graph_uow
+    from .reconcile import normalize_media_availability
+
     await _reconcile_oauth_state()
+    async with graph_uow() as uow:
+      await normalize_media_availability(uow)
     await super().on_start_async(app)
     await JobManager.sync_job_types()
 

@@ -4,8 +4,7 @@
 `{script, session?}`。脚本在 Monty 中使用预加载的 `retrieval` API。以
 [生成的类型存根](../../inkcre_core/business/retrieval_program/retrieval.pyi) 为准，
 HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。Peer 能力公告为
-`core.retrieval_program.v3`，同一端点继续公告 v2 供旧客户端使用。依赖分页或
-`hybrid` 的程序应选择 v3，避免在旧运行时执行不支持的脚本。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
+`core.retrieval_program.v4`。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
 
 Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
 Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行并返回当时的 Hit 列表。
@@ -16,25 +15,25 @@ Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行�
 `found`、`not_found`、`limit_reached` 和 `failed` 四种状态。脚本将耗尽的
 执行预算呈现为 `kind=limit`，按 `top(n)` 选前 n 条属于正常排序。
 
+按[检索架构](../_shared/20-product-tdd/retrieval-architecture.md)，混合检索由脚本组合特征检索和图检索。词法、向量、媒体相似度都属于特征。`features(...)` 与 HTTP 的 `POST /retrieval/features`、MCP 的 `query` 共用特征检索。脚本可直接引用库内块，按时间和选区定位，按 Resolver 和 Storage 筛选。见[媒体特征和跨模态示例](media-retrieval.md)。本次预加载模块的版本变更，旧快照会返回 `session_expired`，重新执行脚本即可建立新会话。
+
 ## 候选与特征融合
 
-`lexical`、`semantic` 和 `hybrid` 每页默认 20 项，支持 1–100 项。条件扫描
+`features(...)` 每页默认 20 项，支持 1–100 项。条件扫描
 `scan` 每页默认 100 项，投影检索 `Index.search` 每页默认 20 项，两者支持 1–500 项。
 使用从零开始的 `offset` 逐页读取，返回条数不足一页时结束。每页按当前数据重新计算。
 一轮最多输出 100 项，更长的候选列表可在脚本内处理或保存后分批输出。
 `top(n)` 按分数截取已有结果的前 n 项，底层仍按查询指定的候选数量执行。
 
-`hybrid("部署", limit=20, offset=20)` 在完整词法和语义排名上融合，再读第 21–40 名。
+`features(["lexical", "semantic"], query="部署", limit=20, offset=20)` 在完整词法和语义排名上融合，再读第 21–40 名。
 某一路不可用时沿用可用排名，并在 `diagnostics[].feature_error` 中给出失败特征和原因。
 使用二元 `|` 可组合两个自选的候选集，组合后保留所有不同的实体。
 
 词法先把匹配表示件归到读取目标，再按目标的最佳证据排序。每个目标默认预览
 8 条证据，`matches_limit` 可设为 1–100。需要读完单个目标时，用
-`lexical("部署", evidence_for=123, offset=0)` 逐页读取该目标的匹配 Block。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
-词项分数和 Block ID 取前若干条，再读取正文和标题。词法目标响应给出
-`matches_total`。词法理由给出 `matches_total`、`matches_shown` 和
-「共 N 条，显示 M 条」。同一个语义 Profile 下，Block 和 Relation 各按
-`(profile, block)` 和 `(profile, relation)` 唯一存放一个向量。
+`features(["lexical"], query="部署", evidence_for=123, offset=0)` 逐页读取该目标的匹配 Block。SQL 统计全部匹配，并在 LATERAL 子查询内依证据等级、
+词项分数和 Block ID 取前若干条，再读取正文和标题。词法理由给出 `matches_total`、`matches_shown` 和
+「共 N 条，显示 M 条」。要逐块查找，指定 `target="block"`。查询向量时可用 `entity_types` 限定实体类型，并用 `min_score` 在特征融合前筛选余弦分数。
 
 RRF 默认 `k=60`，每一路第 i 名贡献 `1/(60+i)`。脚本的二元 `|`
 分别对左右两路排名。融合把相同实体合并，并去掉完全相同的理由。

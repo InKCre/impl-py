@@ -26,7 +26,7 @@ description: {SKILL_FRONTMATTER["description"]}
 当用户此前收集的决策、偏好或示例能帮助当前任务时，查找这些资料。用 Block 和有方向的 Relation
 支撑结论，记录来源，并区分观察和推论。
 
-- **特征检索**：用 `query` 的 `features` 选择 `lexical`、`semantic` 或两者。
+- **特征检索**：用 `query` 的 `features` 选择词法、语义或感知特征，可以组合。
   保存命中实体、融合分数和各特征理由。搜索指定 Source 时可用其外部读取方法，或在词法查询中
   提供 `source_scopes`。每页最多 {SEARCH_PAGE_SIZE} 条。保持查询、特征和筛选条件，传回
   本地的 next_cursor 到 cursor，省略不必重复读取的来源。要看某个目标的全部匹配，单开一次
@@ -38,11 +38,19 @@ description: {SKILL_FRONTMATTER["description"]}
   过期数。个别块缺索引不代表检索不可用。先用精确的 Resolver 筛选和较短的关键词重试。
   如需浏览名称，省略 query 和 features，按 filters 设置 labels_only=true 和 limit=100，
   沿 next_cursor 翻页。仅对缺少标签或需要完整内容的候选单独读取。
+  要选取单个原始块，如路径的起点和终点，用 lexical 和 target=block。
+  媒体特征也用 query。reference 接受 block、image_base64 或 audio_base64，
+  可附 region 或 at_ms。features 选择 exact、duplicate、shape、semantic、words 或 sound。
+  纯文字找画面用 target=media 与 semantic。语义通道可能调用计费服务。
+  查看 reasons 下的 evidence 和 errors。用 media_index_status 检查采样覆盖和拒绝位置。
+  要追溯出处，保留命中的实体和位置，再沿图查询。
 - **图检索**：用 `expand_entities` 查邻域。按实体引用将各自的 next_cursor 放入 cursors，
   保留方向和关系筛选。用 `find_path` 查路径，遇到 limit_reached 可增大 max_explored_blocks。
   需要从种子沿关系
   传递相关性时，在检索程序中用 `propagate`，并保留种子、经过的关系和路径贡献。
-- **检索程序**：用 `run_retrieval_program` 提交 Python 脚本，按工具帮助中的
+- **混合检索**通过检索程序组合特征和图查询。例如先按画面、字幕召回，再沿入边找出处，
+  可写 features(["shape", "words"], block=42, query="海边").expand(direction="in")。
+  用 `run_retrieval_program` 提交 Python 脚本，按工具帮助中的
   `retrieval.pyi` 编写。HTTP 的 `GET /retrieval/programs/help` 也提供同一份存根。
   脚本末尾写查询、命中列表或 JSON 值。后续轮次把同一个 `session` 连同新脚本一起传入。
 

@@ -8,13 +8,11 @@ from fastapi.testclient import TestClient
 import pytest
 
 from inkcre_core.auth import create_peer_jwt
-from inkcre_core.business.lexical_retrieval import LEXICAL_RETRIEVAL_CAPABILITY
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.semantic_retrieval import (
-  SEMANTIC_RETRIEVAL_CAPABILITY,
   SemanticRetrievalManager,
 )
-from inkcre_core.schemas.feature_retrieval import FeatureQuery
+from inkcre_core.schemas.feature_retrieval import FeatureQuery, FEATURE_RETRIEVAL_CAPABILITY
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalRetrievalRequest,
   LexicalTargetsRequest,
@@ -44,9 +42,7 @@ def client(monkeypatch):
 @pytest.mark.parametrize("feature", ["lexical", "semantic"])
 def test_cursor_round_trip_belongs_to_executing_peer(client, monkeypatch, feature):
   cursor = "opaque-to-the-gateway"
-  body: dict[str, object] = {"matches": []}
-  if feature == "semantic":
-    body["profile"] = 1
+  body = {"items": [], "status": "not_found"}
   delegate = AsyncMock(
     side_effect=[
       {"status": 200, "body": {**body, "next_cursor": cursor}},
@@ -55,49 +51,48 @@ def test_cursor_round_trip_belongs_to_executing_peer(client, monkeypatch, featur
     ]
   )
   monkeypatch.setattr(PeerManager, "delegate", delegate)
-  path = f"/retrieval/{feature}?route_to_peer={REMOTE}"
-  first = client.post(path, json={"query": "needle"})
+  path = f"/retrieval/features?route_to_peer={REMOTE}"
+  first = client.post(path, json={"features": [feature], "query": "needle"})
   assert first.status_code == 200
   second = client.post(
-    path, json={"query": "needle", "cursor": first.json()["next_cursor"]}
+    path,
+    json={"features": [feature], "query": "needle", "cursor": first.json()["next_cursor"]},
   )
   assert second.status_code == 200
-  assert second.json()["next_cursor"] is None
+  assert second.json().get("next_cursor") is None
   call = delegate.await_args
   assert call is not None
-  assert call.args[0] == (
-    LEXICAL_RETRIEVAL_CAPABILITY if feature == "lexical" else SEMANTIC_RETRIEVAL_CAPABILITY
-  )
+  assert call.args[0] == FEATURE_RETRIEVAL_CAPABILITY
+  assert call.args[1]["body"]["features"] == [feature]
   assert call.args[1]["body"]["cursor"] == cursor
   assert call.kwargs == {"route_to_peer": REMOTE}
 
-  rejected = client.post(path, json={"query": "changed", "cursor": cursor})
+  rejected = client.post(
+    path, json={"features": [feature], "query": "changed", "cursor": cursor}
+  )
   assert rejected.status_code == 422
   assert "private provider text" not in rejected.text
   assert (
-    client.post(path, json={"query": "needle", "cursor": "x" * 2049}).status_code == 422
+    client.post(
+      path, json={"features": [feature], "query": "needle", "cursor": "x" * 2049}
+    ).status_code
+    == 422
   )
   assert delegate.await_count == 3
 
 
 @pytest.mark.parametrize(
-  "path",
-  [
-    "/lexical-retrieval",
-    "/lexical-retrieval/targets",
-    "/semantic-retrieval",
-    "/retrieval/lexical",
-    "/retrieval/semantic",
-    f"/retrieval/lexical?route_to_peer={LOCAL}",
-    f"/retrieval/semantic?route_to_peer={LOCAL}",
-  ],
+  "path", ["/retrieval/features", f"/retrieval/features?route_to_peer={LOCAL}"]
 )
-def test_local_rejection_precedes_retrieval(client, monkeypatch, path):
+@pytest.mark.parametrize("feature", ["lexical", "semantic"])
+def test_local_rejection_precedes_retrieval(client, monkeypatch, path, feature):
   delegate = AsyncMock()
   embed = AsyncMock()
   monkeypatch.setattr(PeerManager, "delegate", delegate)
   monkeypatch.setattr(SemanticRetrievalManager, "prepare_query", embed)
-  response = client.post(path, json={"query": "needle", "cursor": "foreign"})
+  response = client.post(
+    path, json={"features": [feature], "query": "needle", "cursor": "foreign"}
+  )
   assert response.status_code == 422
   assert "Invalid or stale cursor" in response.text
   delegate.assert_not_awaited()
@@ -113,7 +108,8 @@ def test_bad_peer_response_is_never_an_empty_page(client, monkeypatch, feature, 
   delegate = AsyncMock(return_value=result)
   monkeypatch.setattr(PeerManager, "delegate", delegate)
   response = client.post(
-    f"/retrieval/{feature}?route_to_peer={REMOTE}", json={"query": "needle"}
+    f"/retrieval/features?route_to_peer={REMOTE}",
+    json={"features": [feature], "query": "needle"},
   )
   assert response.status_code == 502
   delegate.assert_awaited_once()

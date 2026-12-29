@@ -32,6 +32,11 @@ _CODES = frozenset(
     "failed",
     "not_found",
     "unavailable",
+    "rejected",
+    "budget",
+    "rate_limited",
+    "declined",
+    "pending",
     "timeout",
     "authentication_failed",
     "unsupported_protocol",
@@ -114,6 +119,18 @@ def validation_reason(error: ValidationError) -> None:
 
 
 def _query_method(arguments: dict) -> str:
+  features = arguments.get("features")
+  if (
+    "reference" in arguments
+    or arguments.get("target") == "media"
+    or (
+      isinstance(features, list)
+      and any(
+        name in ("shape", "duplicate", "words", "sound", "exact") for name in features
+      )
+    )
+  ):
+    return "media"
   if "query" not in arguments:
     return "labels" if arguments.get("labels_only") else "metadata"
   for feature in ("lexical", "semantic"):

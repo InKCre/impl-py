@@ -221,31 +221,56 @@ class Index:
     return Query("projection", (self, text, limit, offset))
 
 
-def lexical(
-  text: str,
-  limit: int = 20,
-  matches_limit: int = 8,
-  offset: int = 0,
+def features(
+  names: list[Literal["lexical", "semantic", "exact", "duplicate", "shape", "words", "sound"]],
+  query: str | None = None,
+  block: int | None = None,
+  profile: int | None = None,
+  target: Literal["media", "block"] | None = None,
+  at_ms: int | None = None,
+  region: tuple[float, float, float, float] | None = None,
+  resolver: str | None = None,
+  storage: int | None = None,
+  min_score: float | None = None,
+  entity_types: list[Literal["block", "relation"]] | None = None,
   evidence_for: int | None = None,
+  limit: int = 20,
+  offset: int = 0,
+  matches_limit: int = 8,
 ) -> Query:
-  """Page lexical targets (1–100) with 1–100 evidence previews per target.
-  To page all matching Blocks of one target, start at offset 0 with its
-  numeric ID in evidence_for. Advance offset until a short page.
+  """Rank the selected features together before paging. Reference a saved block
+  and optionally its time or normalized (left, top, right, bottom) region.
+  Set target="block" for individual lexical hits or target="media" for text to image.
+  Semantic can call a metered provider.
+  Example: features(["shape", "words"], query="sea", block=42).expand(direction="in")
   """
-  return Query("feature", ("lexical", text, limit, matches_limit, offset, evidence_for))
-
-
-def semantic(text: str, limit: int = 20, offset: int = 0) -> Query:
-  """Page semantic candidates (1–100). Advance offset until a short page."""
-  return Query("feature", ("semantic", text, limit, 8, offset, None))
-
-
-def hybrid(text: str, limit: int = 20, offset: int = 0, matches_limit: int = 8) -> Query:
-  """Fuse full lexical and semantic rankings before paging (1–100). If one
-  feature fails, check diagnostics for its error and use the remaining ranking.
-  Use | to combine the selected candidates of two query expressions.
-  """
-  return Query("feature", ("hybrid", text, limit, matches_limit, offset, None))
+  args = {"features": names, "limit": limit, "matches_limit": matches_limit}
+  if evidence_for is not None:
+    args["evidence_for"] = evidence_for
+  if min_score is not None:
+    args["min_score"] = min_score
+  if entity_types is not None:
+    args["entity_types"] = entity_types
+  if query is not None:
+    args["query"] = query
+  if target is not None:
+    args["target"] = target
+  if profile is not None:
+    args["profile"] = profile
+  if block is not None or at_ms is not None or region is not None:
+    ref = {"block": block, "at_ms": at_ms}
+    if region is not None:
+      left, top, right, bottom = region
+      ref["region"] = {"left": left, "top": top, "right": right, "bottom": bottom}
+    args["reference"] = ref
+  if resolver is not None or storage is not None:
+    filters = {}
+    if resolver is not None:
+      filters["resolver"] = {"eq": resolver}
+    if storage is not None:
+      filters["storage"] = {"eq": storage}
+    args["filters"] = filters
+  return Query("features", (args, offset))
 
 
 def scan(cond: Condition, limit: int = 100, offset: int = 0) -> Query:
@@ -309,8 +334,8 @@ def _tree(cond):
 
 
 def _execute(op, args):
-  if op == "feature":
-    return _host_feature(*args)
+  if op == "features":
+    return _host_features(*args)
   if op == "scan":
     return _host_scan(*args)
   if op == "hits":
@@ -323,7 +348,7 @@ def _execute(op, args):
     return _host_top([hit._row() for hit in fetch(query)], count)
   if op == "fuse":
     left, right = args
-    if left._op == "feature" and right._op == "feature" and left._args[0] != right._args[0]:
+    if left._op == "features" and right._op == "features" and left._args[0]["features"] != right._args[0]["features"]:
       left_rows, right_rows = _host_feature_pair(left._args, right._args)
       return _host_fuse(left_rows, right_rows)
     return _host_fuse([hit._row() for hit in fetch(left)], [hit._row() for hit in fetch(right)])
