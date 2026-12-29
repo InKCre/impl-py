@@ -28,6 +28,14 @@ class FileResolver(
   rso_type="core.file.v1",
 ):
   _get_solved_content = inspect_bytes(_inspect_file)
+  media_kind = "file"
+
+  async def read_media(self) -> tuple[str, bytes] | None:
+    record = await self.get_solved_content(materialize_missing=False)
+    kind = (record.detected_media_type or "").partition("/")[0]
+    if kind in ("image", "video", "audio"):
+      return kind, record.content
+    return None
 
   async def get_text(
     self,

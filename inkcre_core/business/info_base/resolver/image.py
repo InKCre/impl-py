@@ -76,6 +76,7 @@ class ImageResolver(
   Resolver[ImageSolvedContent, bytes],
   rso_type="core.image.v1",
 ):
+  media_kind = "image"
   materializes_lexical_children = True
 
   @classmethod

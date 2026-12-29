@@ -52,7 +52,7 @@ def _trial():
 
 
 def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
-  tariff = replace(heroku._TARIFF, account=uuid4().hex, trial_nusd=102400)
+  tariff = replace(heroku._TARIFF, account=uuid4().hex, trial_nano=102400)
   monkeypatch.setattr(heroku, "_TARIFF", tariff)
 
   def ledger():
@@ -116,7 +116,7 @@ def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
 
 
 def test_invalid_receipt_does_not_release_money_or_log_body(async_runner, monkeypatch):
-  tariff = replace(heroku._TARIFF, account=uuid4().hex, monthly_nusd=51200)
+  tariff = replace(heroku._TARIFF, account=uuid4().hex, monthly_nano=51200)
   monkeypatch.setattr(heroku, "_TARIFF", tariff)
 
   async def send(*args, **kwargs):
@@ -141,7 +141,7 @@ def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
 
   account = uuid4().hex
   monkeypatch.setattr(
-    heroku, "_TARIFF", replace(heroku._TARIFF, account=account, trial_nusd=1)
+    heroku, "_TARIFF", replace(heroku._TARIFF, account=account, trial_nano=1)
   )
   monkeypatch.setenv("INFERENCE_KEY", "private-deployment-key")
   monkeypatch.delenv("HEROKU_INFERENCE_MONTHLY_USD", raising=False)

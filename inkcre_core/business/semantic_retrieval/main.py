@@ -22,10 +22,6 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.business.retrieval_delegation import (
-  RetrievalDelegationError,
-  delegate_retrieval,
-)
 from inkcre_core.persistence.semantic_retrieval.uow import (
   semantic_read_uow,
   semantic_retrieval_uow,
@@ -40,7 +36,6 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.pagination import RankWindow
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
@@ -62,7 +57,6 @@ logger = logging.getLogger(__name__)
 
 SEMANTIC_RETRIEVAL_CONFIG_KEY = "semantic_retrieval"
 SEMANTIC_RETRIEVAL_CONFIG_SCHEMA = "core.semantic_retrieval.config.v1"
-SEMANTIC_RETRIEVAL_CAPABILITY = "core.semantic_retrieval.v1"
 
 
 class SemanticRetrievalError(RuntimeError):
@@ -83,10 +77,6 @@ class EmbeddingProfileNotFoundError(SemanticRetrievalError):
 
 class InvalidSemanticVectorError(SemanticRetrievalError):
   pass
-
-
-class SemanticRetrievalDelegationError(RetrievalDelegationError, SemanticRetrievalError):
-  feature = "Semantic"
 
 
 class _ProjectionUnavailable(Exception):
@@ -229,9 +219,9 @@ class SemanticRetrievalManager:
     result, model, provider = records
     if result is None:
       raise EmbeddingProfileNotFoundError(f"Embedding Profile {profile} does not exist")
-    if implicit and AIManager.embedding_mode(provider) == "manual":
+    if implicit and (result.media or AIManager.embedding_mode(provider) == "manual"):
       raise SemanticRetrievalNotConfiguredError(
-        "Manual embedding profiles cannot be defaults"
+        "Manual or media embedding profiles cannot be text defaults"
       )
     return result, model, provider
 
@@ -246,7 +236,7 @@ class SemanticRetrievalManager:
       selected.ai_model,
       AIExecutionRequirement(
         capability="embedding",
-        input_modalities=frozenset({"text"}),
+        input_modalities=frozenset({"text", "image"} if selected.media else {"text"}),
         output_modalities=frozenset({"vector"}),
       ),
     )
@@ -258,31 +248,14 @@ class SemanticRetrievalManager:
     profile: EmbeddingProfileID | None = None,
     options: VectorRetrievalOptions | None = None,
     *,
-    route_to_peer: PeerRef | None = None,
     cursor: str | None = None,
   ) -> SemanticRetrievalResult:
-    """Execute locally unless the caller explicitly selects another Peer."""
     request = SemanticRetrievalRequest(
       query=query,
       profile=profile,
       cursor=cursor,
       options=options or VectorRetrievalOptions(),
     )
-    return await cls.retrieve_request(request, route_to_peer=route_to_peer)
-
-  @classmethod
-  async def retrieve_request(
-    cls, request: SemanticRetrievalRequest, *, route_to_peer: PeerRef | None = None
-  ) -> SemanticRetrievalResult:
-    delegated = await delegate_retrieval(
-      request,
-      route_to_peer,
-      capability=SEMANTIC_RETRIEVAL_CAPABILITY,
-      result_type=SemanticRetrievalResult,
-      failure=SemanticRetrievalDelegationError,
-    )
-    if delegated is not None:
-      return delegated
     return await cls.retrieve_local(
       request.query, request.profile, request.options, window=request.window
     )
@@ -331,6 +304,10 @@ class SemanticRetrievalManager:
     cls, query: str, profile: EmbeddingProfileID | None, *, window: RankWindow | None = None
   ):
     selected, model, provider = await cls._load_profile_execution(profile)
+    if selected.media:
+      raise SemanticRetrievalNotConfiguredError(
+        "Use the semantic feature with target=media for this profile"
+      )
     if window:
       window.for_profile(cls._profile_id(selected))
     cache = _query_cache.get()
@@ -411,8 +388,8 @@ class SemanticRetrievalManager:
     if not approved:
       return 0
     selected, model, provider = await cls._load_profile_execution(profile)
-    if selected.segmented:
-      raise SemanticRetrievalError("Use segmented maintenance for this profile")
+    if selected.segmented or selected.media:
+      raise SemanticRetrievalError("Use automatic maintenance for this profile")
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.candidate_blocks(
         profile, 0, len(approved), selected=tuple(approved)
@@ -493,6 +470,12 @@ class SemanticRetrievalManager:
   ) -> EmbeddingMaintenanceReport:
     profile_id = cls._profile_id(profile)
     report = _ReportBuilder(profile_id, options.diagnostic_limit)
+    if profile.media:
+      from inkcre_core.business.media_retrieval.maintenance import maintain_media
+
+      return await maintain_media(
+        profile, options, report, rebuild=rebuild_cutoff is not None
+      )
     if profile.segmented:
       return await maintain_segments(
         profile, options, report, rebuild=rebuild_cutoff is not None

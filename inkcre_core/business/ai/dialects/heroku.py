@@ -38,10 +38,10 @@ _INPUT_USD_PER_MILLION = Decimal("0.10")
 _TARIFF = TokenTariff(
   account="heroku",
   version=MODEL + "/2026-12",
-  token_nusd=int(_INPUT_USD_PER_MILLION * 1000),
+  token_nano=int(_INPUT_USD_PER_MILLION * 1000),
   max_tokens_per_input=512,
-  monthly_nusd=5_000_000_000,
-  trial_nusd=30_000_000,
+  monthly_nano=5_000_000_000,
+  trial_nano=30_000_000,
 )
 
 
@@ -159,11 +159,11 @@ def _deployment(provider_budget: Decimal | None) -> tuple[pydantic.SecretStr, To
     raise ValueError("Heroku inference requires a runtime key and a monthly budget")
   return pydantic.SecretStr(key), replace(
     _TARIFF,
-    monthly_nusd=int(budget * 10**9) if budget is not None else None,
-    provider_monthly_nusd=int(provider_budget * 10**9)
+    monthly_nano=int(budget * 10**9) if budget is not None else None,
+    provider_monthly_nano=int(provider_budget * 10**9)
     if provider_budget is not None
     else None,
-    trial_nusd=None,
+    trial_nano=None,
   )
 
 

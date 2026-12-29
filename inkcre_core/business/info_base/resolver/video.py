@@ -160,6 +160,7 @@ class VideoResolver(
   Resolver[VideoSolvedContent, bytes],
   rso_type="core.video.v1",
 ):
+  media_kind = "video"
   materializes_lexical_children = True
 
   @classmethod

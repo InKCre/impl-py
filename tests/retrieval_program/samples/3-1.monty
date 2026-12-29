@@ -1,4 +1,4 @@
-seeds = fetch(semantic("Postgres 升级决策").top(5))   # 显式执行
+seeds = fetch(features(["semantic"], query="Postgres 升级决策").top(5))   # 显式执行
 scores = {}
 for s in seeds:
     for e in s.edges(direction="out", via=Relation.content.in_(["supersedes", "decided_by"])):

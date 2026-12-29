@@ -299,6 +299,14 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   # Controls vector indexing for this block type and its incident relations.
   # Lexical projections and explicit Resolver reads are independent.
   vector_index: typing.ClassVar[bool] = True
+  media_kind: typing.ClassVar[str | None] = None
+
+  async def read_media(self) -> tuple[str, bytes] | None:
+    """Return the original through the configured storage or source reader."""
+    if not self.media_kind:
+      return None
+    raw = await self.get_raw_content()
+    return (self.media_kind, raw) if isinstance(raw, bytes) else None
 
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None

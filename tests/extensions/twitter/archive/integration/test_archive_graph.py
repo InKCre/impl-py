@@ -531,6 +531,38 @@ def test_media_metadata_roundtrips_without_content_blocks(async_runner, native, 
     assert content == []
 
 
+def test_available_is_canonical_for_stored_and_reimported_media(
+  async_runner, native, tracked
+):
+  from extensions.twitter.reconcile import normalize_media_availability
+
+  item = {**native["media"][0], "unavailable": "Available"}
+  batch = ArchiveBatch.model_validate({"media": [item]})
+  result = async_runner.run(_write(batch, tracked))
+  block = result.block_ids["media"][item["id"]]
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and "unavailable" not in json.loads(row.content)
+    row.content = json.dumps(item)
+    db.commit()
+
+  async def repair():
+    async with graph_uow() as uow:
+      return await normalize_media_availability(uow)
+
+  assert async_runner.run(repair()) == 1
+  assert async_runner.run(repair()) == 0
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and json.loads(row.content) == {
+      k: v for k, v in item.items() if k != "unavailable"
+    }
+  assert async_runner.run(_write(batch, tracked)).block_ids == result.block_ids
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and "unavailable" not in json.loads(row.content)
+
+
 def test_representative_batch_keeps_database_round_trips_bounded(
   async_runner, native, tracked
 ):

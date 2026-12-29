@@ -11,11 +11,19 @@ from inkcre_core.schemas.retrieval_program import ProgramError, RetrievalProgram
 @pytest.mark.parametrize(
   "script,kind,limit",
   [
-    ("fetch(lexical('q'))\nfor hit in lexical('q'):\n  pass", "preflight", None),
-    ("lexical(123)", "preflight", None),
-    ("lexical('q').expand(direction='back')", "preflight", None),
-    ("fetch(lexical('q'))[0].paths([('bad', 'x')])", "preflight", None),
-    ("lexical(", "preflight", None),
+    (
+      "fetch(features(['lexical'], query='q'))\n"
+      "for hit in features(['lexical'], query='q'):\n  pass",
+      "preflight",
+      None,
+    ),
+    ("features(['lexical'], query=123)", "preflight", None),
+    ("features(['lexical'], query='q').expand(direction='back')", "preflight", None),
+    ("fetch(features(['lexical'], query='q'))[0].paths([('bad', 'x')])", "preflight", None),
+    ("lexical('q')", "preflight", None),
+    ("semantic('q')", "preflight", None),
+    ("hybrid('q')", "preflight", None),
+    ("features(", "preflight", None),
     ("import requests", "runtime", None),
     ("import no_such_retrieval_module", "runtime", None),
     ("x = 1 / 0\nx", "runtime", None),
@@ -31,7 +39,7 @@ def test_invalid_scripts_and_limits(async_runner, monkeypatch, script, kind, lim
   async def unexpected(*args, **kwargs):
     pytest.fail("Rejected script must not execute a read or save a snapshot")
 
-  monkeypatch.setattr(program.RetrievalHost, "feature", unexpected)
+  monkeypatch.setattr(program.RetrievalHost, "features", unexpected)
   monkeypatch.setattr(program, "session_uow", unexpected)
 
   async def run():
@@ -98,11 +106,11 @@ def test_full_page_of_eight_step_paths_fits_vm(async_runner, monkeypatch, empty_
       for i in range(100)
     ]
 
-  monkeypatch.setattr(RetrievalHost, "feature", feature)
+  monkeypatch.setattr(RetrievalHost, "features", feature)
   monkeypatch.setattr(RetrievalHost, "paths", paths)
   request = RetrievalProgramRequest(
     script=(
-      'a = fetch(lexical("test"))[0]\n'
+      'a = fetch(features(["lexical"], query="test"))[0]\n'
       'p = a.paths([("out", "step")] * 8, limit=100)\n'
       'assert p.paths[-1].steps()[-1].block == "block:41099"\np'
     )
@@ -124,13 +132,13 @@ def test_hits_captures_scores_and_reasons_without_rerunning_features(
       ("block:2", "two", "pdf", "", 0.9, []),
     ]
 
-  monkeypatch.setattr(RetrievalHost, "feature", feature)
+  monkeypatch.setattr(RetrievalHost, "features", feature)
 
   async def run():
     result = await program.run_retrieval_program(
       RetrievalProgramRequest(
         script=(
-          'items = fetch(lexical("test"))\n'
+          'items = fetch(features(["lexical"], query="test"))\n'
           "snapshot = hits(items + [items[0]])\n"
           'items[0].reasons[0]["summary"] = "changed"\n'
           "fetched = fetch(snapshot)\n"
@@ -153,7 +161,9 @@ def test_hits_captures_scores_and_reasons_without_rerunning_features(
 
     with pytest.raises(ProgramError) as error:
       await program.run_retrieval_program(
-        RetrievalProgramRequest(script='hits(fetch(lexical("test")) * 251)')
+        RetrievalProgramRequest(
+          script='hits(fetch(features(["lexical"], query="test")) * 251)'
+        )
       )
     assert error.value.diagnostic.limit == "result_count"
 

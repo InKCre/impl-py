@@ -3334,13 +3334,14 @@
         }
       }
     },
-    "/retrieval/lexical": {
+    "/retrieval/features": {
       "post": {
         "tags": [
           "retrieval"
         ],
-        "summary": "Retrieve Lexical",
-        "operationId": "retrieve_lexical_retrieval_lexical_post",
+        "summary": "Feature Search",
+        "description": "Rank by selected features. Only semantic search can dispatch a model request.",
+        "operationId": "feature_search_retrieval_features_post",
         "parameters": [
           {
             "name": "route_to_peer",
@@ -3365,7 +3366,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
+                "$ref": "#/components/schemas/FeatureQuery"
               }
             }
           }
@@ -3376,7 +3377,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/LexicalRetrievalResult"
+                  "$ref": "#/components/schemas/FeatureResult"
                 }
               }
             }
@@ -3394,51 +3395,56 @@
         }
       }
     },
-    "/retrieval/semantic": {
-      "post": {
+    "/retrieval/media/status": {
+      "get": {
         "tags": [
           "retrieval"
         ],
-        "summary": "Retrieve Semantic",
-        "operationId": "retrieve_semantic_retrieval_semantic_post",
+        "summary": "Media Status",
+        "operationId": "media_status_retrieval_media_status_get",
         "parameters": [
           {
-            "name": "route_to_peer",
+            "name": "profile",
             "in": "query",
             "required": false,
             "schema": {
               "anyOf": [
                 {
-                  "type": "string",
-                  "format": "uuid"
+                  "type": "integer",
+                  "exclusiveMinimum": 0
                 },
                 {
                   "type": "null"
                 }
               ],
-              "title": "Route To Peer"
+              "title": "Profile"
+            }
+          },
+          {
+            "name": "block",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Block"
             }
           }
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SemanticRetrievalRequest"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Retrieve Semantic Retrieval Semantic Post"
+                  "$ref": "#/components/schemas/MediaCoverage"
                 }
               }
             }
@@ -4170,154 +4176,6 @@
         "responses": {
           "204": {
             "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/semantic-retrieval": {
-      "post": {
-        "tags": [
-          "semantic-retrieval"
-        ],
-        "summary": "Retrieve",
-        "operationId": "retrieve_semantic_retrieval_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SemanticRetrievalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SemanticRetrievalResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/lexical-retrieval": {
-      "post": {
-        "tags": [
-          "lexical-retrieval"
-        ],
-        "summary": "Retrieve",
-        "operationId": "retrieve_lexical_retrieval_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LexicalRetrievalRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LexicalRetrievalResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/lexical-retrieval/targets": {
-      "post": {
-        "tags": [
-          "lexical-retrieval"
-        ],
-        "summary": "Retrieve Targets",
-        "description": "With compact=true, only matches[].block becomes {id, resolver}. Targets remain full.",
-        "operationId": "retrieve_targets_lexical_retrieval_targets_post",
-        "parameters": [
-          {
-            "name": "compact",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Compact"
-            }
-          },
-          {
-            "name": "matches_limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 100,
-              "minimum": 1,
-              "default": 8,
-              "title": "Matches Limit"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LexicalTargetsRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LexicalTargets"
-                }
-              }
-            }
           },
           "422": {
             "description": "Validation Error",
@@ -5126,42 +4984,6 @@
         "title": "BlockQueryFilters",
         "description": "Block-only exact AND predicates; omission differs from a null equality."
       },
-      "BlockSemanticRetrievalMatch": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "block",
-            "title": "Type",
-            "default": "block"
-          },
-          "entity": {
-            "$ref": "#/components/schemas/BlockModel"
-          },
-          "score": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": -1.0,
-            "title": "Score"
-          },
-          "passage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PassageEvidence"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "entity",
-          "score"
-        ],
-        "title": "BlockSemanticRetrievalMatch"
-      },
       "BlockUpdateForm": {
         "properties": {
           "content": {
@@ -5529,6 +5351,11 @@
             "type": "integer",
             "title": "Ai Model"
           },
+          "media": {
+            "type": "boolean",
+            "title": "Media",
+            "default": false
+          },
           "segmented": {
             "type": "boolean",
             "title": "Segmented",
@@ -5777,13 +5604,29 @@
             "type": "string",
             "enum": [
               "unavailable",
-              "failed"
+              "failed",
+              "rejected",
+              "budget",
+              "rate_limited",
+              "declined",
+              "pending"
             ],
             "title": "Code"
           },
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "retry_after": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After"
           }
         },
         "type": "object",
@@ -5798,8 +5641,113 @@
         "type": "string",
         "enum": [
           "lexical",
-          "semantic"
+          "semantic",
+          "exact",
+          "duplicate",
+          "shape",
+          "sound",
+          "words"
         ]
+      },
+      "FeatureQuery": {
+        "properties": {
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor"
+          },
+          "query": {
+            "type": "string",
+            "title": "Query",
+            "description": "Text alone or accompanying the reference"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/MediaReference",
+            "title": "Reference"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "media",
+              "block"
+            ],
+            "title": "Target",
+            "description": "Use block for lexical hits or media for text-to-image queries."
+          },
+          "features": {
+            "items": {
+              "$ref": "#/components/schemas/FeatureName"
+            },
+            "type": "array",
+            "maxItems": 7,
+            "minItems": 1,
+            "title": "Features"
+          },
+          "min_score": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "title": "Min Score",
+            "description": "Minimum cosine score for the semantic feature, before fusion."
+          },
+          "entity_types": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "block",
+                "relation"
+              ]
+            },
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "title": "Entity Types"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 20
+          },
+          "matches_limit": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Matches Limit",
+            "default": 8
+          },
+          "evidence_for": {
+            "type": "integer",
+            "exclusiveMaximum": 2147483648.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Evidence For"
+          },
+          "filters": {
+            "$ref": "#/components/schemas/BlockQueryFilters",
+            "title": "Filters"
+          },
+          "profile": {
+            "type": "integer",
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Profile"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "features"
+        ],
+        "title": "FeatureQuery"
       },
       "FeatureReason": {
         "properties": {
@@ -5852,12 +5800,16 @@
           "evidence": {
             "anyOf": [
               {
+                "$ref": "#/components/schemas/MediaReasonEvidence"
+              },
+              {
                 "$ref": "#/components/schemas/LexicalReasonEvidence"
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Evidence"
           },
           "matches_total": {
             "anyOf": [
@@ -5899,6 +5851,53 @@
           "rank"
         ],
         "title": "FeatureReason"
+      },
+      "FeatureResult": {
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/StepStatus"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RetrievalItem"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "errors": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/FeatureError"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Errors"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "items"
+        ],
+        "title": "FeatureResult"
       },
       "FunctionTool": {
         "properties": {
@@ -6342,66 +6341,6 @@
         "description": "Database projection of one exact runtime Job Handler contract."
       },
       "JsonValue": {},
-      "LexicalBlockRef": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "resolver": {
-            "type": "string",
-            "title": "Resolver"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "id",
-          "resolver"
-        ],
-        "title": "LexicalBlockRef"
-      },
-      "LexicalMatchSummary": {
-        "properties": {
-          "block": {
-            "$ref": "#/components/schemas/LexicalBlockRef"
-          },
-          "label": {
-            "type": "string",
-            "title": "Label"
-          },
-          "excerpt": {
-            "type": "string",
-            "title": "Excerpt"
-          },
-          "evidence": {
-            "type": "string",
-            "enum": [
-              "label_exact",
-              "label_substring",
-              "text_substring",
-              "terms"
-            ],
-            "title": "Evidence"
-          },
-          "rank": {
-            "type": "number",
-            "minimum": 0.0,
-            "title": "Rank"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "block",
-          "label",
-          "excerpt",
-          "evidence",
-          "rank"
-        ],
-        "title": "LexicalMatchSummary",
-        "description": "A matching block can be opened by ID without sending its body with the target."
-      },
       "LexicalReasonEvidence": {
         "properties": {
           "kind": {
@@ -6412,6 +6351,28 @@
             "type": "string",
             "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
             "title": "Entity"
+          },
+          "resolver": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolver"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
           }
         },
         "type": "object",
@@ -6420,245 +6381,6 @@
           "entity"
         ],
         "title": "LexicalReasonEvidence"
-      },
-      "LexicalRetrievalMatch": {
-        "properties": {
-          "block": {
-            "$ref": "#/components/schemas/BlockModel"
-          },
-          "label": {
-            "type": "string",
-            "title": "Label"
-          },
-          "excerpt": {
-            "type": "string",
-            "title": "Excerpt"
-          },
-          "evidence": {
-            "type": "string",
-            "enum": [
-              "label_exact",
-              "label_substring",
-              "text_substring",
-              "terms"
-            ],
-            "title": "Evidence"
-          },
-          "rank": {
-            "type": "number",
-            "minimum": 0.0,
-            "title": "Rank"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "block",
-          "label",
-          "excerpt",
-          "evidence",
-          "rank"
-        ],
-        "title": "LexicalRetrievalMatch"
-      },
-      "LexicalRetrievalRequest": {
-        "properties": {
-          "cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cursor"
-          },
-          "query": {
-            "type": "string",
-            "title": "Query"
-          },
-          "limit": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Limit",
-            "default": 20
-          },
-          "filters": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BlockQueryFilters"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "query"
-        ],
-        "title": "LexicalRetrievalRequest"
-      },
-      "LexicalRetrievalResult": {
-        "properties": {
-          "matches": {
-            "items": {
-              "$ref": "#/components/schemas/LexicalRetrievalMatch"
-            },
-            "type": "array",
-            "title": "Matches"
-          },
-          "next_cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Cursor"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "matches"
-        ],
-        "title": "LexicalRetrievalResult"
-      },
-      "LexicalTarget": {
-        "properties": {
-          "block": {
-            "$ref": "#/components/schemas/BlockModel"
-          },
-          "label": {
-            "type": "string",
-            "title": "Label"
-          },
-          "matches_total": {
-            "type": "integer",
-            "title": "Matches Total"
-          },
-          "matches": {
-            "items": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/LexicalRetrievalMatch"
-                },
-                {
-                  "$ref": "#/components/schemas/LexicalMatchSummary"
-                }
-              ]
-            },
-            "type": "array",
-            "minItems": 1,
-            "title": "Matches"
-          }
-        },
-        "type": "object",
-        "required": [
-          "block",
-          "label",
-          "matches_total",
-          "matches"
-        ],
-        "title": "LexicalTarget",
-        "description": "A full reading target with version-checked evidence, compact on request."
-      },
-      "LexicalTargets": {
-        "properties": {
-          "groups": {
-            "items": {
-              "$ref": "#/components/schemas/LexicalTarget"
-            },
-            "type": "array",
-            "title": "Groups"
-          },
-          "next_cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Cursor"
-          }
-        },
-        "type": "object",
-        "required": [
-          "groups"
-        ],
-        "title": "LexicalTargets"
-      },
-      "LexicalTargetsRequest": {
-        "properties": {
-          "cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cursor"
-          },
-          "query": {
-            "type": "string",
-            "title": "Query"
-          },
-          "limit": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Limit",
-            "default": 20
-          },
-          "filters": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BlockQueryFilters"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "evidence_for": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "exclusiveMaximum": 2147483648.0,
-                "exclusiveMinimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Evidence For"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "query"
-        ],
-        "title": "LexicalTargetsRequest"
       },
       "LokiPosition": {
         "properties": {
@@ -6687,6 +6409,58 @@
         ],
         "title": "LokiPosition"
       },
+      "MediaCoverage": {
+        "properties": {
+          "block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block"
+          },
+          "positions": {
+            "items": {
+              "$ref": "#/components/schemas/MediaSampleStatus"
+            },
+            "type": "array",
+            "title": "Positions"
+          },
+          "profile": {
+            "type": "integer",
+            "title": "Profile"
+          },
+          "targets": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Targets"
+          },
+          "samples": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Samples"
+          },
+          "duplicates": {
+            "type": "integer",
+            "title": "Duplicates"
+          }
+        },
+        "type": "object",
+        "required": [
+          "profile",
+          "targets",
+          "samples",
+          "duplicates"
+        ],
+        "title": "MediaCoverage"
+      },
       "MediaInterpretationRequest": {
         "properties": {
           "block": {
@@ -6706,6 +6480,157 @@
         ],
         "title": "MediaInterpretationRequest",
         "description": "Interpret one media Block, optionally revising an existing interpretation."
+      },
+      "MediaReasonEvidence": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "entity": {
+            "type": "string",
+            "pattern": "^(block|relation):[1-9][0-9]{0,9}$",
+            "title": "Entity"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At Ms"
+          },
+          "text_block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text Block"
+          },
+          "copies": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Copies"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "entity",
+          "copies"
+        ],
+        "title": "MediaReasonEvidence",
+        "description": "The exact sample, its original block and the other locations of the file."
+      },
+      "MediaReference": {
+        "properties": {
+          "block": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMaximum": 2147483648.0,
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block",
+            "description": "Reference media block ID"
+          },
+          "image_base64": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 14000000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Base64",
+            "description": "Temporary image or sketch, base64 without data URL prefix"
+          },
+          "audio_base64": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 14000000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audio Base64"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At Ms",
+            "description": "Nearest indexed frame or sound window of block"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Region"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "MediaReference"
+      },
+      "MediaSampleStatus": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "state"
+        ],
+        "title": "MediaSampleStatus"
       },
       "NamedToolChoice": {
         "properties": {
@@ -6983,29 +6908,6 @@
         ],
         "title": "ObservationStatus"
       },
-      "PassageEvidence": {
-        "properties": {
-          "source": {
-            "type": "integer",
-            "title": "Source"
-          },
-          "start": {
-            "type": "integer",
-            "title": "Start"
-          },
-          "end": {
-            "type": "integer",
-            "title": "End"
-          }
-        },
-        "type": "object",
-        "required": [
-          "source",
-          "start",
-          "end"
-        ],
-        "title": "PassageEvidence"
-      },
       "PostgreSQLPosition": {
         "properties": {
           "backend": {
@@ -7174,6 +7076,44 @@
           }
         }
       },
+      "Region": {
+        "properties": {
+          "left": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "minimum": 0.0,
+            "title": "Left"
+          },
+          "top": {
+            "type": "number",
+            "exclusiveMaximum": 1.0,
+            "minimum": 0.0,
+            "title": "Top"
+          },
+          "right": {
+            "type": "number",
+            "maximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Right"
+          },
+          "bottom": {
+            "type": "number",
+            "maximum": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Bottom"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "left",
+          "top",
+          "right",
+          "bottom"
+        ],
+        "title": "Region",
+        "description": "Normalized coordinates in the upright image."
+      },
       "RelationCreateForm": {
         "properties": {
           "content": {
@@ -7198,82 +7138,6 @@
         ],
         "title": "RelationCreateForm",
         "description": "Standalone Relation creation command with persisted Block endpoints."
-      },
-      "RelationModel": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Id"
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Updated At"
-          },
-          "from_": {
-            "type": "integer",
-            "title": "From",
-            "default": 0
-          },
-          "to_": {
-            "type": "integer",
-            "title": "To",
-            "default": 0
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "content"
-        ],
-        "title": "RelationModel"
-      },
-      "RelationSemanticRetrievalMatch": {
-        "properties": {
-          "type": {
-            "type": "string",
-            "const": "relation",
-            "title": "Type",
-            "default": "relation"
-          },
-          "entity": {
-            "$ref": "#/components/schemas/RelationModel"
-          },
-          "score": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": -1.0,
-            "title": "Score"
-          },
-          "passage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PassageEvidence"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "entity",
-          "score"
-        ],
-        "title": "RelationSemanticRetrievalMatch"
       },
       "RelationUpdateForm": {
         "properties": {
@@ -7499,102 +7363,6 @@
           "version"
         ],
         "title": "SelectExtensionInput"
-      },
-      "SemanticRetrievalRequest": {
-        "properties": {
-          "cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cursor"
-          },
-          "query": {
-            "type": "string",
-            "title": "Query"
-          },
-          "profile": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Profile"
-          },
-          "options": {
-            "$ref": "#/components/schemas/VectorRetrievalOptions"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "query"
-        ],
-        "title": "SemanticRetrievalRequest"
-      },
-      "SemanticRetrievalResult": {
-        "properties": {
-          "profile": {
-            "type": "integer",
-            "title": "Profile"
-          },
-          "metric": {
-            "type": "string",
-            "const": "cosine",
-            "title": "Metric",
-            "default": "cosine"
-          },
-          "matches": {
-            "items": {
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/BlockSemanticRetrievalMatch"
-                },
-                {
-                  "$ref": "#/components/schemas/RelationSemanticRetrievalMatch"
-                }
-              ],
-              "discriminator": {
-                "propertyName": "type",
-                "mapping": {
-                  "block": "#/components/schemas/BlockSemanticRetrievalMatch",
-                  "relation": "#/components/schemas/RelationSemanticRetrievalMatch"
-                }
-              }
-            },
-            "type": "array",
-            "title": "Matches"
-          },
-          "next_cursor": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 2048,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Cursor"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "profile",
-          "matches"
-        ],
-        "title": "SemanticRetrievalResult"
       },
       "SinkCreateForm": {
         "properties": {
@@ -7890,6 +7658,15 @@
         "title": "SourceUpdateForm",
         "description": "Only submitted fields are written; config is replaced, not deep-merged."
       },
+      "StepStatus": {
+        "type": "string",
+        "enum": [
+          "found",
+          "not_found",
+          "limit_reached",
+          "failed"
+        ]
+      },
       "StorageEquality": {
         "properties": {
           "eq": {
@@ -8069,57 +7846,6 @@
           "type"
         ],
         "title": "ValidationError"
-      },
-      "VectorRetrievalOptions": {
-        "properties": {
-          "limit": {
-            "type": "integer",
-            "maximum": 100.0,
-            "minimum": 1.0,
-            "title": "Limit",
-            "default": 20
-          },
-          "min_score": {
-            "anyOf": [
-              {
-                "type": "number",
-                "maximum": 1.0,
-                "minimum": -1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Min Score"
-          },
-          "filters": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BlockQueryFilters"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "entity_types": {
-            "items": {
-              "type": "string",
-              "enum": [
-                "block",
-                "relation"
-              ]
-            },
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true,
-            "title": "Entity Types"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "title": "VectorRetrievalOptions",
-        "description": "Query-scoped controls over one already compatible vector space."
       }
     }
   }

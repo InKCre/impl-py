@@ -14,10 +14,6 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.retrieval_delegation import (
-  RetrievalDelegationError,
-  delegate_retrieval,
-)
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
@@ -43,21 +39,15 @@ from inkcre_core.schemas.pagination import (
   SEARCH_PAGE_SIZE,
   RankWindow,
 )
-from inkcre_core.schemas.peer import PeerRef
 
 
 logger = logging.getLogger(__name__)
 
-LEXICAL_RETRIEVAL_CAPABILITY = "core.feature_retrieval.lexical.v1"
 _EXCERPT_LIMIT = 280
 
 
 class LexicalRetrievalError(RuntimeError):
   pass
-
-
-class LexicalRetrievalDelegationError(RetrievalDelegationError, LexicalRetrievalError):
-  feature = "Lexical"
 
 
 class _ProjectionUnavailable(Exception):
@@ -103,37 +93,7 @@ class _ReportBuilder:
 
 
 class LexicalRetrievalManager:
-  """Sole owner of lexical records, maintenance, ranking, and delegation."""
-
-  @classmethod
-  async def retrieve(
-    cls,
-    query: str,
-    limit: int = DEFAULT_SEARCH_LIMIT,
-    *,
-    filters: BlockQueryFilters | None = None,
-    route_to_peer: PeerRef | None = None,
-    cursor: str | None = None,
-  ) -> LexicalRetrievalResult:
-    request = LexicalRetrievalRequest(
-      query=query, limit=limit, filters=filters, cursor=cursor
-    )
-    return await cls.retrieve_request(request, route_to_peer=route_to_peer)
-
-  @classmethod
-  async def retrieve_request(
-    cls, request: LexicalRetrievalRequest, *, route_to_peer: PeerRef | None = None
-  ) -> LexicalRetrievalResult:
-    delegated = await delegate_retrieval(
-      request,
-      route_to_peer,
-      capability=LEXICAL_RETRIEVAL_CAPABILITY,
-      result_type=LexicalRetrievalResult,
-      failure=LexicalRetrievalDelegationError,
-    )
-    if delegated is not None:
-      return delegated
-    return await cls._search(request.query, request.filters, request.window)
+  """Sole owner of lexical records, maintenance and ranking."""
 
   @classmethod
   async def retrieve_local(
@@ -144,7 +104,10 @@ class LexicalRetrievalManager:
     filters: BlockQueryFilters | None = None,
     cursor: str | None = None,
   ) -> LexicalRetrievalResult:
-    return await cls.retrieve(query, limit, filters=filters, cursor=cursor)
+    request = LexicalRetrievalRequest(
+      query=query, limit=limit, filters=filters, cursor=cursor
+    )
+    return await cls._search(request.query, request.filters, request.window)
 
   @classmethod
   async def _search(
@@ -195,6 +158,7 @@ class LexicalRetrievalManager:
     compact: bool = False,
     matches_limit: int = DEFAULT_MATCHES_LIMIT,
     rank_evidence: bool = False,
+    individual: bool = False,
     evidence_for: int | None = None,
     window: RankWindow | None = None,
   ) -> LexicalTargets:
@@ -204,8 +168,7 @@ class LexicalRetrievalManager:
     window = window or request.window
     if not 1 <= matches_limit <= SEARCH_PAGE_SIZE:
       raise ValueError(f"matches_limit must be between 1 and {SEARCH_PAGE_SIZE}")
-    if filters and filters.has_conditions:
-      # Filtered search returns Blocks directly, each with at most one lexical record.
+    if individual or (filters and filters.has_conditions):
       raw = await cls._search(request.query, filters, window)
       return LexicalTargets(
         next_cursor=raw.next_cursor,

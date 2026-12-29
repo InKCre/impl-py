@@ -83,6 +83,8 @@ def _mp4_url(url: str) -> bool:
 
 
 def _download_url(media: TwitterMedia) -> str | None:
+  if media.unavailable:
+    return None
   if media.type == "photo" and _photo_url(media.url):
     return media.url
   if media.type != "photo" and media.video is not None:

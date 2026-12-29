@@ -41,7 +41,7 @@ class SegmentRepository(Repository):
       SELECT p.id FROM inkcre.embedding_profiles p
       JOIN inkcre.ai_models m ON m.id = p.ai_model AND m.enabled
       JOIN inkcre.ai_providers a ON a.id = m.provider AND a.enabled
-      WHERE p.segmented AND EXISTS (
+      WHERE (p.segmented OR p.media) AND EXISTS (
         SELECT FROM inkcre_internal.semantic_index_targets t
         WHERE t.profile = p.id AND t.due_at <= statement_timestamp()
       ) AND NOT EXISTS (
@@ -113,7 +113,7 @@ class SegmentRepository(Repository):
     rows = await self._session.execute(
       text("""
       SELECT t.attempt FROM inkcre_internal.semantic_index_targets t
-      JOIN inkcre.embedding_profiles p ON p.id=t.profile AND p.segmented
+      JOIN inkcre.embedding_profiles p ON p.id=t.profile AND (p.segmented OR p.media)
       JOIN inkcre.ai_models m ON m.id=p.ai_model AND m.enabled
       JOIN inkcre.ai_providers a ON a.id=m.provider AND a.enabled
       WHERE t.attempt = ANY(:attempts) AND m.id=:model AND p.dimensions=:dimensions
@@ -142,7 +142,7 @@ class SegmentRepository(Repository):
         SELECT p.id FROM inkcre.embedding_profiles p
         JOIN inkcre.ai_models m ON m.id = p.ai_model AND m.enabled
         JOIN inkcre.ai_providers a ON a.id = m.provider AND a.enabled
-        WHERE p.segmented
+        WHERE (p.segmented OR p.media)
       )
       RETURNING id
     """),

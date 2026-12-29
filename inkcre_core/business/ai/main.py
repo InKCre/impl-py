@@ -249,6 +249,44 @@ class AIManager:
     )
 
   @classmethod
+  async def embed_media(
+    cls,
+    model: AIModelID,
+    *,
+    text: str | None,
+    image: bytes | None,
+    dimensions: int,
+    purpose: EmbeddingPurpose,
+  ) -> Vector:
+    """One item, one vector, one metered request even for a fused query."""
+    if not (text or image):
+      raise AIInputUnavailableError("Missing media embedding input")
+    target = await cls._load_target_async(model)
+    capability = cls._capability(target.model, "embedding")
+    for modality, value in (("text", text), ("image", image)):
+      if value:
+        cls._require_modalities(target.model, capability, input_=modality, output="vector")
+    if target.adapter.embedding_mode == "query" and purpose != "query":
+      raise AIInputUnavailableError("This Peer can embed queries only")
+    request = target.adapter.prepare_media_embedding(
+      target.config, target.model.native_model_id, text, image, dimensions
+    )
+    reservation = await reserve(request.tariff, purpose, 1, provider=target.model.provider)
+    try:
+      vector, tokens, visual = await request.send()
+    except AIRequestDeclined:
+      await release(reservation)
+      raise
+    await settle(reservation, tokens, visual)
+    if (
+      len(vector) != dimensions
+      or not any(vector)
+      or not all(math.isfinite(v) for v in vector)
+    ):
+      raise AIOutputContractError("Invalid media embedding vector")
+    return vector
+
+  @classmethod
   async def embed(
     cls,
     model: AIModelID,

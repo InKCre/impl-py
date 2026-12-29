@@ -2,7 +2,7 @@ from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.business.job import JobHandler, JobManager
 from inkcre_core.context import current_core
 from inkcre_core.persistence.job.uow import job_uow
-from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
+from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.schemas.job import JobModel, JobStatus
 from inkcre_core.schemas.semantic_retrieval import EmbeddingMaintenanceJobParameters
 
@@ -46,10 +46,13 @@ class SemanticRebuildJobHandler(
 async def schedule_automatic_semantic_maintenance(
   options: contracts.EmbeddingMaintenanceOptions,
 ) -> bool:
-  """Wake only explicitly segmented profiles. False lets an idle Core sleep."""
+  """Wake explicitly segmented and media profiles. False lets an idle Core sleep."""
   if not current_core().accepting_jobs:
     return False
-  async with segment_uow() as repo:
+  from inkcre_core.business.media_retrieval.maintenance import kinds
+
+  async with media_uow() as repo:
+    await repo.discover(kinds())
     pending = await repo.pending()
   for profile in pending:
     if not await SemanticRetrievalManager.can_maintain(profile):

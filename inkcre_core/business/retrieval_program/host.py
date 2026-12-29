@@ -6,7 +6,7 @@ import math
 import re
 from struct import Struct
 from uuid import uuid4
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -35,13 +35,12 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
 from inkcre_core.utils.pagination import keyset_page
-from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope
+from inkcre_core.schemas.pagination import CursorScope
 from inkcre_core.schemas.graph_navigation_retrieval import MAX_MAX_HOPS, GraphDirection
 from inkcre_core.schemas.graph_retrieval import ExpansionOptions, PropagationOptions
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.retrieval import (
   EntityRef,
-  FeatureName,
   RetrievalItem,
   RetrievalResult,
   ScriptReason,
@@ -59,8 +58,7 @@ MAX_PROJECTION_VECTOR_BYTES = 12 * 1024 * 1024
 PROJECTION_HANDLE = b"\0InKCre projection\0"
 PROJECTION_KEYS = re.compile(PROJECTION_HANDLE + rb"([0-9a-f]{32})")
 
-type SearchKind = FeatureName | Literal["hybrid"]
-type FeatureArguments = tuple[SearchKind, str, int, int, int, int | None]
+type FeatureArguments = tuple[dict, int]
 type PropagationSettings = tuple[int, float, int, int, int]
 type HitRow = tuple[str, str, str, str, float, list[dict[str, Any]]]
 type EdgeRow = tuple[str, HitRow, HitRow, float]
@@ -175,7 +173,7 @@ class RetrievalHost:
 
   def bindings(self) -> dict[str, Callable]:
     return {
-      "_host_feature": self.feature,
+      "_host_features": self.features,
       "_host_feature_pair": self.feature_pair,
       "_host_scan": self.scan,
       "_host_snapshot_hits": self.snapshot_hits,
@@ -228,22 +226,13 @@ class RetrievalHost:
       )
     return packed
 
-  async def feature(  # noqa: PLR0913
-    self,
-    kind: SearchKind,
-    text: str,
-    limit: int,
-    matches_limit: int,
-    offset: int,
-    evidence_for: int | None,
-  ) -> list[HitRow]:
-    query = FeatureQuery(
-      query=_bounded_text(text, 4096),
-      features=("lexical", "semantic") if kind == "hybrid" else (kind,),
-      limit=_count(limit, SEARCH_PAGE_SIZE),
-      matches_limit=_count(matches_limit, SEARCH_PAGE_SIZE),
-      evidence_for=evidence_for,
-    )
+  async def features(self, arguments: dict, offset: int) -> list[HitRow]:
+    query = FeatureQuery.model_validate(arguments)
+    if query.query is not None:
+      _bounded_text(query.query, 4096)
+    return await self._retrieve(query, offset)
+
+  async def _retrieve(self, query: FeatureQuery, offset: int) -> list[HitRow]:
     if _offset(offset):
       query = query.model_copy(update={"cursor": query.window.cursor_after(offset)})
     result = await retrieve_features(query, blocks=self.blocks)
@@ -263,7 +252,7 @@ class RetrievalHost:
     self, left: FeatureArguments, right: FeatureArguments
   ) -> tuple[list[HitRow], list[HitRow]]:
     first, second = await asyncio.gather(
-      self.feature(*left), self.feature(*right), return_exceptions=True
+      self.features(*left), self.features(*right), return_exceptions=True
     )
     if isinstance(first, BaseException):
       raise first
