@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from extensions.twitter.api import OfficialAPI, TwikitAPI
@@ -18,21 +19,28 @@ async def test_official_bookmark_actor_is_the_request_account(monkeypatch):
     "app", "secret", token={}, user_id="123", user_handle="account_a", authorization_id="a"
   )
 
-  async def request(method, endpoint, **kwargs):
-    assert endpoint == "/users/{id}/bookmarks"
-    assert kwargs["path_params"] == {"id": "123"}
-    assert "user.fields" not in kwargs["query"]
-    assert "author_id" not in kwargs["query"]["expansions"]
-    assert "author_id" in kwargs["query"]["tweet.fields"]
-    return {
-      "data": [
-        {"id": "5", "author_id": "7", "text": "body", "created_at": "2026-09-08T01:02:03Z"}
-      ],
-      "includes": {"users": [{"id": "7", "description": "irrelevant profile"}]},
-    }
+  cursor = "next"
+  post = {"id": "5", "author_id": "7", "text": "body", "created_at": "2026-09-08T01:02:03Z"}
 
-  monkeypatch.setattr(client, "_request", request)
-  result = await client.get_bookmarks()
+  def bookmarks(request: httpx.Request):
+    assert request.method == "GET" and request.url.path == "/2/users/123/bookmarks"
+    params = request.url.params
+    assert "user.fields" not in params and "author_id" not in params["expansions"]
+    assert "author_id" in params["tweet.fields"]
+    assert params["pagination_token"] == cursor
+    return httpx.Response(
+      200,
+      json={
+        "data": [post],
+        "includes": {"users": [{"id": "7", "description": "irrelevant profile"}]},
+      },
+    )
+
+  limited = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(429)))
+  retry = httpx.AsyncClient(transport=httpx.MockTransport(bookmarks))
+  monkeypatch.setattr(client, "_client", AsyncMock(side_effect=[limited, retry]))
+  result = await client.get_bookmarks(page=cursor)
+  assert limited.is_closed and retry.is_closed
   assert result.bookmark_user_id == "123"
   assert result.primary_post_ids == ("5",)
   assert result.batch.posts[0].authorId == "7"

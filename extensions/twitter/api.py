@@ -292,7 +292,7 @@ class TwitterAPI(abc.ABC):
 class OfficialAPI(TwitterAPI):
   """Official Twitter API client."""
 
-  rate_limit_reset: typing.ClassVar[dict[str, int]] = {}
+  _retry_at: typing.ClassVar[int] = 0
 
   def __init__(  # noqa: PLR0913
     self,
@@ -338,14 +338,10 @@ class OfficialAPI(TwitterAPI):
 
   @property
   def user_handle(self) -> str:
-    if self.__user_handle is None:
-      raise ValueError("User handle is not set. Please authorize first.")
     return self.__user_handle
 
   @property
   def user_id(self) -> str:
-    if self.__user_id is None:
-      raise ValueError("User ID is not set. Please authorize first.")
     return self.__user_id
 
   async def _client(self) -> httpx.AsyncClient:
@@ -379,30 +375,22 @@ class OfficialAPI(TwitterAPI):
     )
     return typing.cast(httpx.AsyncClient, client)
 
-  async def _request(
-    self,
-    method: str,
-    endpoint: str,
-    *,
-    path_params: Mapping[str, str] | None = None,
-    query: Mapping[str, str | int] | None = None,
-  ) -> dict:
+  async def _bookmarks(self, actor_id: TwitterID, query: Mapping[str, str | int]) -> dict:
     def require_reconnect(state: TwitterExtensionState) -> TwitterExtensionState:
       if state.account and state.account.authorization_id == self.__authorization_id:
         state.account.reconnect_required = True
       return state
 
-    url = "https://api.x.com/2" + endpoint.format(**(path_params or {}))
+    url = f"https://api.x.com/2/users/{actor_id}/bookmarks"
     for _ in range(4):
-      if (reset := self.rate_limit_reset.get(endpoint)) is not None:
-        await asyncio.sleep(max(0, reset - get_timestamp() + 5))
-        self.rate_limit_reset.pop(endpoint, None)
+      if (delay := OfficialAPI._retry_at - get_timestamp()) > 0:
+        await asyncio.sleep(delay)
       async with await self._client() as client:
         try:
-          response = await client.request(method, url, params=query)
+          response = await client.get(url, params=query)
           if response.status_code == 429:
             if value := response.headers.get("x-rate-limit-reset"):
-              self.rate_limit_reset[endpoint] = int(value)
+              OfficialAPI._retry_at = int(value) + 5
             continue
           response.raise_for_status()
         except (OAuthError, httpx.HTTPError) as error:
@@ -417,20 +405,6 @@ class OfficialAPI(TwitterAPI):
           raise RuntimeError("Twitter API returned an invalid response")
         return payload
     raise RuntimeError("Twitter API rate limit exceeded after retries")
-
-  async def get_user(self) -> tuple[str, str]:
-    """Refresh the account identity cached by this client."""
-    user_info = await self._request("GET", "/users/me")
-    user_id = user_info.get("data", {}).get("id")
-    if not user_id:
-      raise ValueError("Failed to get user ID from Twitter API.")
-    user_handle = user_info.get("data", {}).get("username")
-    if not user_handle:
-      raise ValueError("Failed to get user handle from Twitter API.")
-
-    self.__user_id = user_id
-    self.__user_handle = user_handle
-    return user_id, user_handle
 
   async def get_bookmarks(
     self, max_results: int = 20, page: str | None = None
@@ -449,12 +423,7 @@ class OfficialAPI(TwitterAPI):
     if page:
       bookmarks_query["pagination_token"] = page
     actor_id = TwitterIdentity(id=self.user_id).id
-    res = await self._request(
-      "GET",
-      "/users/{id}/bookmarks",
-      path_params={"id": actor_id},
-      query=bookmarks_query,
-    )
+    res = await self._bookmarks(actor_id, bookmarks_query)
     batch = _official_archive(res.get("data", []), res.get("includes", {}), _observed_at())
     return TwitterAPIResult(
       next_page=res.get("meta", {}).get("next_token"),
