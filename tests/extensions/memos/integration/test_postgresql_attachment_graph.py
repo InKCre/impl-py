@@ -116,37 +116,43 @@ def _save_memos_config(**config):
 def test_moememos_update_mask_without_location_data(client):
   created = client.post(
     "/memos/api/v1/memos",
-    json={"content": "draft", "createTime": "2026-08-01T16:00:00.913+08:00"},
+    json={
+      "content": "draft",
+      "createTime": "2026-08-01T16:00:00.913+08:00",
+      "updateTime": "2026-12-01T16:00:01.340+08:00",
+    },
   )
   assert created.status_code == 200, created.text
   assert created.json()["createTime"] == "2026-08-01T08:00:00Z"
+  assert created.json()["updateTime"] == "2026-12-01T08:00:01Z"
   block = read_block(int(created.json()["name"].removeprefix("memos/")))
   assert block is not None
   memo = CanonicalMemo.from_block_content(block.content)
-  assert (
-    memo.created_at
-    == memo.updated_at
-    == datetime.datetime(2026, 8, 1, 8, microsecond=913000, tzinfo=datetime.UTC)
+  assert memo.created_at == datetime.datetime(
+    2026, 8, 1, 8, microsecond=913000, tzinfo=datetime.UTC
+  )
+  assert memo.updated_at == datetime.datetime(
+    2026, 12, 1, 8, 0, 1, 340000, tzinfo=datetime.UTC
   )
 
   path = f"/memos/api/v1/{created.json()['name']}"
   mask = "content,visibility,state,pinned,update_time,attachments,location"
-  response = client.patch(
-    path,
-    params={"updateMask": mask},
-    json={
-      "content": "edited",
-      "visibility": "PRIVATE",
-      "state": "NORMAL",
-      "pinned": True,
-      "updateTime": "2026-12-16T08:52:44.913Z",
-      "attachments": [],
-    },
-  )
+  edit = {
+    "content": "edited",
+    "createTime": "2026-07-31T12:00:00+08:00",
+    "visibility": "PRIVATE",
+    "state": "NORMAL",
+    "pinned": True,
+    "updateTime": "2026-12-16T08:52:44.913Z",
+    "attachments": [],
+  }
+  response = client.patch(path, params={"updateMask": mask}, json=edit)
   assert response.status_code == 200, response.text
-  assert response.json()["content"] == "edited"
-  assert response.json()["pinned"] is True
+  assert response.json()["createTime"] == created.json()["createTime"]
   assert response.json()["updateTime"] == "2026-12-16T08:52:44Z"
+
+  amended = client.patch(path, params={"updateMask": f"{mask},create_time"}, json=edit)
+  assert amended.status_code == 200, amended.text
 
   for invalid_mask, payload in (
     ("location", {}),
@@ -160,7 +166,8 @@ def test_moememos_update_mask_without_location_data(client):
     item for item in listed.json()["memos"] if item["name"] == created.json()["name"]
   )
   assert saved["content"] == "edited"
-  assert saved["createTime"] == "2026-08-01T08:00:00Z"
+  assert saved["pinned"] is True
+  assert saved["createTime"] == "2026-07-31T04:00:00Z"
   assert saved["updateTime"] == "2026-12-16T08:52:44Z"
 
 
@@ -791,6 +798,7 @@ def test_comment_http_round_trip_reads_committed_resolver_graph(client):
     },
   )
   assert parent_response.status_code == 200
+  assert parent_response.json()["updateTime"] == parent_response.json()["createTime"]
   parent_id = int(parent_response.json()["name"].removeprefix("memos/"))
 
   comments = f"/memos/api/v1/memos/{parent_id}/comments"

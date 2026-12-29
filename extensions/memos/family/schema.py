@@ -80,6 +80,7 @@ class CanonicalMemoPatch(pydantic.BaseModel, extra="forbid", frozen=True):
   """Selected CanonicalMemo root changes; field presence is authoritative."""
 
   body: str | None = None
+  created_at: MemoTime | None = None
   updated_at: MemoTime | None = None
   archived: bool | None = None
   visibility: MemoVisibility | None = None

@@ -63,11 +63,15 @@ class Attachment(WireModel):
   memo: str | None = None
 
 
-class CreateMemoRequest(WireModel):
+class MemoTimestamps(WireModel):
+  create_time: pydantic.AwareDatetime | None = None
+  update_time: pydantic.AwareDatetime | None = None
+
+
+class CreateMemoRequest(MemoTimestamps):
   content: str
   visibility: MemosVisibility | None = None
   attachments: list[Attachment] | None = None
-  create_time: datetime.datetime | None = None
 
 
 class Memo(WireModel):
@@ -94,12 +98,11 @@ class ListMemoCommentsResponse(WireModel):
   total_size: int
 
 
-class UpdateMemoRequest(WireModel):
+class UpdateMemoRequest(MemoTimestamps):
   content: str | None = None
   visibility: MemosVisibility | None = None
   state: MemosState | None = None
   pinned: bool | None = None
-  update_time: datetime.datetime | None = None
   attachments: list[Attachment] | None = None
 
 

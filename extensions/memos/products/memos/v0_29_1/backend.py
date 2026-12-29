@@ -6,6 +6,8 @@ from typing import Annotated
 import fastapi
 import pydantic
 
+from inkcre_core.libs.obsrv.telemetry import emit_event
+
 from extensions.memos.auth import require_memos_pat
 from extensions.memos.config import MemosConfig
 from extensions.memos.family import (
@@ -54,16 +56,36 @@ def _bad_request(detail: object) -> fastapi.HTTPException:
   return fastapi.HTTPException(400, detail)
 
 
-async def _parse_memo[T: pydantic.BaseModel](
-  request: fastapi.Request, model: type[T]
-) -> tuple[T, set[str]]:
+def _invalid_payload(
+  model: type[pydantic.BaseModel], error: pydantic.ValidationError
+) -> fastapi.HTTPException:
+  issues = error.errors(include_context=False, include_input=False, include_url=False)
+  first = issues[0]
+  # Unknown keys and nested paths can contain arbitrary user data.
+  field = next(iter(first["loc"]), None)
+  known = set(model.model_fields)
+  known.update(info.alias for info in model.model_fields.values() if info.alias)
+  known.add("location")  # Moe Memos also sends this currently unsupported field.
+  emit_event(
+    "memos.validation",
+    {
+      "inkcre.operation": "memos.validation",
+      "outcome": "rejected",
+      "error.type": first["type"],
+      "reason": str(field) if field in known else "other",
+    },
+  )
+  return _bad_request(issues)
+
+
+async def _parse_memo[T: pydantic.BaseModel](request: fastapi.Request, model: type[T]) -> T:
   try:
     payload = await request.json()
     if not isinstance(payload, dict):
       raise ValueError("body is not an object")
-    return model.model_validate(payload), set(payload)
+    return model.model_validate(payload)
   except pydantic.ValidationError as error:
-    raise _bad_request(error.errors(include_context=False)) from error
+    raise _invalid_payload(model, error) from error
   except ValueError as error:
     raise _bad_request("Request body must be valid JSON") from error
 
@@ -110,7 +132,7 @@ async def _parse_attachment_upload(
     _validate_attachment_metadata(body.filename, body.type)
     content = base64.b64decode(body.content, validate=True)
   except pydantic.ValidationError as error:
-    raise _bad_request(error.errors(include_context=False)) from error
+    raise _invalid_payload(CreateAttachmentRequest, error) from error
   except ValueError as error:
     raise _bad_request(str(error)) from error
   if len(content) > MAX_ATTACHMENT_BYTES:
@@ -137,7 +159,7 @@ def _request_errors(*expected: type[ValueError | LookupError]) -> Generator[None
 
 
 async def _new_memo(request: fastapi.Request) -> tuple[CanonicalMemo, tuple[int, ...]]:
-  body, _ = await _parse_memo(request, CreateMemoRequest)
+  body = await _parse_memo(request, CreateMemoRequest)
   with _request_errors(ValueError):
     return canonical_from_create(body), attachment_ids(body.attachments)
 
@@ -191,11 +213,9 @@ def register_backend(root: fastapi.APIRouter) -> None:
   @protected.patch("/memos/{raw_memo_id}", response_model_exclude_none=True)
   async def update_memo(raw_memo_id: str, request: fastapi.Request) -> Memo:
     block_id = _memo_id(raw_memo_id)
-    body, raw_keys = await _parse_memo(request, UpdateMemoRequest)
+    body = await _parse_memo(request, UpdateMemoRequest)
     with _request_errors(ValueError):
-      plan = update_plan(
-        body, raw_keys=raw_keys, update_mask=request.query_params.get("updateMask")
-      )
+      plan = update_plan(body, update_mask=request.query_params.get("updateMask"))
     with _request_errors(
       MemoNotFoundError, AttachmentNotFoundError, AttachmentOwnershipError
     ):
