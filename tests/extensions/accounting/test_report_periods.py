@@ -11,6 +11,7 @@ from extensions.accounting.api import api
 from extensions.accounting.domain import Book, Commodity, Line, Problem, Voucher
 from extensions.accounting.graph import Graph
 from inkcre_core.persistence.info_base.uow import graph_uow
+from tests.extension_program.harness import serve_extension
 
 
 @pytest.mark.parametrize(
@@ -140,5 +141,34 @@ def test_quarterly_statements_and_issued_snapshot(async_runner):
       profit = next(r for r in rows if r["line"] == "32")
       assert profit["period"] == "2026-Q4"
       assert (profit["本季金额"], profit["本年累计金额"]) == ("12", "14")
+
+  async_runner.run(run())
+
+
+@pytest.mark.database
+def test_quarterly_issues_in_scoped_mcp(async_runner, monkeypatch):
+  async def run():
+    book, definitions = await quarterly_book()
+    other, foreign = await quarterly_book()
+    async with serve_extension(monkeypatch, "inkcre/accounting", blocks=[book]) as mcp:
+      short = {"book": book, "period": "2026Q4"}
+      canonical = {**short, "period": "2026-Q4"}
+      args = {**short, "definition": definitions["income-statement"]}
+      mcp.grant(write=True)
+      receipt = await mcp.action(f"accounting_issue_report({args!r})")
+      assert receipt["period"] == canonical["period"]
+      for key in (short, canonical):
+        assert await mcp.query(f"accounting_issued_reports({key!r})") == [receipt]
+      repeat = {**args, **canonical}
+      denied = await mcp.action(f"accounting_issue_report({repeat!r})", error=True)
+      assert f'"latest": {receipt["id"]}' in denied["message"]
+      for wrong in ({"book": other}, {"definition": foreign["income-statement"]}):
+        await mcp.action(f"accounting_issue_report({args | wrong!r})", error=True)
+      mcp.sink.update_config({**mcp.sink.config.model_dump(), "blocks": [other]})
+      saved = {"book": other, "report": receipt["id"]}
+      await mcp.query(f"accounting_issued_report({saved!r})", error=True)
+      export = {**saved, "format": "xlsx"}
+      await mcp.query(f"accounting_export_issued_report({export!r})", error=True)
+      assert not await mcp.query(f"accounting_issued_reports({short | {'book': other}!r})")
 
   async_runner.run(run())

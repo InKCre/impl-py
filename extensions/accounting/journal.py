@@ -695,17 +695,23 @@ async def profit_transfer(
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
   if reject_pending:
-    from .ledger import headers
-
-    day = last.isoformat()
-    for doc in await headers(graph, book, state="draft", ranges=((day, day),)):
-      if doc["kind"] == "profit_transfer":
-        fail(
-          "period",
-          "review the existing profit transfer draft before regenerating",
-          409,
-          transaction_id=doc["id"],
-        )
+    pending = await graph.uow.blocks.incoming_json_fields(
+      book,
+      edge("book"),
+      resolver("transaction"),
+      filters=(
+        ("state", "eq", "draft"),
+        ("date", "eq", last.isoformat()),
+        ("kind", "eq", "profit_transfer"),
+      ),
+    )
+    if pending:
+      fail(
+        "period",
+        "review the existing profit transfer draft before regenerating",
+        409,
+        transaction_id=pending[0]["id"],
+      )
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
     return {"period": key, "lines": []}
@@ -772,13 +778,18 @@ async def change_period(
         )
     if sum(item.closing for item in closing.values()):
       issues.append(issue("period", "trial balance differs from zero"))
-    drafts = [
-      row_id(row)
-      for row in await graph.children(book, "transaction")
-      if (data := content(row))["state"] == "draft" and period_for(data["date"]) <= key
-    ]
+    drafts = await graph.uow.blocks.incoming_json_fields(
+      book,
+      edge("book"),
+      resolver("transaction"),
+      filters=(("state", "eq", "draft"), ("date", "lte", end.isoformat())),
+    )
     if drafts:
-      issues.append(issue("transactions", "period still has draft vouchers", ids=drafts))
+      issues.append(
+        issue(
+          "transactions", "period still has draft vouchers", ids=[d["id"] for d in drafts]
+        )
+      )
     if issues:
       raise Problem(422, *issues)
   period["closed"] = close

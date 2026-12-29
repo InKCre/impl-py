@@ -6,7 +6,6 @@ from fractions import Fraction
 import re
 from typing import Literal
 
-
 from .catalog import BookContext, load_book
 from .domain import (
   PERIOD,
@@ -628,21 +627,26 @@ async def issued_report(graph: Graph, book: int, identity: int) -> Data:
   return view(await graph.block(identity, "report", book))
 
 
+RECEIPT_FIELDS = ("issued_at", "period", "definition")
+
+
 def issue_receipt(report: Data) -> Data:
-  return {key: report[key] for key in ("id", "issued_at", "period", "definition")}
+  return {key: report[key] for key in ("id", *RECEIPT_FIELDS)}
 
 
 async def issued_reports(graph: Graph, book: int, period: str) -> list[Data]:
   """Return receipts newest first, without copying the saved voucher traces."""
   period = canonical_period(period)
   window(view(await graph.block(book, "book")), period)
-  rows = await graph.uow.blocks.get_incoming_blocks(
+  receipts = await graph.uow.blocks.incoming_json_fields(
     book,
     edge("book"),
-    resolvers=(resolver("report"),),
-    json_ranges=("period", ((period, period),)),
+    resolver("report"),
+    filters=(("period", "eq", period),),
+    fields=RECEIPT_FIELDS,
   )
-  return [issue_receipt(view(row)) for row in reversed(rows)]
+  receipts.reverse()
+  return receipts
 
 
 async def issue_report(

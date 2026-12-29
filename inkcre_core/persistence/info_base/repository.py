@@ -139,6 +139,44 @@ def _incoming_blocks(to_id: BlockID, content: str, resolvers: typing.Collection[
   )
 
 
+type _JSONFilters = typing.Sequence[
+  tuple[str, typing.Literal["eq", "gte", "lte"], str | None]
+]
+
+
+def _matching_incoming_json(
+  to_id: BlockID,
+  content: str,
+  resolver: ResolverType,
+  filters: _JSONFilters,
+  columns: Iterable[str],
+):
+  # Extract all filter, sort and result fields in one pass over each document.
+  names = dict.fromkeys([*(key for key, *_ in filters), *columns])
+  matches = _incoming_blocks(to_id, content, (resolver,))
+  if not names:
+    return matches, {}
+  fields = (
+    sqlalchemy.func.jsonb_to_record(_block_json())
+    .table_valued(*(sqlalchemy.column(key, JSONB) for key in names))
+    .render_derived(with_types=True)
+  )
+  matches = matches.join(fields, sqlalchemy.true())
+  for key, op, value in filters:
+    if value is None:
+      continue
+    # An empty JSON path extracts a scalar as text, leaving projected JSON intact.
+    field = fields.c[key][()].astext.collate("C")
+    match op:
+      case "eq":
+        matches = matches.where(field == value)
+      case "gte":
+        matches = matches.where(field >= value)
+      case "lte":
+        matches = matches.where(field <= value)
+  return matches, fields.c
+
+
 def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sqlalchemy.case(
     (
@@ -646,13 +684,30 @@ class BlockRepository(Repository):
       )
     return tuple(await self._session.scalars(statement))
 
+  async def incoming_json_fields(
+    self,
+    to_id: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    filters: _JSONFilters,
+    fields: typing.Sequence[str] = (),
+  ) -> list[dict[str, typing.Any]]:
+    """Read just the matching Block IDs and selected JSON values in ID order."""
+    matches, columns = _matching_incoming_json(to_id, content, resolver, filters, fields)
+    identity = sqlmodel.col(BlockModel.id)
+    statement = matches.with_only_columns(
+      identity, *(columns[key] for key in fields)
+    ).order_by(identity)
+    return [dict(row) for row in (await self._session.execute(statement)).mappings()]
+
   async def incoming_json_page(  # noqa: PLR0913
     self,
     to_id: BlockID,
     content: str,
     resolver: ResolverType,
     *,
-    filters: typing.Sequence[tuple[str, typing.Literal["eq", "gte", "lte"], str | None]],
+    filters: _JSONFilters,
     order_by: typing.Sequence[tuple[str, typing.Literal["text", "number"]]],
     offset: int,
     limit: int,
@@ -662,35 +717,20 @@ class BlockRepository(Repository):
     Text uses bytewise ordering. A None filter is omitted, and null numbers
     sort as zero. The count includes all matches even on a past-end page.
     """
-    # Extract every requested field in one pass over each matching document.
-    names = dict.fromkeys(key for key, *_ in (*filters, *order_by))
-    fields = (
-      sqlalchemy.func.jsonb_to_record(_block_json())
-      .table_valued(*(sqlalchemy.column(key, sqlalchemy.Text) for key in names))
-      .render_derived(with_types=True)
+    matches, fields = _matching_incoming_json(
+      to_id, content, resolver, filters, (key for key, _ in order_by)
     )
     identity = sqlmodel.col(BlockModel.id)
-    matches = _incoming_blocks(to_id, content, (resolver,)).join(fields, sqlalchemy.true())
-    for key, op, value in filters:
-      if value is None:
-        continue
-      field = fields.c[key].collate("C")
-      match op:
-        case "eq":
-          matches = matches.where(field == value)
-        case "gte":
-          matches = matches.where(field >= value)
-        case "lte":
-          matches = matches.where(field <= value)
-
     # Share only sort keys and IDs between the count and page. Fetch full
     # Block content after LIMIT and preserve the count if the page is empty.
-    keys = [
-      fields.c[key].collate("C")
-      if kind == "text"
-      else sqlalchemy.func.coalesce(sqlalchemy.cast(fields.c[key], sqlalchemy.Numeric), 0)
-      for key, kind in order_by
-    ]
+    keys = []
+    for key, kind in order_by:
+      value = fields[key][()].astext
+      keys.append(
+        value.collate("C")
+        if kind == "text"
+        else sqlalchemy.func.coalesce(sqlalchemy.cast(value, sqlalchemy.Numeric), 0)
+      )
     candidates = matches.with_only_columns(*keys, identity).cte("candidates")
     count = (
       sqlalchemy.select(sqlalchemy.func.count().label("total"))
