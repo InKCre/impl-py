@@ -128,14 +128,16 @@ def _is_file_content(content):
 
 
 def _incoming_blocks(to_id: BlockID, content: str, resolvers: typing.Collection[str]):
-  return (
-    sqlalchemy.select(BlockModel)
-    .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
-    .where(
-      sqlmodel.col(RelationModel.to_) == to_id,
-      sqlmodel.col(RelationModel.content) == content,
-      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
-    )
+  # Materialize source IDs once. Before ANALYZE catches up after a bulk import,
+  # a join can otherwise rescan every incoming edge for every matching Block.
+  sources = sqlalchemy.select(sqlmodel.col(RelationModel.from_)).where(
+    sqlmodel.col(RelationModel.to_) == to_id,
+    sqlmodel.col(RelationModel.content) == content,
+  )
+  ids = sqlalchemy.func.array(sources.scalar_subquery(), type_=ARRAY(sqlalchemy.Integer))
+  return sqlalchemy.select(BlockModel).where(
+    sqlmodel.col(BlockModel.id) == sqlalchemy.any_(ids),
+    sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
   )
 
 

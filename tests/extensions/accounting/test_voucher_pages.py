@@ -40,6 +40,8 @@ async def exercise_pages():
     ]
     blocks = await graph.add_many("transaction", headers)
     await graph.links([(row_id(block), book["id"], "book") for block in blocks])
+    # Two identical incoming edges must not duplicate a voucher or change the count.
+    await graph.links([(row_id(blocks[0]), book["id"], "book")])
     await graph.add("transaction", headers[0], other["id"])
     docs = [view(block) for block in blocks]
 
