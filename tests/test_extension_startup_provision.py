@@ -457,26 +457,6 @@ async def test_default_startup_applies_or_isolates_staged_wheels(
   assert not host.startup_install_failures
 
 
-@pytest.mark.parametrize("schema_value, writes", [(True, False), (1, True)])
-async def test_restored_schema_compares_json_types_and_ignores_key_order(
-  schema_value, writes
-):
-  pin = participation("inkcre/mail", "0.3.3").model_copy(
-    update={"config_schema": {"enum": [True], "title": "Options"}}
-  )
-  new_schema = {"title": "Options", "enum": [schema_value]}
-  save = AsyncMock(return_value=pin.model_copy(update={"config_schema": new_schema}))
-  store = Mock(spec=ExtensionStore, update_participation_config_schema=save)
-  model = extension_main._ActiveExtensionModel(pin.name, {}, store, pin)
-  await model.update_config_schema_async(new_schema)
-  if writes:
-    save.assert_awaited_once_with(pin, new_schema)
-    assert model.selection.config_schema is not None
-    assert type(model.selection.config_schema["enum"][0]) is int
-  else:
-    save.assert_not_awaited()
-
-
 def test_container_web_hands_listening_socket_to_runner_with_preparation_enabled(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:

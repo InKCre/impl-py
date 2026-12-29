@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import cast
@@ -9,14 +9,22 @@ from starlette.types import Lifespan
 
 
 @contextmanager
-def runtime_routes(app: fastapi.FastAPI) -> Generator[None]:
+def runtime_routes(
+  app: fastapi.FastAPI, request: Callable[[], AsyncIterator[None]] | None = None
+) -> Generator[None]:
   """Include one router without extending its lifetime beyond its mount."""
   parent = app.router
   before = parent.lifespan_context
   start = len(app.routes)
+  # FastAPI copies parent dependencies at include_router. This synchronous
+  # section ends before any startup work can yield to another request.
+  dependencies = parent.dependencies
+  if request:
+    parent.dependencies = [*dependencies, fastapi.Depends(request)]
   try:
     yield
   finally:
+    parent.dependencies = dependencies
     app.openapi_schema = None
     if app.middleware_stack is not None or len(app.routes) <= start:
       # A live ASGI lifespan cannot enter startup hooks. They would only hold

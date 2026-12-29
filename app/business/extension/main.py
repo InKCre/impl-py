@@ -5,7 +5,7 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
-from collections.abc import Generator, Iterable
+from collections.abc import AsyncIterator, Generator, Iterable
 import importlib.metadata
 import importlib.util
 import json
@@ -192,7 +192,9 @@ class ExtensionBase(RuntimeExtensionBase[ConfigT, StateT], ext_id="_facade"):
     @contextlib.contextmanager
     def _publication_scope(cls, app: fastapi.FastAPI) -> Generator[ExtensionPublication]:
       with contextlib.ExitStack() as cleanup:
-        with runtime_routes(app):
+        running = cls._model()
+        request = running.request if isinstance(running, RunningExtension) else None
+        with runtime_routes(app, request):
           publication = cleanup.enter_context(super()._publication_scope(app))
         for inbound in cls.route_inbounds(publication.routes):
           if PeerManager.register_inbound(inbound):
@@ -225,25 +227,57 @@ def _config_model(cls: type[ExtensionBase[ConfigT, StateT]]) -> type[ConfigT]:
   return cls.__configcls__  # pyrefly: ignore[missing-attribute]
 
 
-@dataclass
-class _ActiveExtensionModel:
-  """Bind the Core store to the Runtime's rich active-record interface."""
+@dataclass(eq=False)
+class RunningExtension:
+  """One bound instance owns its configuration, work and shutdown."""
 
-  name: str
+  selection: ExtensionParticipation
   config: dict[str, typing.Any]
   store: ExtensionStore
-  selection: ExtensionParticipation
+  association: PythonReleaseDescriptor
+  extension_class: type[ExtensionBase]
+  claim: ExtensionRuntimeClaim
+  phase: typing.Literal["starting", "active", "draining", "stopping"] = "starting"
+  users: set[asyncio.Task[object]] = field(default_factory=set)
+  idle: asyncio.Event = field(default_factory=asyncio.Event)
 
-  async def update_config_async(
-    self, config: dict[str, typing.Any]
-  ) -> _ActiveExtensionModel:
+  @property
+  def name(self) -> str:
+    return self.selection.name
+
+  async def request(self) -> AsyncIterator[None]:
+    with self.admit() as active:
+      if not active:
+        raise fastapi.HTTPException(503, "Extension is not accepting requests")
+      yield
+
+  @contextlib.contextmanager
+  def admit(self) -> Generator[bool]:
+    try:
+      task = asyncio.current_task()
+    except RuntimeError:  # Synchronous discovery outside the event loop.
+      task = None
+    # Nested work from an already admitted task survives draining.
+    if task is None or self.phase != "active" or task in self.users:
+      yield self.phase == "active" or (task is not None and task in self.users)
+      return
+    self.users.add(task)
+    self.idle.clear()
+    try:
+      yield True
+    finally:
+      self.users.remove(task)
+      if not self.users:
+        self.idle.set()
+
+  async def update_config_async(self, config: dict[str, typing.Any]) -> RunningExtension:
     persisted = await self.store.update_config(self.name, config)
     self.config = dict(persisted.config)
     return self
 
   async def update_config_schema_async(
     self, schema: dict[str, typing.Any]
-  ) -> _ActiveExtensionModel:
+  ) -> RunningExtension:
     if json.dumps(self.selection.config_schema, sort_keys=True) != json.dumps(
       schema, sort_keys=True
     ):
@@ -269,18 +303,6 @@ class _ActiveExtensionModel:
     result = await self.store.mutate_config_and_state(self.name, transform)
     self.config = dict(result[0])
     return result
-
-
-@dataclass
-class RunningExtension:
-  model: _ActiveExtensionModel
-  association: PythonReleaseDescriptor
-  extension_class: type[ExtensionBase]
-  claim: ExtensionRuntimeClaim
-
-  phase: typing.Literal["starting", "active", "draining", "stopping"] = "starting"
-  users: set[asyncio.Task[object]] = field(default_factory=set)
-  idle: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True)
@@ -366,8 +388,7 @@ class ExtensionHost:
     self._environment_application_pending = False
     self.pause_peer_execution: typing.Callable[[], typing.Awaitable[None]] | None = None
 
-  @contextlib.contextmanager
-  def _admit(self, owner: type) -> Generator[bool]:
+  def _admit(self, owner: type) -> contextlib.AbstractContextManager[bool]:
     """Reserve this exact instance from before claim until work has finished."""
     # Generated classes in published wheels may belong to abc or types. Their
     # nearest extension base still owns the work, even after a cold restore.
@@ -376,31 +397,12 @@ class ExtensionHost:
       if root == "extensions":
         break
     else:
-      yield True
-      return
+      return contextlib.nullcontext(True)
     package = module.partition(".")[0]
     running = next(
       (r for r in self.running.values() if r.association.entry_point.name == package), None
     )
-    if running is None:
-      yield False
-      return
-    try:
-      task = asyncio.current_task()
-    except RuntimeError:  # Synchronous discovery outside the event loop.
-      task = None
-    # Nested work from an already admitted task survives draining.
-    if task is None or running.phase != "active" or task in running.users:
-      yield running.phase == "active" or (task is not None and task in running.users)
-      return
-    running.users.add(task)
-    running.idle.clear()
-    try:
-      yield True
-    finally:
-      running.users.remove(task)
-      if not running.users:
-        running.idle.set()
+    return running.admit() if running else contextlib.nullcontext(False)
 
   def _require_available(self, name: str) -> None:
     if self._environment_application_pending:
@@ -680,12 +682,12 @@ class ExtensionHost:
         config,
         peer_id=peer_id,
         patch=patch,
-        active=(running.model.selection, _config_model(running.extension_class))
+        active=(running.selection, _config_model(running.extension_class))
         if running is not None
         else None,
       )
       if running is not None:
-        running.model.config = dict(persisted.config)
+        running.config = dict(persisted.config)
       return persisted
 
   async def _operation_consumers(self) -> Registry | str:
@@ -1016,12 +1018,13 @@ class ExtensionHost:
     try:
       with _startup_step("import"):
         extension = self._load(selection, modules)
-      model = _ActiveExtensionModel(state.name, dict(state.config), self.store, selection)
-      extension.bind(model)
+      running = RunningExtension(
+        selection, dict(state.config), self.store, association, extension, claim
+      )
+      extension.bind(running)
     except BaseException:
       claim.release()
       raise
-    running = RunningExtension(model, association, extension, claim)
     try:
       with _startup_step("hook"):
         await extension.on_start_async(app)
@@ -1057,7 +1060,7 @@ class ExtensionHost:
         if cause is None:
           raise
         errors.append(error)
-    self.running.pop(running.model.name, None)
+    self.running.pop(running.name, None)
     if errors and cause is not None:
       raise BaseExceptionGroup("Extension cleanup failed", [cause, *errors])
 
@@ -1079,7 +1082,7 @@ class ExtensionHost:
       running = await self._start_acquired(
         app, state, pin, prepared.association, prepared.acquired
       )
-    elif existing.model.selection.identity != pin.identity:
+    elif existing.selection.identity != pin.identity:
       raise ExtensionRestartRequiredError(
         f"A different selection of {name} is already running"
       )

@@ -65,11 +65,10 @@ def _grants(
         continue
       if short == "core" and CORE_IDENTITY in configured:
         continue
-      extension = running.extension_class
-      program = extension.python_program()
+      program = running.extension_class.python_program()
       if program is None:
         continue
-      if not admit or stack.enter_context(EXTENSION_HOST._admit(extension)):
+      if not admit or stack.enter_context(running.admit()):
         grants[short] = Grant(name, program, configured[name])
     yield grants
 

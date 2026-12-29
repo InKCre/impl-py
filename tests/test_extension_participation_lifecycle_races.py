@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 from types import new_class
+from typing import Literal
 import uuid
 
 import fastapi
@@ -137,6 +138,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   seed_record(PeerModel(id=peer, name="startup-race-test"))
   try:
     published, finish_startup = asyncio.Event(), asyncio.Event()
+    entered, resume = asyncio.Event(), asyncio.Event()
     announcements = []
     inbound = PeerHTTPInbound("race.probe", "GET", probe)
 
@@ -147,7 +149,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
 
     class Config(pydantic.BaseModel):
       left: int = 0
-      right: int = 0
+      right: Literal[0, 2] = 0
 
     class Candidate(ExtensionBase[Config], ext_id=extension_id):
       @classmethod
@@ -162,8 +164,11 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
       def _register_apis(cls, router: fastapi.APIRouter) -> None:
         @router.get("/probe")
         @peer_capability("race.probe")
-        async def get_probe() -> dict[str, bool]:
-          return {"ready": True}
+        async def get_probe(hold: bool = False) -> dict[str, int]:
+          if hold:
+            entered.set()
+            await resume.wait()
+          return cls.get_config().model_dump()
 
       @classmethod
       async def on_start_async(cls, app) -> None:
@@ -209,7 +214,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           )
           try:
             await asyncio.wait_for(published.wait(), 5)
-            assert (await client.get(probe)).json() == {"ready": True}
+            early = await client.get(probe)
             await store.set_participation_enabled(peer, name, False)
           finally:
             finish_startup.set()
@@ -220,6 +225,7 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
                 ExtensionStateConflictError, match="changed while startup"
               ):
                 await startup
+          assert early.status_code == 503
           assert (await client.get(probe)).status_code == 404
           assert inbound.capability not in core.inbounds
           assert announcements == []
@@ -227,12 +233,15 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           assert (
             selection is not None and not selection.enabled and selection.version == version
           )
+          # Python equates False with 0, but the other Peer validates the saved JSON Schema.
+          stale = Config.model_json_schema()
+          stale["properties"]["right"]["enum"] = [False, 2]
+          await store.update_participation_config_schema(selection, stale)
           await host.enable(name, peer_id=peer, app=app)
-          assert (await client.get(probe)).json() == {"ready": True}
           other = ExtensionHost()
-          await other.patch_config(name, {"newer_field": "keep"}, peer_id=peer)
+          await other.patch_config(name, {"right": 0, "newer_field": "keep"}, peer_id=peer)
           changed = await host.patch_config(name, {"left": "4"}, peer_id=peer)
-          assert changed.config == {"left": 4, "newer_field": "keep"}
+          assert changed.config == {"left": 4, "right": 0, "newer_field": "keep"}
           await asyncio.gather(
             host.patch_config(name, {"left": "1"}, peer_id=peer),
             other.patch_config(name, {"right": 2}, peer_id=peer),
@@ -246,11 +255,17 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
           assert result.config == {"left": 3, "right": 0}
           with pytest.raises(pydantic.ValidationError):
             await host.patch_config(name, {"left": "invalid"}, peer_id=peer)
-          assert Candidate.get_config() == Config(left=3)
           assert (await host.get(name)).config == result.config
           with pytest.raises(extension_main.ExtensionRestartRequiredError):
             await host.patch_config(name, {}, peer_id=uuid.uuid4())
-          await host.disable(name, peer_id=peer)
+          async with asyncio.TaskGroup() as tasks:
+            reading = tasks.create_task(client.get(probe, params={"hold": True}))
+            await asyncio.wait_for(entered.wait(), 5)
+            tasks.create_task(host.disable(name, peer_id=peer))
+            await asyncio.sleep(0)
+            assert (await client.get(probe)).status_code == 503
+            resume.set()
+          assert reading.result().json() == result.config
           assert announcements == [inbound, None]
 
           # An identical inbound already owned by the Core is not ours to withdraw.
