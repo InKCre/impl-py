@@ -13,7 +13,13 @@ from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization import RuminationConfig, RuminationRequest
 from inkcre_core.schemas.peer import PeerRef
 
-from ._shared import AutomaticBehavior, Neighborhood, context_part
+from ._shared import (
+  AutomaticBehavior,
+  Neighborhood,
+  context_part,
+  material_ids,
+  merge_seed_categories,
+)
 from .contracts import (
   ORGANIZATION_ERRORS,
   OrganizationDelegationError,
@@ -45,6 +51,12 @@ class RuminationBehaviorResolver(
   )
 
   label = "organization behavior: rumination"
+
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...]:
+    return merge_seed_categories(
+      limit, await material_ids(limit), await material_ids(1, random=True)
+    )
 
   @classmethod
   async def ruminate(

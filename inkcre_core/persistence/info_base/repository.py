@@ -1988,7 +1988,11 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
 
   async def recent(
-    self, limit: int, *, contents: typing.Collection[str] = ()
+    self,
+    limit: int,
+    *,
+    contents: typing.Collection[str] = (),
+    exclude_resolvers: typing.Collection[str] = (),
   ) -> tuple[RelationModel, ...]:
     statement = (
       sqlmodel.select(RelationModel)
@@ -1997,4 +2001,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     if contents:
       statement = statement.where(in_text(RELATION_CONTENT, contents))
+    if exclude_resolvers:
+      excluded = sa.select(BLOCK_ID).where(in_text(BLOCK_RESOLVER, exclude_resolvers))
+      statement = statement.where(FROM_BLOCK.not_in(excluded), TO_BLOCK.not_in(excluded))
     return await self._rows(statement)

@@ -4,7 +4,6 @@ from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.organization_behavior import RelationWriteResult
 
 from ._shared import Exploration, exploration_config, record_predecessor
-from .supersession import recent_edit_endpoints
 
 REFINES_RELATION = "refines"
 REFINEMENT_BEHAVIOR = "core.organization.behavior.refinement.v1"
@@ -44,5 +43,3 @@ class RefinementBehaviorResolver(
       f"Cannot refine: an existing refines path runs from predecessor "
       f"{predecessor_block_id} to refinement {refinement_block_id}",
     )
-
-  _signals = staticmethod(recent_edit_endpoints)

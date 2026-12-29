@@ -27,10 +27,6 @@ SUPERSESSION_CONFIG_KEY = "core.organization.supersession"
 SUPERSESSION_CONFIG_SCHEMA = "core.organization.supersession.config.v1"
 
 
-async def recent_edit_endpoints(limit: int) -> tuple[BlockID, ...]:
-  return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))
-
-
 class SupersessionBehaviorResolver(
   Exploration,
   rso_type=SUPERSESSION_BEHAVIOR,
@@ -102,4 +98,6 @@ class SupersessionBehaviorResolver(
       cycle_detected=cycle_detected,
     )
 
-  _signals = staticmethod(recent_edit_endpoints)
+  @staticmethod
+  async def _signals(limit: int) -> tuple[BlockID, ...]:
+    return await recent_relation_endpoint_ids(limit, contents=(EDITED_RELATION,))

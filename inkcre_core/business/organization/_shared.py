@@ -139,14 +139,10 @@ async def candidate_seed_ids(
     )
 
 
-async def _block_ids(limit: int, *, random: bool) -> tuple[BlockID, ...]:
-  if limit <= 0:
-    return ()
+async def material_ids(limit: int, *, random: bool = False) -> tuple[BlockID, ...]:
   async with graph_uow() as uow:
     return await uow.blocks.select_ids(
-      limit,
-      exclude_resolvers=tuple(behavior_resolvers()),
-      random_order=random,
+      limit, exclude_resolvers=tuple(behavior_resolvers()), random_order=random
     )
 
 
@@ -158,7 +154,9 @@ async def recent_relation_endpoint_ids(
   if limit <= 0:
     return ()
   async with graph_uow() as uow:
-    relations = await uow.relations.recent(limit, contents=contents)
+    relations = await uow.relations.recent(
+      limit, contents=contents, exclude_resolvers=tuple(behavior_resolvers())
+    )
   return tuple(
     dict.fromkeys(
       endpoint
@@ -175,35 +173,6 @@ def merge_seed_categories(
   """Reserve one position per non-empty category, then fill in priority order."""
   first = (next(iter(group)) for group in categories if group)
   return tuple(dict.fromkeys(chain(first, *categories)))[:max_seeds]
-
-
-async def select_seeds(
-  behavior: ResolverType,
-  limit: int,
-  logger: DiagnosticLogger,
-  signals: typing.Callable[[int], typing.Awaitable[tuple[BlockID, ...] | None]]
-  | None = None,
-) -> tuple[BlockID, ...]:
-  candidates = await candidate_seed_ids(behavior, limit)
-  priority = await signals(limit) if signals else None
-  recent = await _block_ids(limit, random=False)
-  middle = (
-    merge_seed_categories(limit, priority, recent) if priority is not None else recent
-  )
-  random = await _block_ids(limit, random=True)
-  seeds = merge_seed_categories(limit, candidates, middle, random)
-  logger.info(
-    "organization.seeds.selected",
-    extra={
-      "behavior": behavior,
-      "max_seeds": limit,
-      "candidate_count": len(candidates),
-      "strong_count" if priority is not None else "recent_count": len(middle),
-      "random_count": len(random),
-      "seed_block_ids": seeds,
-    },
-  )
-  return seeds
 
 
 def exploration_config(key: str, schema_id: str) -> DeploymentConfig[BehaviorAgentConfig]:
@@ -358,8 +327,8 @@ class AutomaticBehavior(BehaviorResolver, rso_type=None):
   agent_config: DeploymentConfig[BehaviorAgentConfig] | DeploymentConfig[RuminationConfig]
 
   @staticmethod
-  async def _signals(limit: int) -> tuple[BlockID, ...] | None:
-    return None
+  async def _signals(limit: int) -> tuple[BlockID, ...]:
+    return await material_ids(limit)
 
   @classmethod
   @abstractmethod
@@ -395,7 +364,20 @@ class AutomaticBehavior(BehaviorResolver, rso_type=None):
   @classmethod
   async def run_automatic(cls, max_seeds: int) -> None:
     logger = DiagnosticLogger(f"inkcre.{cls.__module__}")
-    for seed in await select_seeds(cls.__rsotype__, max_seeds, logger, cls._signals):
+    candidates = await candidate_seed_ids(cls.__rsotype__, max_seeds)
+    signals = await cls._signals(max_seeds)
+    seeds = merge_seed_categories(max_seeds, candidates, signals)
+    logger.info(
+      "organization.seeds.selected",
+      extra={
+        "behavior": cls.__rsotype__,
+        "max_seeds": max_seeds,
+        "candidate_count": len(candidates),
+        "signal_count": len(signals),
+        "seed_block_ids": seeds,
+      },
+    )
+    for seed in seeds:
       log = logger.info
       try:
         if await cls._consider(seed):

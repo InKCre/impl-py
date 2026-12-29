@@ -1,10 +1,13 @@
 """Real PostgreSQL journey across exact Organization graph effects."""
 
 import asyncio
+import json
 
 import pytest
 from sqlalchemy.exc import MultipleResultsFound
 
+from inkcre_core.business.ai import AIManager
+from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.info_base.services import RelationService
@@ -23,14 +26,18 @@ from inkcre_core.business.organization import (
   SynthesisBehaviorResolver,
   register_core_organization_behaviors,
 )
+from inkcre_core.schemas.ai import AssistantMessage
 from tests.database import (
   TestSession,
   delete_blocks,
+  isolated_config,
   seed_block_ids,
   seed_incomplete_relation,
   seed_relation,
 )
 
+
+from .media import TEXT_CHAT
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_graph")]
 
@@ -265,3 +272,34 @@ async def test_synthesis_rolls_back_block_and_basis_on_write_failure(monkeypatch
     assert await uow.blocks.matching_content("core.text.v1", marker) == ()
     assert await uow.relations.get_outgoing_many(ids) == ()
     assert len(await uow.blocks.get_many(ids)) == 2
+
+
+async def test_automatic_judgments_start_from_their_own_material(monkeypatch, create_agent):
+  register_core_resolvers()
+  register_core_organization_behaviors()
+  agent, _ = create_agent((), 1, (TEXT_CHAT,))
+  seen = []
+
+  async def chat(_cls, model, messages, tools, tool_choice):
+    seen.append(json.loads(messages[-1].content[0].text)["seed_block"]["id"])
+    return AssistantMessage(content="No change")
+
+  monkeypatch.setattr(AIManager, "chat", classmethod(chat))
+
+  with TestSession.begin() as db:
+    old, new, more, marked = seed_block_ids(("old", "new", "detail", "proposal"), db)
+    seed_relation(old, new, "edited", db)
+  await SupersessionBehaviorResolver.record_candidate(marked)
+  for owner, expected in (
+    (SupersessionBehaviorResolver, [old, new, marked]),
+    (SynthesisBehaviorResolver, [old, new]),
+    (RefinementBehaviorResolver, [old, new, more, marked]),
+  ):
+    seen.clear()
+    setting = owner.agent_config
+    with isolated_config(setting.key):
+      await DeploymentConfigService.replace(
+        setting.key, setting.schema_id, {"agent": agent}
+      )
+      await owner.run_automatic(10)
+      assert sorted(seen) == sorted(expected)
