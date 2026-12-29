@@ -84,7 +84,7 @@ def observe_database_bytes(attributes: dict[str, str | int]) -> Generator[None, 
     yield
   finally:
     _READINGS.reset(token)
-    reading.export(attributes)
+    record_safely(reading.export, attributes)
 
 
 @contextmanager

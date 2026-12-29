@@ -30,6 +30,7 @@ from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.libs.obsrv.telemetry import record_safely
 from inkcre_core.business.graph_retrieval.navigation import (
   FoundPath,
   Neighborhood,
@@ -500,7 +501,7 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   try:
     request = arguments.feature_query()
   except pydantic.ValidationError as error:
-    validation_reason(error)
+    record_safely(validation_reason, error)
     return _tool_error("invalid_arguments", str(error))
 
   payload: dict[str, object]
@@ -536,7 +537,7 @@ async def _run_program(request: RetrievalProgramRequest) -> CallToolResult:
   try:
     result = await run_retrieval_program(request)
   except pydantic.ValidationError as error:
-    validation_reason(error)
+    record_safely(validation_reason, error)
     return _invalid_program(error)
   except ProgramError as error:
     return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
@@ -565,7 +566,7 @@ class _SinkMCPServer(MCPServer):
           (ctx.request_context.params or {}).get("arguments") or {}
         )
       except pydantic.ValidationError as error:
-        validation_reason(error)
+        record_safely(validation_reason, error)
         return invalid(error)
       return await run(request)
 
@@ -613,10 +614,10 @@ class _SinkMCPServer(MCPServer):
       "inkcre.tool.id": tool_id,
     }
     with observe("mcp.tool", attrs) as observation:
-      summary = ToolSummary(tool_id, arguments, attrs)
+      summary = record_safely(ToolSummary, tool_id, arguments, attrs)
       result = await super().call_tool(name, arguments, context)
-      if isinstance(result, CallToolResult):
-        summary.record(result, observation)
+      if summary is not None and isinstance(result, CallToolResult):
+        record_safely(summary.record, result, observation)
       return result
 
   @typing.override
@@ -692,7 +693,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           password=request.password if isinstance(request, ExtensionAction) else None,
         )
       except ExtensionProgramError as error:
-        extension_reason(error.reason)
+        record_safely(extension_reason, error.reason)
         return _tool_result(error.diagnostic(), is_error=True)
       except ProgramError as error:
         return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
@@ -1160,7 +1161,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
           reason="job_schema",
         )
       except pydantic.ValidationError as error:
-        validation_reason(error)
+        record_safely(validation_reason, error)
         return _tool_error("invalid_continuation", "The recorded continuation is invalid")
       await JobManager.notify_worker()
       return _tool_result({"job": job_view(job)})

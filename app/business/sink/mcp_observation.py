@@ -5,7 +5,6 @@ from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
 
 from mcp.server.mcpserver.exceptions import (
   ResourceNotFoundError,
@@ -17,7 +16,7 @@ from pydantic import ValidationError
 
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.libs.obsrv.database_traffic import observe_database_bytes
-from inkcre_core.libs.obsrv.telemetry import Operation, operation
+from inkcre_core.libs.obsrv.telemetry import Operation, operation, record_safely
 
 from .contracts import QueryArguments
 
@@ -122,7 +121,7 @@ def _query_method(arguments: dict) -> str:
   return "text"
 
 
-def _code(error: Any) -> str:
+def _code(error: object) -> str:
   value = error.get("code", error.get("kind")) if isinstance(error, dict) else None
   return value if isinstance(value, str) and value in _CODES else "other"
 
@@ -317,7 +316,7 @@ def observe(name: str, attrs: Attributes) -> Generator[Operation, None, None]:
         and isinstance(exc.__cause__, ValidationError)
       ):
         _failure(attrs, "validation", "invalid_arguments")
-        validation_reason(exc.__cause__)
+        record_safely(validation_reason, exc.__cause__)
       else:
         stage = "resource" if name == "mcp.resource" else "execution"
         cause = exc.__cause__ or exc

@@ -90,7 +90,12 @@ async def test_actions_are_atomic(monkeypatch, empty_graph):
     assert "nested too deeply" in failed["message"]
     assert await mcp.query("notes_texts({})") == []
 
-    await mcp.action(add(mark))
+    # Losing diagnostics after commit must not tell the caller to retry a saved action.
+    with monkeypatch.context() as patch:
+      patch.setattr(
+        "app.business.sink.mcp_observation.ToolSummary.record", Mock(side_effect=OSError)
+      )
+      await mcp.action(add(mark))
     assert await mcp.query("notes_texts({})") == [mark]
 
     # A held lock ends as a retryable error, and the retry then succeeds.
