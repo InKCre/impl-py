@@ -15,7 +15,10 @@ def block_predicates(filters: BlockQueryFilters | None) -> list:
   return conditions
 
 
-def safe_jsonb(value) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
+def safe_jsonb(
+  value: sqlalchemy.SQLColumnExpression[str | None] | str,
+) -> sqlalchemy.ColumnElement[dict[str, object] | None]:
+  """Ignore non-JSON content when scanning mixed resolvers or relation types."""
   return sqlalchemy.case(
     (sqlalchemy.func.pg_input_is_valid(value, "jsonb"), sqlalchemy.cast(value, JSONB))
   )

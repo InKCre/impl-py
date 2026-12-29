@@ -1,11 +1,10 @@
 import datetime
-from typing import Any
 
 import sqlalchemy
 from sqlalchemy.dialects.postgresql import JSONB, insert
 import sqlmodel
 
-from inkcre_core.persistence.repository import Repository, publish_by_id
+from inkcre_core.persistence.repository import Repository, publish_by_id, seek_page
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import PeerModel, PeerRef
@@ -73,19 +72,16 @@ class PeerRepository(Repository):
     peer_id: PeerRef | None = None,
     limit: int | None = None,
     cursor: PeerRef | None = None,
-  ) -> tuple[list[dict[str, Any]], PeerRef | None]:
+  ) -> tuple[list[dict[str, object]], PeerRef | None]:
     statement = sqlmodel.select(
       PeerModel,
       sqlalchemy.func.coalesce(
         PeerModel.lease_expires_at > sqlalchemy.func.statement_timestamp(), False
       ),
-    ).order_by(sqlmodel.col(PeerModel.id))
+    )
     if peer_id is not None:
       statement = statement.where(PeerModel.id == peer_id)
-    if cursor is not None:
-      statement = statement.where(PeerModel.id > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
+    statement = seek_page(statement, sqlmodel.col(PeerModel.id), cursor, limit)
     rows = list((await self._session.execute(statement)).all())
     rows, next_cursor = keyset_page(rows, limit, lambda item: item[0].id)
     return [

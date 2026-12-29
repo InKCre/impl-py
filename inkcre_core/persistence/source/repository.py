@@ -83,7 +83,7 @@ class SourceRepository(Repository):
         SourceTypesModel.id,
         sqlmodel.func.substr(SourceTypesModel.description, 1, 512).label("description"),
       ),
-      SourceTypesModel.id,
+      sqlmodel.col(SourceTypesModel.id),
       limit=limit,
       after=after,
     )

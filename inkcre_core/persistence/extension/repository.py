@@ -5,7 +5,8 @@ import sqlalchemy
 from sqlalchemy.dialects import postgresql
 import sqlmodel
 
-from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.repository import Repository, seek_page
+from inkcre_core.utils.pagination import keyset_page
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
@@ -34,17 +35,12 @@ class ExtensionRepository(Repository):
       key,
       sqlmodel.col(ExtensionModel.nickname),
       sqlmodel.col(ExtensionModel.installations)[str(peer_id)],
-    ).order_by(key)
+    )
     if name is not None:
       statement = statement.where(key == name)
-    if cursor is not None:
-      statement = statement.where(key > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
-    rows = (await self._session.execute(statement)).tuples().all()
-    if limit is None or len(rows) <= limit:
-      return rows, None
-    return rows[:limit], rows[limit - 1][0]
+    statement = seek_page(statement, key, cursor, limit)
+    rows = list((await self._session.execute(statement)).tuples())
+    return keyset_page(rows, limit, lambda row: row[0])
 
   async def get(self, name: str, *, lock: bool = False) -> ExtensionModel | None:
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)

@@ -13,7 +13,7 @@ from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.persistence.info_base.filters import block_predicates
+from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
 from inkcre_core.schemas.lexical_retrieval import (
   BlockLexicalRecordModel,
   LexicalProjection,
@@ -117,9 +117,7 @@ class LexicalRepository(Repository):
       ).cte("items")
     owner = aliased(BlockModel, name="owner")
     edge = col(RelationModel.content)
-    fields = sqlalchemy.case(
-      (sqlalchemy.func.pg_input_is_valid(edge, "jsonb"), sqlalchemy.cast(edge, JSONB))
-    )
+    fields = safe_jsonb(edge)
     # The common relation points from a readable representation to the original.
     preferences = [(edge == "core.representation.original", 1)]
     for resolver, parts in rules.items():

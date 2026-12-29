@@ -40,8 +40,10 @@ from inkcre_core.schemas.info_base.relation import (
 from inkcre_core.schemas.info_base.storage import StorageBlobModel, StorageID, StorageModel
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.persistence.discovery import metadata_page
+from inkcre_core.utils.sql import find_by_json_field
 from inkcre_core.persistence.info_base.aggregation import aggregate_relations
 from inkcre_core.persistence.info_base.graph import (
+  BLOCK_CONTENT,
   BLOCK_ID,
   BLOCK_RESOLVER,
   BLOCK_STORAGE,
@@ -135,8 +137,7 @@ def _publication_changes(current, previous):
   )
 
 
-def _block_json() -> sa.ColumnElement[dict[str, object] | None]:
-  return safe_jsonb(sqlmodel.col(BlockModel.content))
+_BLOCK_JSON = safe_jsonb(BLOCK_CONTENT)
 
 
 def _is_file_content(content):
@@ -157,7 +158,7 @@ def _inline_json_text(resolvers: typing.Collection[str], field: str):
         in_text(BLOCK_RESOLVER, resolvers),
         BLOCK_STORAGE.is_(None),
       ),
-      _block_json()[field].astext,
+      _BLOCK_JSON[field].astext,
     )
   )
 
@@ -167,8 +168,8 @@ def _sha256_text(value, encoding: typing.Literal["hex", "base64"] = "hex"):
 
 
 def _publication_block_digests(block_ids, projected_resolvers, ignored_content_keys):
-  content = sqlmodel.col(BlockModel.content)
-  json_content = safe_jsonb(content)
+  content = BLOCK_CONTENT
+  json_content = _BLOCK_JSON
   projected = sa.case(
     (
       sa.and_(
@@ -341,8 +342,11 @@ def _publication_member_projection(  # noqa: PLR0913
 def _matches_content(
   resolver: ResolverType, content: str | typing.Collection[str]
 ) -> sa.ColumnElement[bool]:
-  column = sqlmodel.col(BlockModel.content)
-  match = column == content if isinstance(content, str) else in_text(column, content)
+  match = (
+    BLOCK_CONTENT == content
+    if isinstance(content, str)
+    else in_text(BLOCK_CONTENT, content)
+  )
   return (BLOCK_RESOLVER == resolver) & match
 
 
@@ -521,7 +525,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     return await metadata_page(
       self._session,
       _BLOCK_METADATA.where(*block_predicates(filters)),
-      BlockModel.id,
+      BLOCK_ID,
       limit=limit,
       after=after,
     )
@@ -558,7 +562,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
   async def get_by_file_origin(
     self, origin: str, *, lock: bool = False
   ) -> tuple[BlockModel, ...]:
-    content = _block_json()
+    content = _BLOCK_JSON
     statement = sqlmodel.select(BlockModel).where(
       _is_file_content(content),
       sa.func.jsonb_extract_path_text(content, "file_metadata", "origin") == origin,
@@ -702,11 +706,9 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     block_ids: typing.Collection[BlockID] | None = None,
     lock: bool = False,
   ) -> tuple[BlockModel, ...]:
-    from inkcre_core.utils.sql import find_by_json_field
-
     statement = sqlmodel.select(BlockModel).where(
       BLOCK_RESOLVER == resolver,
-      find_by_json_field(BlockModel.content, field, value),
+      find_by_json_field(BLOCK_CONTENT, field, value),
     )
     if block_ids is not None:
       statement = statement.where(in_ids(BLOCK_ID, block_ids))
@@ -816,7 +818,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     if statement is None:
       return ()
     query = statement.with_only_columns(
-      sa.type_coerce(BLOCK_ID, sa.Integer), BLOCK_RESOLVER, sqlmodel.col(BlockModel.content)
+      sa.type_coerce(BLOCK_ID, sa.Integer), BLOCK_RESOLVER, BLOCK_CONTENT
     )
     return (await self._session.execute(query)).tuples().all()
 
@@ -842,9 +844,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     if not ids:
       return {}
     query = self._with_outgoing(content_prefix).where(in_ids(BLOCK_ID, ids))
-    rows = query.with_only_columns(
-      BLOCK_ID, sqlmodel.col(BlockModel.content), RELATION_CONTENT, TO_BLOCK
-    )
+    rows = query.with_only_columns(BLOCK_ID, BLOCK_CONTENT, RELATION_CONTENT, TO_BLOCK)
     found: dict[int, tuple[str, dict[str, list[int]]]] = {}
     for key, text, label, target in await self._session.execute(rows):
       _, links = found.setdefault(key, (text, {}))
@@ -1262,7 +1262,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       resolver, digests = exclude_revisions
       known = sa.select(sa.func.unnest(text_array(digests)))
       # A missing endpoint or a changed resolver still needs the caller's attention.
-      revision = _sha256_text(sqlmodel.col(BlockModel.content), "base64")
+      revision = _sha256_text(BLOCK_CONTENT, "base64")
       statement = statement.where(
         ((BLOCK_RESOLVER == resolver) & revision.in_(known)).is_not(True)
       )

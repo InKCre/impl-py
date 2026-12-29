@@ -39,6 +39,19 @@ def in_text(
   return column.in_(sa.select(sa.func.unnest(values))).is_(True)
 
 
+def seek_page[Row: tuple, Key](
+  statement: Select[Row],
+  key: sa.SQLColumnExpression[Key | None],
+  cursor: Key | None,
+  limit: int | None,
+) -> Select[Row]:
+  """Seek by an ascending unique key, fetching one extra row for the next cursor."""
+  statement = statement.order_by(key)
+  if cursor is not None:
+    statement = statement.where(key > cursor)
+  return statement.limit(limit + 1) if limit is not None else statement
+
+
 def locked_rows[T: tuple](statement: Select[T], *, skip_locked: bool = False) -> Select[T]:
   """Refresh earlier reads from the rows actually locked, after the session's autoflush."""
   return statement.with_for_update(skip_locked=skip_locked).execution_options(
@@ -98,13 +111,7 @@ class Repository:
     limit: int | None,
     cursor: Key | None,
   ) -> tuple[list[Row], Key | None]:
-    """Seek by one unique key. The extra row signals that another page exists."""
-    column = sqlmodel.col(key(model))
-    statement = sqlmodel.select(model).order_by(column)
-    if cursor is not None:
-      statement = statement.where(column > cursor)
-    if limit is not None:
-      statement = statement.limit(limit + 1)
+    statement = seek_page(sqlmodel.select(model), sqlmodel.col(key(model)), cursor, limit)
     rows = list(await self._session.scalars(statement))
     return keyset_page(rows, limit, key)
 

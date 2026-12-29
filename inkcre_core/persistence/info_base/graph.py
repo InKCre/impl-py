@@ -16,6 +16,7 @@ from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import POSTGRES_INT_MAX, POSTGRES_INT_MIN
 
 BLOCK_ID = col(BlockModel.id)
+BLOCK_CONTENT = col(BlockModel.content)
 BLOCK_RESOLVER = col(BlockModel.resolver)
 BLOCK_STORAGE = col(BlockModel.storage)
 RELATION_ID = col(RelationModel.id)

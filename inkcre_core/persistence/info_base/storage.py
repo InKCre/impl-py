@@ -29,7 +29,7 @@ class StorageRepository(Repository):
         sqlmodel.func.substr(StorageTypesModel.description, 1, 512).label("description"),
         StorageTypesModel.writable,
       ),
-      StorageTypesModel.id,
+      sqlmodel.col(StorageTypesModel.id),
       limit=limit,
       after=after,
     )
@@ -42,7 +42,7 @@ class StorageRepository(Repository):
         StorageModel.type,
         sqlmodel.func.substr(StorageModel.nickname, 1, 160).label("nickname"),
       ),
-      StorageModel.id,
+      sqlmodel.col(StorageModel.id),
       limit=limit,
       after=after,
     )
