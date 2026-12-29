@@ -5,7 +5,6 @@ import pytest
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from app.business.extension.config import (
   ExtensionRegistryDeploymentConfig,
-  normalize_registry_origin,
   resolve_extension_registry_origin,
 )
 from inkcre_core.business.peer import PeerManager
@@ -17,6 +16,9 @@ from app.settings import settings
   "value",
   [
     "ftp://registry.test",
+    "https://:8042",
+    "https://registry.test:abc",
+    "https://registry.test:65536",
     "https://user@registry.test",
     "https://registry.test/simple/",
     "https://registry.test?channel=preview",
@@ -24,8 +26,9 @@ from app.settings import settings
   ],
 )
 def test_registry_origin_rejects_non_origin_values(value: str):
-  with pytest.raises(ValueError, match="one HTTP\\(S\\) origin"):
-    normalize_registry_origin(value)
+  for model in (CorePeerConfig, ExtensionRegistryDeploymentConfig):
+    with pytest.raises(ValueError, match=r"one HTTP\(S\) origin"):
+      model(extension_registry_url=value)
 
 
 _DEPLOYED = ExtensionRegistryDeploymentConfig.model_validate(
@@ -37,7 +40,7 @@ _DEPLOYED = ExtensionRegistryDeploymentConfig.model_validate(
   ("peer", "deployment", "expected", "deployment_reads"),
   [
     ("https://peer.test/", _DEPLOYED, "https://peer.test", 0),
-    (None, _DEPLOYED, "https://deployment.test", 1),
+    ("  ", _DEPLOYED, "https://deployment.test", 1),
     (None, None, "https://process.test", 1),
   ],
 )
@@ -58,4 +61,4 @@ async def test_registry_precedence(
 
 def test_deployment_registry_rejects_unknown_fields():
   with pytest.raises(ValueError):
-    ExtensionRegistryDeploymentConfig.model_validate({"unexpected": True})
+    ExtensionRegistryDeploymentConfig.model_validate({"registry_url": "https://typo.test"})

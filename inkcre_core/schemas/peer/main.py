@@ -1,4 +1,5 @@
 import datetime
+import re
 import typing
 from urllib.parse import SplitResult, urlsplit
 import uuid
@@ -47,11 +48,15 @@ def normalize_capability_snapshot(
 
 def is_peer_http_url(parts: SplitResult) -> bool:
   """Peer URLs admit neither user info nor fragments. Inbound routes may use a query."""
+  # urlsplit only validates the port when it is accessed.
+  try:
+    _ = parts.port
+  except ValueError:
+    return False
   return (
     parts.scheme in {"http", "https"}
-    and bool(parts.netloc)
-    and parts.username is None
-    and parts.password is None
+    and bool(parts.hostname)
+    and not re.search(r"[\s\\@]", parts.netloc)
     and not parts.fragment
   )
 
@@ -63,11 +68,18 @@ def normalize_registry_origin(value: str, *, label: str = "Extension Registry UR
   return parts.geturl().removesuffix("/")
 
 
+def _registry_override(value: str | None) -> str | None:
+  return normalize_registry_origin(value) if value and value.strip() else None
+
+
+RegistryOverride = typing.Annotated[str | None, pydantic.AfterValidator(_registry_override)]
+
+
 class CorePeerConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """impl-py-owned values stored in this Peer row's config object."""
 
   http_public_base_url: str | None = pydantic.Field(default=None, title="Public HTTP URL")
-  extension_registry_url: str | None = pydantic.Field(
+  extension_registry_url: RegistryOverride = pydantic.Field(
     default=None, title="Extension Registry URL"
   )
 
@@ -83,13 +95,6 @@ class CorePeerConfig(pydantic.BaseModel, extra="forbid", frozen=True):
         "credentials, query, or fragment"
       )
     return parts.geturl().rstrip("/")
-
-  @pydantic.field_validator("extension_registry_url")
-  @classmethod
-  def valid_extension_registry_origin(cls, value: str | None) -> str | None:
-    if value is None or not value.strip():
-      return None
-    return normalize_registry_origin(value, label="extension_registry_url")
 
 
 class PeerModel(sqlmodel.SQLModel, table=True):
