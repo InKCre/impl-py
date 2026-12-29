@@ -3,7 +3,7 @@ from contextlib import suppress
 from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
 from app.schemas.info_base.block import BlockModel
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from . import graph
 from .graph import MemoNotFoundError as MemoNotFoundError
@@ -18,7 +18,7 @@ from .schema import (
 )
 
 
-logger = get_logger()
+logger = DiagnosticLogger()
 
 
 async def _solve_memo(block: BlockModel, page: graph.MemoRead | None = None) -> SolvedMemo:

@@ -24,7 +24,7 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginEr
 from imapclient.imapclient import SocketTimeout
 
 from inkcre_core.utils.threads import finish_in_thread
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .schema import (
   BodyFact,
@@ -52,7 +52,7 @@ _MESSAGE_ID = re.compile(r"<\s*([^<>\s]+)\s*>")
 _SPECIAL_USES = frozenset({"\\Sent", "\\Drafts", "\\Junk", "\\Trash", "\\Archive"})
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 class MailAdapterError(RuntimeError):

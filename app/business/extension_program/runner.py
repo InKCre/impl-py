@@ -5,7 +5,6 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import json
-import logging
 import re
 from typing import NoReturn
 
@@ -31,6 +30,7 @@ from inkcre_core.business.python_program import (
   script_bytes,
 )
 from inkcre_core.libs.obsrv.database_traffic import database_function
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
@@ -38,7 +38,7 @@ from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
 from .core import CORE_IDENTITY, CORE_PROGRAM
 from .stubs import extension_stub
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 SCRIPT_NAME = "extension.py"
 LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
 MAX_OUTPUT_DEPTH = 64  # MCP serialization fails on deeper values, after the commit.

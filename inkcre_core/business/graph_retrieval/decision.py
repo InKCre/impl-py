@@ -1,11 +1,11 @@
 import json
-import logging
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.deployment_config import DeploymentConfig
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.ai import (
   FunctionTool,
   NamedToolChoice,
@@ -29,7 +29,7 @@ class RetrievalConfig(RetrievalContract):
     return value
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 RETRIEVAL_CONFIG_SCHEMA = "core.retrieval.v1"
 
 _CONFIG = DeploymentConfig(

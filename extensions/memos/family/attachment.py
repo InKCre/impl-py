@@ -9,7 +9,7 @@ from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.business.info_base.storage.external import ExternalWritableStorage
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .graph import (
   ATTACHMENT_FILE_ORIGIN,
@@ -26,7 +26,7 @@ from .schema import CanonicalAttachment, SolvedAttachment
 
 
 DATABASE_BINARY_STORAGE_ID = -4
-logger = get_logger()
+logger = DiagnosticLogger()
 
 
 class AttachmentNotFoundError(LookupError):

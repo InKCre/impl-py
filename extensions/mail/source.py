@@ -15,7 +15,7 @@ from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.job import JobModel
 from app.schemas.info_base import row_id
 from app.schemas.source import SourceModel
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from . import Extension
 from .adapter import access_binding, create_mail_adapter
@@ -35,7 +35,7 @@ from .schema import (
 )
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 class MailSourceBindingError(RuntimeError):

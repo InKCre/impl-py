@@ -1,5 +1,3 @@
-import logging
-
 from pydantic import Field
 from sqlalchemy.exc import ProgrammingError
 
@@ -12,6 +10,7 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.feature_retrieval import feature_read_uow
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.info_base.main import Vector
@@ -31,7 +30,7 @@ from inkcre_core.schemas.retrieval import (
 from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 async def read_label(block: BlockModel) -> str | None:

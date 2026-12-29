@@ -1,11 +1,11 @@
 from collections.abc import Awaitable, Callable
-import logging
 from typing import Literal
 
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.services import get_entity_records
 from inkcre_core.business.retrieval import split_ref
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .decision import (
   DecisionCandidate,
@@ -16,7 +16,7 @@ from .decision import (
 )
 from .propagation import Edge, EdgeBatch, WeightedEdges
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 type DecisionStatus = Literal["rules", "model", "rules_fallback"]
 
 

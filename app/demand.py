@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Callable
 from contextvars import ContextVar
-import logging
 import time
 
 from sqlalchemy import event
@@ -16,10 +15,11 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.libs.obsrv.log_record import logging_scope
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.changes import Work, watch_changes
 
 
-_LOG = logging.getLogger(__name__)
+_LOG = DiagnosticLogger(__name__)
 _SCANNING = ContextVar("scheduler_scan", default=False)
 _RECOVERY = 20 * 60
 _OPERATIONS: dict[Work, str] = {

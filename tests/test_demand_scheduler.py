@@ -2,7 +2,7 @@
 
 import asyncio
 import datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy
@@ -160,7 +160,7 @@ async def test_job_created_in_graph_wakes_worker_only_after_outer_commit(empty_g
     assert reasons == ["jobs"]
 
 
-async def test_wakeup_during_scan_and_failure_retry(monkeypatch):
+async def test_wakeup_during_scan_and_failure_retry(monkeypatch, caplog):
   now = 0.0
   runtime = DemandScheduler(
     settings.model_copy(
@@ -175,6 +175,8 @@ async def test_wakeup_during_scan_and_failure_retry(monkeypatch):
   lexical = AsyncMock()
   monkeypatch.setattr(PeerManager, "maintain_on_demand", peer)
   monkeypatch.setattr("app.demand.maintain_index", lexical)
+  # A broken log destination cannot cancel the retry after a failed scan.
+  monkeypatch.setattr(caplog.handler, "emit", Mock(side_effect=OSError))
   cron = AsyncMock(side_effect=[RuntimeError("unavailable"), None])
   monkeypatch.setattr(CronManager, "check_and_plan", cron)
 

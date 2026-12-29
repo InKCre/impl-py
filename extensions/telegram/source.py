@@ -15,7 +15,7 @@ from app.persistence.source.uow import SourceUnitOfWork, source_uow
 from app.schemas.info_base import BlockForm, row_id
 from app.schemas.job import JobModel
 from app.schemas.source import SourceModel
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .resolver import SOURCE_RELATION, TelegramMessageResolver
 from .schema import (
@@ -27,7 +27,7 @@ from .schema import (
 )
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 MAX_DIAGNOSTICS = 50
 UPDATE_RECEIPT_LIFETIME = 48 * 60 * 60
 

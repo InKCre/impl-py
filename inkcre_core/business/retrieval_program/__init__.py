@@ -3,7 +3,6 @@
 import ast
 import asyncio
 from importlib.resources import files
-import logging
 import re
 from uuid import UUID, uuid4
 import zlib
@@ -28,6 +27,7 @@ from inkcre_core.business.python_program import (
   feed,
   script_bytes,
 )
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
@@ -41,7 +41,7 @@ from inkcre_core.schemas.retrieval_program import (
 
 from .host import MAX_RESULTS, RetrievalHost
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
 FINALIZER = "inkcre_finish__"
