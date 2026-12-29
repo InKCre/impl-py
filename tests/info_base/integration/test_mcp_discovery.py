@@ -11,6 +11,7 @@ import pydantic
 import pytest
 import sqlalchemy
 import sqlalchemy.event
+import sqlmodel
 
 from app.business.sink.mcp import MCPSink
 from app.business.sink.projection import encode_selector
@@ -26,7 +27,7 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.storage import StorageModel, StorageTypesModel
 from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.source import SourceTypesModel
-from tests.mcp_support import mcp_database
+from tests.mcp_support import call_tool, discover, mcp_database, scan_pages
 
 pytestmark = pytest.mark.database
 
@@ -51,10 +52,11 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
     async with Client(server, mode="legacy") as client:
 
       async def call(tool, **arguments):
-        response = await client.call_tool(tool, arguments)
-        assert not response.is_error, response
-        data = response.structured_content
-        assert data is not None and secret not in json.dumps(data)
+        before = len(statements)
+        data = await call_tool(client, tool, **arguments)
+        if arguments.get("collection") == "resolvers":
+          assert len(statements) == before
+        assert secret not in json.dumps(data)
         return data
 
       collections = ("resolvers", "source_types", "storage_types", "storages")
@@ -90,67 +92,42 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
           raise AssertionError("Metadata must not collect")
 
       local_type = f"{LocalSource.__module__}.{LocalSource.__qualname__}"
-      with engine.begin() as connection:
-        connection.execute(
-          sqlalchemy.insert(StorageTypesModel),
+      retired = "missing.package.Storage"
+      private = {"default": secret}
+      with sqlmodel.Session(engine) as db, db.begin():
+        db.add_all(
           [
-            {
-              "id": "http",
-              "description": "HTTP bytes",
-              "config_schema": {"default": secret},
-            },
-            {
-              "id": "missing.package.Storage",
-              "description": "Retired" * 200,
-              "config_schema": {"default": secret},
-            },
-          ],
+            StorageTypesModel(id="http", description="HTTP bytes", config_schema=private),
+            StorageTypesModel(
+              id=retired, description="Retired" * 200, config_schema=private
+            ),
+            SourceTypesModel(id=local_type, description="Local", config_schema=private),
+            SourceTypesModel(id="retired.Source", description="Catalog only"),
+          ]
         )
-        connection.execute(
-          sqlalchemy.insert(StorageModel),
+        db.flush()
+        db.add_all(
           [
-            {"id": -4, "type": "http", "nickname": None, "config": {"pat": secret}},
-            {
-              "id": -1,
-              "type": "missing.package.Storage",
-              "nickname": "Archive" * 100,
-              "config": {"password": secret},
-            },
-            {"id": 10, "type": "http", "nickname": "Remote", "config": {}},
-          ],
+            StorageModel(id=-4, type="http", config={"pat": secret}),
+            StorageModel(
+              id=-1, type=retired, nickname="Archive" * 100, config={"password": secret}
+            ),
+            StorageModel(id=10, type="http", nickname="Remote", config={}),
+          ]
         )
-        connection.execute(
-          sqlalchemy.insert(SourceTypesModel),
-          [
-            {
-              "id": local_type,
-              "description": "Local",
-              "config_schema": {"default": secret},
-            },
-            {
-              "id": "retired.Source",
-              "description": "Catalog only",
-              "config_schema": {},
-            },
-          ],
-        )
-        connection.execute(
+        db.flush()
+        db.connection().execute(
           sqlalchemy.insert(BlockModel).values(created_at=None, updated_at=None),
           [
-            {
-              "id": 1,
-              "resolver": LocalText.__rsotype__,
-              "content": "Readable evidence",
-              "storage": None,
-            },
-            {
-              "id": 2,
-              "resolver": "legacy/unloaded",
-              "content": secret * 100000,
-              "storage": None,
-            },
-            {"id": 3, "resolver": "legacy/unloaded", "content": secret, "storage": -1},
-            {"id": 4, "resolver": "core.source.v1", "content": secret, "storage": None},
+            dict(
+              id=1,
+              resolver=LocalText.__rsotype__,
+              content="Readable evidence",
+              storage=None,
+            ),
+            dict(id=2, resolver="legacy/unloaded", content=secret * 100000, storage=None),
+            dict(id=3, resolver="legacy/unloaded", content=secret, storage=-1),
+            dict(id=4, resolver="core.source.v1", content=secret, storage=None),
           ],
         )
 
@@ -161,70 +138,46 @@ async def test_metadata_and_condition_pages_never_load_secrets_or_handlers(monke
         guard.setattr(ResolverManager, "get", forbidden)
         guard.setattr(StorageManager, "from_record", forbidden)
         guard.setattr(SourceManager, "get_source_ins", forbidden)
-        rows_by_collection, cursors = {}, {}
-        for collection in collections:
-          rows, cursor = [], None
-          statement_count = len(statements)
-          while True:
-            page = await call(
-              "meta_discover", collection=collection, limit=1, cursor=cursor
-            )
-            rows.extend(page["results"])
-            cursor = page["next_cursor"]
-            if cursor is None:
-              break
-            cursors.setdefault(collection, cursor)
-          if collection == "resolvers":
-            assert len(statements) == statement_count
-          rows_by_collection[collection] = rows
-        assert [row["id"] for row in rows_by_collection["storages"]] == [-4, -1, 10]
-        assert set(rows_by_collection["storages"][0]) == {"id", "type", "nickname"}
-        assert len(rows_by_collection["storages"][1]["nickname"]) == 160
-        assert len(rows_by_collection["storage_types"][1]["description"]) == 512
-        assert [row["id"] for row in rows_by_collection["resolvers"]] == sorted(
+        catalog, cursors = await discover(call)
+        assert [row["id"] for row in catalog["storages"]] == [-4, -1, 10]
+        assert set(catalog["storages"][0]) == {"id", "type", "nickname"}
+        assert len(catalog["storages"][1]["nickname"]) == 160
+        assert len(catalog["storage_types"][1]["description"]) == 512
+        assert [row["id"] for row in catalog["resolvers"]] == sorted(
           ResolverManager.RESOLVER_CLS
         )
-        assert "core.image.v1" in {row["id"] for row in rows_by_collection["resolvers"]}
-        assert "legacy/unloaded" not in {
-          row["id"] for row in rows_by_collection["resolvers"]
-        }
+        assert "core.image.v1" in {row["id"] for row in catalog["resolvers"]}
         assert {
-          row["id"]: row["registered_locally"] for row in rows_by_collection["source_types"]
+          row["id"]: row["registered_locally"] for row in catalog["source_types"]
         } == {local_type: True, "retired.Source": False}
         assert {
-          row["id"]: row["registered_locally"]
-          for row in rows_by_collection["storage_types"]
-        } == {"http": True, "missing.package.Storage": False}
+          row["id"]: row["registered_locally"] for row in catalog["storage_types"]
+        } == {"http": True, retired: False}
         filters = {"resolver": {"eq": "legacy/unloaded"}}
-        first = await call("query", filters=filters, limit=1)
-        second = await call("query", filters=filters, cursor=first["next_cursor"], limit=1)
-        assert [row["entity"] for row in first["results"] + second["results"]] == [
-          "block:2",
-          "block:3",
-        ]
-        assert second["next_cursor"] is None
-        assert all(row["updated_at"] is None for row in second["results"])
+        rows, resume = await scan_pages(call, "query", filters=filters)
+        assert [row["entity"] for row in rows] == ["block:2", "block:3"]
+        assert all(row["updated_at"] is None for row in rows)
+        assert resume and cursors["storages"]
         for tool, arguments in (
           (
             "meta_discover",
             {"collection": "source_types", "cursor": cursors["storages"]},
           ),
-          ("meta_discover", {"collection": "storages", "cursor": first["next_cursor"]}),
+          ("meta_discover", {"collection": "storages", "cursor": resume}),
           ("query", {"filters": filters, "cursor": cursors["storages"]}),
           (
             "query",
-            {"filters": {"storage": {"eq": -1}}, "cursor": first["next_cursor"]},
+            {"filters": {"storage": {"eq": -1}}, "cursor": resume},
           ),
           (
             "query",
-            {"filters": filters, "cursor": first["next_cursor"], "labels_only": True},
+            {"filters": filters, "cursor": resume, "labels_only": True},
           ),
           ("query", {"filters": filters, "cursor": "not-a-cursor"}),
         ):
-          failed = await client.call_tool(tool, arguments)
-          assert failed.is_error
-          assert failed.structured_content["error"]["code"] == "invalid_arguments"
-        decoded = json.loads(base64.urlsafe_b64decode(first["next_cursor"]))
+          failed = await call(tool, error=True, **arguments)
+          assert failed["error"]["code"] == "invalid_arguments"
+        decoded = json.loads(base64.urlsafe_b64decode(resume))
         for changes in ({"key": 2**100}, {"key": -(2**100)}, {"version": True}):
           cursor = base64.urlsafe_b64encode(
             json.dumps({**decoded, **changes}).encode()

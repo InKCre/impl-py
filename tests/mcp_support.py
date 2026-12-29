@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, AsyncExitStack
+import json
 import os
 import uuid
 
@@ -17,6 +18,42 @@ from app.database_contract.connection import normalized_database_url
 from inkcre_core import Core
 from inkcre_core.schemas import Base
 from tests.database import TEST_ENGINE
+
+
+async def call_tool(client, tool, *, error=False, **arguments):
+  response = await client.call_tool(tool, arguments)
+  assert response.is_error == error, response
+  assert response.structured_content is not None
+  if tool == "query" and not error:
+    assert (
+      json.loads(response.content[0].model_dump()["text"]) == response.structured_content
+    )
+  return response.structured_content
+
+
+async def scan_pages(call, tool, **arguments):
+  """Request one item at a time and return both the rows and a resumable cursor."""
+  rows, cursors = [], {}
+  while True:
+    page = await call(tool, limit=1, **arguments)
+    assert len(page["results"]) <= 1
+    rows.extend(page["results"])
+    cursor = page["next_cursor"]
+    if cursor is None:
+      return rows, next(iter(cursors), None)
+    assert cursor not in cursors, (tool, cursor)
+    cursors[cursor] = None
+    arguments["cursor"] = cursor
+
+
+async def discover(call):
+  catalogs, cursors = {}, {}
+  for name in ("resolvers", "source_types", "storage_types", "storages"):
+    catalogs[name], cursors[name] = await scan_pages(call, "meta_discover", collection=name)
+  resolvers = {row["id"] for row in catalogs["resolvers"]}
+  assert "core.text.v1" in resolvers and "legacy/unloaded" not in resolvers
+  assert catalogs["source_types"] and catalogs["storage_types"]
+  return catalogs, cursors
 
 
 @asynccontextmanager

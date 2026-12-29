@@ -67,7 +67,7 @@ from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from inkcre_core.schemas.source import SourceModel, SourceTypesModel
 from tests.database import required_id
 from tests.loopback import serve
-from tests.mcp_support import connect_mcp, mcp_database
+from tests.mcp_support import call_tool, connect_mcp, discover, mcp_database, scan_pages
 
 pytestmark = pytest.mark.database
 
@@ -208,19 +208,8 @@ def _seed_peer(owner: sqlalchemy.Engine, peer_id: uuid.UUID) -> _Peer:
     )
 
 
-async def _call(client, tool, **arguments):
-  response = await client.call_tool(tool, arguments)
-  assert not response.is_error, response
-  assert response.structured_content is not None
-  if tool == "query":
-    assert (
-      json.loads(response.content[0].model_dump()["text"]) == response.structured_content
-    )
-  return response.structured_content
-
-
 async def _check_maintenance(client, owner, events, unavailable_label, unindexed):
-  call = partial(_call, client)
+  call = partial(call_tool, client)
 
   async def read_job(job_id):
     (job,) = (await call("system_resources", collection="jobs", id=str(job_id)))["results"]
@@ -698,7 +687,7 @@ async def _check_discovery(client, events, resources, discoveries):
 
 
 async def _check_system_resources(client, events, peer: _Peer, sink_id, local_source_id):
-  read = partial(_call, client, "system_resources")
+  read = partial(call_tool, client, "system_resources")
   sources = await read(collection="sources")
   assert [row["id"] for row in sources["results"]] == [peer.source_id, local_source_id]
   (telegram,) = (await read(collection="sources", id=str(peer.source_id)))["results"]
@@ -757,39 +746,12 @@ async def _check_system_resources(client, events, peer: _Peer, sink_id, local_so
     "embedding_profiles",
   ):
     assert "results" in await read(collection=collection)
-  status = await _call(client, "lexical_index_status")
+  status = await call_tool(client, "lexical_index_status")
   assert status["has_missing_or_stale_projection"] is True
   assert status["coverage"]["missing"] and not status["coverage"]["stale"]
   assert 0 < status["coverage"]["missing_count"] < status["coverage"]["total"]
   assert status["maintain"]["job_type_installed"] is True
   assert status["maintain"]["latest"] is None
-
-
-async def _all_rows(call, tool, **arguments):
-  seen = set()
-  rows = []
-  while True:
-    page = await call(tool, limit=1, **arguments)
-    rows.extend(page["results"])
-    cursor = page["next_cursor"]
-    if cursor is None:
-      return rows
-    assert cursor not in seen, (tool, cursor)
-    seen.add(cursor)
-    arguments["cursor"] = cursor
-
-
-async def _discover_storage(call):
-  catalogs = {
-    name: await _all_rows(call, "meta_discover", collection=name, cursor=None)
-    for name in ("resolvers", "source_types", "storage_types", "storages")
-  }
-  resolvers = {row["id"] for row in catalogs["resolvers"]}
-  assert "core.text.v1" in resolvers and "legacy/unloaded" not in resolvers
-  assert catalogs["source_types"] and catalogs["storage_types"]
-  return next(
-    row["id"] for row in catalogs["storages"] if row["type"] == "postgresql_binary"
-  )
 
 
 async def _check_coverage(call, events, trace_ids, sink_id, and_filter):
@@ -854,7 +816,7 @@ async def _check_filters(call, events, corpus: _Corpus, conditions, calls):
     (resolver_filter, expected_condition_ids | {mapping[-9]}),
     (and_filter, expected_condition_ids),
   ):
-    rows = await _all_rows(call, "query", filters=filters)
+    rows, _ = await scan_pages(call, "query", filters=filters)
     assert all("score" not in row and "evidence" not in row for row in rows)
     assert [row["id"] for row in rows] == sorted(expected_ids)
     assert len({row["id"] for row in rows}) == len(rows)
@@ -1076,10 +1038,13 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
         response = await http.post(url, headers=headers, json=maintenance_request)
         assert response.status_code == 401
       async with connect_mcp(url, pat) as client:
-        call = partial(_call, client)
+        call = partial(call_tool, client)
         tools = await _check_discovery(client, events, resources, discoveries)
         await _check_system_resources(client, events, peer, sink_id, test_source.id)
-        discovered_storage = await _discover_storage(call)
+        catalog, _ = await discover(call)
+        discovered_storage = next(
+          row["id"] for row in catalog["storages"] if row["type"] == "postgresql_binary"
+        )
         scope = await _check_source_search(
           call, events, anchor, corpus.mapping, source_limits
         )

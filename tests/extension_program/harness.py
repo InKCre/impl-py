@@ -26,7 +26,7 @@ from inkcre_core.business.retrieval_program import close_retrieval_pool
 from inkcre_core.schemas.peer import CorePeerConfig
 from inkcre_core.schemas.sink import SinkModel
 from tests.loopback import serve
-from tests.mcp_support import connect_mcp
+from tests.mcp_support import call_tool, connect_mcp
 
 QUERY = "query_extensions"
 ACTION = "run_extension_action"
@@ -56,10 +56,7 @@ class ProgramClient:
     return {tool.name: tool for tool in (await self.client.list_tools()).tools}
 
   async def tool(self, tool: str, *, error: bool = False, **arguments: object):
-    result = await self.client.call_tool(tool, arguments)
-    assert result.is_error == error, result
-    assert result.structured_content is not None
-    return result.structured_content
+    return await call_tool(self.client, tool, error=error, **arguments)
 
   async def read(self, block: int):
     (row,) = (await self.tool("read_blocks", blocks=[block]))["results"]
