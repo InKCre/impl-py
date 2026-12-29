@@ -127,6 +127,18 @@ def _is_file_content(content):
   )
 
 
+def _incoming_blocks(to_id: BlockID, content: str, resolvers: typing.Collection[str]):
+  return (
+    sqlalchemy.select(BlockModel)
+    .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
+    .where(
+      sqlmodel.col(RelationModel.to_) == to_id,
+      sqlmodel.col(RelationModel.content) == content,
+      sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
+    )
+  )
+
+
 def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sqlalchemy.case(
     (
@@ -619,15 +631,8 @@ class BlockRepository(Repository):
 
     If specified, the inline JSON text field must match at least one inclusive range.
     """
-    statement = (
-      sqlmodel.select(BlockModel)
-      .join(RelationModel, sqlmodel.col(BlockModel.id) == RelationModel.from_)
-      .where(
-        RelationModel.to_ == to_id,
-        RelationModel.content == content,
-        sqlmodel.col(BlockModel.resolver).in_(tuple(resolvers)),
-      )
-      .order_by(sqlmodel.col(BlockModel.id))
+    statement = _incoming_blocks(to_id, content, resolvers).order_by(
+      sqlmodel.col(BlockModel.id)
     )
     if json_ranges is not None:
       field, ranges = json_ranges
@@ -640,6 +645,75 @@ class BlockRepository(Repository):
         )
       )
     return tuple(await self._session.scalars(statement))
+
+  async def incoming_json_page(  # noqa: PLR0913
+    self,
+    to_id: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    filters: typing.Sequence[tuple[str, typing.Literal["eq", "gte", "lte"], str | None]],
+    order_by: typing.Sequence[tuple[str, typing.Literal["text", "number"]]],
+    offset: int,
+    limit: int,
+  ) -> tuple[tuple[BlockModel, ...], int]:
+    """Page a resolver's JSON objects in ascending field order, then by Block ID.
+
+    Text uses bytewise ordering. A None filter is omitted, and null numbers
+    sort as zero. The count includes all matches even on a past-end page.
+    """
+    # Extract every requested field in one pass over each matching document.
+    names = dict.fromkeys(key for key, *_ in (*filters, *order_by))
+    fields = (
+      sqlalchemy.func.jsonb_to_record(_block_json())
+      .table_valued(*(sqlalchemy.column(key, sqlalchemy.Text) for key in names))
+      .render_derived(with_types=True)
+    )
+    identity = sqlmodel.col(BlockModel.id)
+    matches = _incoming_blocks(to_id, content, (resolver,)).join(fields, sqlalchemy.true())
+    for key, op, value in filters:
+      if value is None:
+        continue
+      field = fields.c[key].collate("C")
+      match op:
+        case "eq":
+          matches = matches.where(field == value)
+        case "gte":
+          matches = matches.where(field >= value)
+        case "lte":
+          matches = matches.where(field <= value)
+
+    # Share only sort keys and IDs between the count and page. Fetch full
+    # Block content after LIMIT and preserve the count if the page is empty.
+    keys = [
+      fields.c[key].collate("C")
+      if kind == "text"
+      else sqlalchemy.func.coalesce(sqlalchemy.cast(fields.c[key], sqlalchemy.Numeric), 0)
+      for key, kind in order_by
+    ]
+    candidates = matches.with_only_columns(*keys, identity).cte("candidates")
+    count = (
+      sqlalchemy.select(sqlalchemy.func.count().label("total"))
+      .select_from(candidates)
+      .subquery()
+    )
+    page = (
+      sqlalchemy.select(candidates)
+      .order_by(*candidates.c)
+      # The API accepts arbitrarily large past-end offsets. PostgreSQL uses int8.
+      .offset(min(offset, 2**63 - 1))
+      .limit(limit)
+      .subquery()
+    )
+    statement = (
+      sqlalchemy.select(BlockModel, count.c.total)
+      .select_from(count)
+      .outerjoin(page, sqlalchemy.true())
+      .outerjoin(BlockModel, identity == page.c.id)
+      .order_by(*page.c)
+    )
+    rows = (await self._session.execute(statement)).all()
+    return tuple(block for block, _ in rows if block is not None), rows[0][1]
 
   async def get_with_outgoing(
     self,
