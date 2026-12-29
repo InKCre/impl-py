@@ -12,7 +12,8 @@ from imapclient.exceptions import IMAPClientAbortError
 import pydantic
 import pytest
 
-from extensions.mail import Extension, live_search, source as mail_source
+from extensions.mail import Extension, adapter, live_search, source as mail_source
+from extensions.mail.schema import IMAPParameters
 from extensions.mail.source import MailSearchInput, Source
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.schemas.source import SourceModel
@@ -42,6 +43,15 @@ class SearchServer(socketserver.ThreadingTCPServer):
     self.messages = MESSAGES
     self.validity = 42
     self.drop_lists = 0
+
+  def access(self, password=TEST_SECRET):
+    return IMAPParameters(
+      host=self.host,
+      port=self.server_address[1],
+      security="plain",
+      username=USERNAME,
+      password=password,
+    )
 
 
 class SearchHandler(socketserver.StreamRequestHandler):
@@ -190,18 +200,11 @@ async def search(
   exclude=False,
   **options,
 ):
-  port = server.server_address[1]
   source = SourceModel(
     id=source_id,
     type="mail",
     config={
-      "parameters": {
-        "host": server.host,
-        "port": port,
-        "security": "plain",
-        "username": USERNAME,
-        "password": password,
-      },
+      "parameters": server.access(password).model_dump(),
       "excluded_mailboxes": {"names": ["INBOX"]} if exclude else {},
     },
   )
@@ -463,6 +466,16 @@ async def test_search_errors_and_logs_are_safe(caplog, mode, mailbox, expected):
     assert private not in caplog.text
 
 
+async def test_collection_discards_login_echoes(caplog):
+  caplog.set_level("DEBUG")
+  with imap_server("auth") as server, pytest.raises(adapter.MailAdapterError) as failed:
+    async with adapter.IMAPAdapter(server.access()):
+      pytest.fail("login should have failed")
+  for private in (USERNAME, TEST_SECRET):
+    assert private not in str(failed.value)
+    assert private not in caplog.text
+
+
 @pytest.mark.parametrize("deadline", ["operation", "overall"])
 async def test_search_deadlines(monkeypatch, caplog, deadline):
   if deadline == "operation":
@@ -542,7 +555,7 @@ def pooled_server(monkeypatch, mode="broken"):
 def local_imap(monkeypatch):
   # Exercise the configured hostname and actual wire protocol without external DNS.
   monkeypatch.setattr(
-    live_search, "IMAPClient", lambda host, **kw: IMAPClient("127.0.0.1", **kw)
+    adapter, "IMAPClient", lambda host, **kw: IMAPClient("127.0.0.1", **kw)
   )
 
 

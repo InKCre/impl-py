@@ -3,14 +3,12 @@
 import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
-from contextvars import Context, ContextVar
+from contextvars import Context
 import email
 import email.policy
 from heapq import nlargest
 from itertools import batched
 import imaplib
-import logging
-import re
 import socket
 import time
 from typing import Annotated, Literal
@@ -41,6 +39,10 @@ from .adapter import (
   LOGGER,
   access_binding,
   _number,
+  _imap_client,
+  _login,
+  _private_imap,
+  _quoted,
   _normalized_internal_date,
   _visible_mailboxes,
 )
@@ -55,12 +57,6 @@ MAX_IDLE_SESSIONS = 8
 MAX_PROBE_SHAPES = 8
 _SEARCH_FIELDS = {"SUBJECT": "subject", "FROM": "sender"}
 _HEADERS = f"HEADER.FIELDS ({' '.join(_SEARCH_FIELDS)})"
-_PRIVATE_IMAP_OPERATION = ContextVar("private_imap_operation", default=False)
-
-# The library's diagnostics can include the host and protocol contents.
-logging.getLogger("imapclient.imapclient").addFilter(
-  lambda _: not _PRIVATE_IMAP_OPERATION.get()
-)
 
 
 class LiteralSearchAbort(imaplib.IMAP4.abort):
@@ -93,12 +89,6 @@ def search_probe(query: str) -> str:
     )
     for char in query
   )
-
-
-def _quoted(value: str) -> bytes:
-  if re.search(r"[\x00-\x1f\x7f]", value):
-    raise ValueError("Invalid character in IMAP argument")
-  return b'"' + value.encode().replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
 
 
 type SearchPhase = Literal[
@@ -142,15 +132,13 @@ class LiveSearchSession:
     self, phase: SearchPhase, task: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
   ) -> T:
     started = time.perf_counter()
-    token = _PRIVATE_IMAP_OPERATION.set(True)
     try:
       pending = self._pending = asyncio.create_task(
-        asyncio.to_thread(task, *args, **kwargs)
+        asyncio.to_thread(_private_imap, task, *args, **kwargs)
       )
       async with asyncio.timeout(IMAP_OPERATION_TIMEOUT):
         return await asyncio.shield(pending)
     finally:
-      _PRIVATE_IMAP_OPERATION.reset(token)
       if self._pending is not None and self._pending.done():
         self._pending = None
       # Retries, both header searches and multiple FETCH batches add up.
@@ -187,32 +175,14 @@ class LiveSearchSession:
     client = await self.run("connect", self._connect)
     if self.parameters.security == "starttls":
       await self.run("connect", client.starttls)
-    await self.run("login", self._login, client)
+    await self.run("login", _login, client, self.parameters)
     self.authenticated = True
     return client
 
   def _connect(self) -> IMAPClient:
-    client = IMAPClient(
-      self.parameters.host,
-      port=self.parameters.port,
-      ssl=self.parameters.security == "tls",
-      timeout=IMAP_OPERATION_TIMEOUT,  # pyrefly: ignore[bad-argument-type]
-    )
-    self.client = client
     self._utf8_literal = False
-    # IMAPClient enables wire debugging, which includes LOGIN, SEARCH and FETCH data.
-    client._imap.debug = 0
-    return client
-
-  def _login(self, client: IMAPClient) -> None:
-    username = _quoted(self.parameters.username).decode()
-    _quoted(self.parameters.password)
-    try:
-      client._imap.login(username, self.parameters.password)
-    except imaplib.IMAP4.abort:
-      raise
-    except imaplib.IMAP4.error as error:
-      raise LoginError("IMAP login rejected") from error
+    self.client = _imap_client(self.parameters, IMAP_OPERATION_TIMEOUT)
+    return self.client
 
   def close(self) -> None:
     self.authenticated = False

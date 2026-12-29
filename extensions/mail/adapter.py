@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import defaultdict
+from contextvars import ContextVar
+import logging
 import binascii
 import datetime
 import email
@@ -18,7 +20,7 @@ import typing
 from urllib.parse import urlsplit, urlunsplit
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.imapclient import SocketTimeout
 
 from inkcre_core.utils.threads import finish_in_thread
@@ -413,6 +415,51 @@ def _visible_mailboxes(
     yield normalized_name, rendered_attributes
 
 
+# The library logs server replies (including echoed credentials) and command data.
+_PRIVATE_IMAP_OPERATION = ContextVar("private_imap_operation", default=False)
+for _logger in ("imapclient.imapclient", "imapclient.imaplib"):
+  logging.getLogger(_logger).addFilter(lambda _: not _PRIVATE_IMAP_OPERATION.get())
+
+
+def _private_imap[T, **P](
+  call: typing.Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+  token = _PRIVATE_IMAP_OPERATION.set(True)
+  try:
+    return call(*args, **kwargs)
+  finally:
+    _PRIVATE_IMAP_OPERATION.reset(token)
+
+
+def _imap_client(parameters: IMAPParameters, timeout: SocketTimeout | float) -> IMAPClient:
+  client = IMAPClient(
+    parameters.host,
+    port=parameters.port,
+    ssl=parameters.security == "tls",
+    timeout=timeout,  # pyrefly: ignore[bad-argument-type]
+  )
+  client._imap.debug = 0
+  return client
+
+
+def _quoted(value: str) -> bytes:
+  if re.search(r"[\x00-\x1f\x7f]", value):
+    raise ValueError("Invalid character in IMAP argument")
+  return b'"' + value.encode().replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+
+
+def _login(client: IMAPClient, parameters: IMAPParameters) -> None:
+  # imaplib quotes the password, but sends the username verbatim.
+  username = _quoted(parameters.username).decode()
+  _quoted(parameters.password)
+  try:
+    client._imap.login(username, parameters.password)
+  except IMAPClientAbortError:
+    raise IMAPClientAbortError("IMAP login interrupted") from None
+  except IMAPClientError:
+    raise LoginError("IMAP login rejected") from None
+
+
 def _serialized[T, **P](
   function: typing.Callable[typing.Concatenate[IMAPAdapter, P], T],
 ) -> typing.Callable[
@@ -424,7 +471,7 @@ def _serialized[T, **P](
   async def run(self: IMAPAdapter, /, *args: P.args, **kwargs: P.kwargs) -> T:
     async with self._lock:
       try:
-        return await finish_in_thread(function, self, *args, **kwargs)
+        return await finish_in_thread(_private_imap, function, self, *args, **kwargs)
       except (IMAPClientError, OSError) as error:
         raise MailAdapterError(str(error)) from error
 
@@ -468,17 +515,11 @@ class IMAPAdapter:
 
   @_serialized
   def _connect(self) -> None:
-    use_tls = self.parameters.security == "tls"
-    client = IMAPClient(
-      self.parameters.host,
-      port=self.parameters.port,
-      ssl=use_tls,
-      timeout=self._socket_timeout,  # pyrefly: ignore[bad-argument-type]
-    )
+    client = _imap_client(self.parameters, self._socket_timeout)
     try:
       if self.parameters.security == "starttls":
         client.starttls()
-      client.login(self.parameters.username, self.parameters.password)
+      _login(client, self.parameters)
       capabilities = _capabilities(client)
       if {"ENABLE", "QRESYNC"} <= capabilities:
         self._qresync_enabled = b"QRESYNC" in client.enable("QRESYNC")
