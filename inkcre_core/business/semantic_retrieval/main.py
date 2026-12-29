@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime
 import logging
@@ -8,6 +11,9 @@ import math
 import typing
 
 
+from .segments import maintain_segments
+from inkcre_core.business.ai.segmentation import passages
+from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.services import RelationService
@@ -35,10 +41,10 @@ from inkcre_core.schemas.ai import (
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.peer import PeerRef
-from inkcre_core.schemas.info_base.main import Vector
 from inkcre_core.schemas.pagination import RankWindow
 from inkcre_core.schemas.semantic_retrieval import (
   BlockSemanticRetrievalMatch,
+  QueryEmbedding,
   EmbeddingMaintenanceDiagnostic,
   EmbeddingMaintenanceOptions,
   EmbeddingMaintenanceReport,
@@ -65,6 +71,10 @@ class SemanticRetrievalError(RuntimeError):
 
 class SemanticRetrievalNotConfiguredError(SemanticRetrievalError):
   pass
+
+
+class SemanticIndexPendingError(SemanticRetrievalNotConfiguredError):
+  """No indexed text is currently searchable in this space."""
 
 
 class EmbeddingProfileNotFoundError(SemanticRetrievalError):
@@ -147,6 +157,25 @@ DeploymentConfigManager.register_schema(
   SemanticRetrievalConfig,
   keys=(SEMANTIC_RETRIEVAL_CONFIG_KEY,),
 )
+
+
+_query_cache: ContextVar[dict[tuple, asyncio.Task[QueryEmbedding]] | None] = ContextVar(
+  "semantic_query_cache", default=None
+)
+
+
+@contextmanager
+def query_execution():
+  """Share work between search and graph propagation for one program only."""
+  cache: dict[tuple, asyncio.Task[QueryEmbedding]] = {}
+  token = _query_cache.set(cache)
+  try:
+    yield
+  finally:
+    _query_cache.reset(token)
+    for task in cache.values():
+      if not task.done():
+        task.cancel()
 
 
 class SemanticRetrievalManager:
@@ -275,37 +304,55 @@ class SemanticRetrievalManager:
       window = SemanticRetrievalRequest(
         query=query, profile=profile, options=retrieval_options
       ).window
-    selected, query_vector = await cls.prepare_query(query, profile)
+    selected, query_vector = await cls.prepare_query(query, profile, window=window)
     return await cls.retrieve_vector(selected, query_vector, retrieval_options, window)
 
   @classmethod
   async def retrieve_vector(
     cls,
     selected: EmbeddingProfileModel,
-    query_vector: Vector,
+    query_vector: QueryEmbedding,
     options: VectorRetrievalOptions,
     window: RankWindow,
   ) -> SemanticRetrievalResult:
     profile_id = cls._profile_id(selected)
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.retrieve_matches(
-        selected, query_vector, options, window=window
+        selected,
+        query_vector,
+        options,
+        window=window,
+        rules=LexicalRetrievalManager.target_rules() if selected.segmented else None,
       )
-    return cls.match_page(rows, profile_id, window)
+    return cls.match_page(rows, profile_id, window.for_profile(profile_id))
 
   @classmethod
-  async def prepare_query(cls, query: str, profile: EmbeddingProfileID | None):
+  async def prepare_query(
+    cls, query: str, profile: EmbeddingProfileID | None, *, window: RankWindow | None = None
+  ):
     selected, model, provider = await cls._load_profile_execution(profile)
-    return selected, await cls._embed_query(selected, query, records=(model, provider))
+    if window:
+      window.for_profile(cls._profile_id(selected))
+    cache = _query_cache.get()
+    if cache is None or not model or not provider:
+      return selected, await cls._embed_query(selected, query, records=(model, provider))
+    key = (selected.id, selected.updated_at, model.updated_at, provider.updated_at, query)
+    if key not in cache:
+      cache[key] = asyncio.create_task(
+        cls._embed_query(selected, query, records=(model, provider))
+      )
+    return selected, await cache[key]
 
   @classmethod
   def match_page(cls, rows, profile_id: int, window: RankWindow) -> SemanticRetrievalResult:
     page, cursor = window.page(rows)
     matches: list[SemanticRetrievalMatch] = [
-      BlockSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
+      BlockSemanticRetrievalMatch(entity=entity, score=cls.score(distance), passage=passage)
       if isinstance(entity, BlockModel)
-      else RelationSemanticRetrievalMatch(entity=entity, score=cls.score(distance))
-      for entity, distance in page
+      else RelationSemanticRetrievalMatch(
+        entity=entity, score=cls.score(distance), passage=passage
+      )
+      for entity, distance, passage in page
     ]
     return SemanticRetrievalResult(
       profile=profile_id,
@@ -320,22 +367,28 @@ class SemanticRetrievalManager:
     query: str,
     *,
     records: tuple[AIModelModel | None, AIProviderModel | None],
-  ) -> Vector:
-    vector = (
-      await AIManager.embed(
-        profile.ai_model, (query,), profile.dimensions, purpose="query", records=records
-      )
-    )[0]
-    cls._require_non_zero_vector(vector)
-    return vector
+  ) -> QueryEmbedding:
+    provider = records[1]
+    inputs = (query,)
+    if profile.segmented and provider:
+      async with semantic_read_uow() as repository:
+        if not await repository.has_ready_passages(cls._profile_id(profile)):
+          raise SemanticIndexPendingError("Semantic index has no searchable passages yet")
+      limit, _ = AIManager.embedding_limits(provider)
+      inputs = tuple(part.text for part in passages(query, limit or 2048))
+    vectors = await AIManager.embed(
+      profile.ai_model, inputs, profile.dimensions, purpose="query", records=records
+    )
+    for vector in vectors:
+      cls._require_non_zero_vector(vector)
+    return QueryEmbedding(vectors[0], vectors[1:])
 
   @classmethod
   async def relation_similarity_reader(
     cls, query: str, profile: EmbeddingProfileID | None
   ) -> typing.Callable[[tuple[int, ...]], typing.Awaitable[dict[int, float]]]:
     """Embed once and compare only requested, current Relation projections."""
-    selected, model, provider = await cls._load_profile_execution(profile)
-    vector = await cls._embed_query(selected, query, records=(model, provider))
+    selected, vector = await cls.prepare_query(query, profile)
 
     async def similarities(ids: tuple[int, ...]) -> dict[int, float]:
       async with semantic_retrieval_uow(
@@ -358,6 +411,8 @@ class SemanticRetrievalManager:
     if not approved:
       return 0
     selected, model, provider = await cls._load_profile_execution(profile)
+    if selected.segmented:
+      raise SemanticRetrievalError("Use segmented maintenance for this profile")
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
       rows = await repository.candidate_blocks(
         profile, 0, len(approved), selected=tuple(approved)
@@ -438,6 +493,10 @@ class SemanticRetrievalManager:
   ) -> EmbeddingMaintenanceReport:
     profile_id = cls._profile_id(profile)
     report = _ReportBuilder(profile_id, options.diagnostic_limit)
+    if profile.segmented:
+      return await maintain_segments(
+        profile, options, report, rebuild=rebuild_cutoff is not None
+      )
     batch: list[_Candidate] = []
 
     async def offer(entity_type: SemanticEntityType, entity) -> bool:

@@ -10,17 +10,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import ORMExecuteState
 
 from inkcre_core.context import Core
+from inkcre_core.schemas.ai import EmbeddingProfileModel, AIProviderModel, AIModelModel
+from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.job import JobModel
+from inkcre_core.schemas.lexical_retrieval import BlockLexicalRecordModel
 from inkcre_core.schemas.source import SourceModel
 
 
-Work = Literal["jobs", "cron", "lexical", "peer"]
+Work = Literal["jobs", "cron", "lexical", "semantic", "peer"]
 _MODELS: dict[type, Work] = {
   BlockModel: "lexical",
   SourceModel: "lexical",
+  BlockLexicalRecordModel: "semantic",
+  RelationModel: "semantic",
+  EmbeddingProfileModel: "semantic",
+  AIProviderModel: "semantic",
+  AIModelModel: "semantic",
   JobModel: "jobs",
   CronModel: "cron",
   DeploymentConfigModel: "cron",

@@ -32,6 +32,7 @@
     "bb5dcb562587_add_storage_block_query_seek_index.py": "3dd314af5c1bacdca5b2c94dc1a2c0c5549d61270d3d1c3f9dcead75bd8b8e7e",
     "c0d1e2f3a4b5_adopt_peer_capability_delegation.py": "7474fcda0b55fe2ce2047f761579459385aac9f43e7359ced881b8eb1fc6c265",
     "c4e8a7b6d5f0_converge_production_schema.py": "fb5687ad523c64297fe101d109918af2501bec26219de78353944a762eadfe4e",
+    "c51f8d9a7a02_segmented_search.py": "22fc309300660d99a7344afc66f4e9e7caeeb7230da3376023480daee455cfd5",
     "c6d7e8f9a0b1_add_extension_setup_state.py": "5aab0d1dda6932fbac53f5a6adf4b504f994e8c860833b64fc21fb9cb8d8fc3e",
     "c9d2e3f4a5b6_move_trigger_helper_internal.py": "6fab826c66cef1b16540142ae3d17ff953dc2ca49c79a4cffea95d4520701e6e",
     "d0e3f4a5b6c7_add_octet_stream_handler.py": "0d7127d340b878243d894e27f8b97d5982aa01c757703528d3982eb89ae9219e",

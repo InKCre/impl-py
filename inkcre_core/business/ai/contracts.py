@@ -70,6 +70,14 @@ class AIInputUnavailableError(RuntimeError):
   """A canonical input cannot be conveyed through the selected dialect."""
 
 
+class AIRateLimited(RuntimeError):
+  """The provider requested a pause before another physical dispatch."""
+
+  def __init__(self, retry_after: int):
+    super().__init__("AI provider rate limited this request")
+    self.retry_after = retry_after
+
+
 class AIOutputContractError(RuntimeError):
   """A provider response violated the canonical capability result contract."""
 
@@ -91,6 +99,8 @@ class AIDialectAdapter:
   supported_features: dict[AICapabilityType, frozenset[str]] = {}
   supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {}
 
+  max_input_bytes: int | None = None
+  max_batch_size: int | None = None
   embedding_mode: Literal["standard", "manual", "query"] = "standard"
 
   def prepare_embedding(

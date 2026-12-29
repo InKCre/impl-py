@@ -20,6 +20,7 @@ from pydantic_monty import (
   __version__ as MONTY_VERSION,
 )
 
+from inkcre_core.business.semantic_retrieval.main import query_execution
 from inkcre_core.business.python_program import (
   LIMITS,
   MAX_OUTPUT_BYTES,
@@ -216,7 +217,8 @@ async def run_retrieval_program(
       if len(request.script.encode()) > 32768:
         raise limit_error("script_size", "Script exceeds 32 KiB")
       script, wrapper = _finalize_expression(request.script)
-      return await _run(request, pool, script)
+      with query_execution():
+        return await _run(request, pool, script)
   except ProgramError:
     raise
   except TimeoutError as error:

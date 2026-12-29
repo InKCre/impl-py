@@ -57,7 +57,7 @@ class AIRepository(Repository):
       FROM usage CROSS JOIN clock
       WHERE breached IS NOT TRUE
         AND monthly_cost + :ceiling <= :monthly
-        AND trial_cost + :ceiling <= :trial
+        AND (CAST(:trial AS bigint) IS NULL OR trial_cost + :ceiling <= :trial)
       RETURNING attempt
     """)
     result = await self._session.execute(

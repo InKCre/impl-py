@@ -12,6 +12,10 @@ from app.settings import Settings
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval.job import maintain_index
+from inkcre_core.business.semantic_retrieval.job import (
+  schedule_automatic_semantic_maintenance,
+)
+from inkcre_core.schemas.semantic_retrieval import EmbeddingMaintenanceOptions
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
@@ -26,8 +30,20 @@ _OPERATIONS: dict[Work, str] = {
   "jobs": "JobManager.check",
   "cron": "CronManager.check",
   "lexical": "lexical.maintain_automatic",
+  "semantic": "semantic.maintain_automatic",
   "peer": "PeerManager.refresh_self",
 }
+
+
+async def maintain_semantic_index(settings) -> float | None:
+  options = EmbeddingMaintenanceOptions(
+    max_embeddings=settings.semantic_retrieval_maintenance_max_embeddings,
+    batch_size=settings.semantic_retrieval_maintenance_batch_size,
+    scan_page_size=settings.semantic_retrieval_maintenance_scan_page_size,
+  )
+  if await schedule_automatic_semantic_maintenance(options):
+    return settings.semantic_retrieval_maintenance_interval_seconds
+  return None
 
 
 class DemandScheduler:
@@ -48,7 +64,12 @@ class DemandScheduler:
   def signal(self, work: Work) -> None:
     delay = 0
     if work == "lexical":
+      self.signal("semantic")
       delay = self.settings.lexical_maintenance_interval_seconds
+      if not delay:
+        return
+    if work == "semantic":
+      delay = self.settings.semantic_retrieval_maintenance_interval_seconds
       if not delay:
         return
     self._schedule(work, self.clock() + delay)
@@ -67,6 +88,8 @@ class DemandScheduler:
       self._schedule("peer", now)
 
   async def _run(self, work: Work) -> float | None:
+    if work == "semantic":
+      return await maintain_semantic_index(self.settings)
     if work == "jobs":
       return await JobManager.check_and_plan()
     if work == "cron":
@@ -97,9 +120,10 @@ class DemandScheduler:
       if self.collaborating and work != "peer":
         # Remote workers may write without a hint. Their existing traffic keeps
         # the database active, so retain ordinary discovery until they leave.
-        interval = (
-          self.settings.lexical_maintenance_interval_seconds if work == "lexical" else 30
-        )
+        interval = {
+          "lexical": self.settings.lexical_maintenance_interval_seconds,
+          "semantic": self.settings.semantic_retrieval_maintenance_interval_seconds,
+        }.get(work, 30)
         delay = interval if delay is None else min(interval, delay)
       if delay is not None:
         self._schedule(work, max(started + delay, self.clock() + 0.1))
@@ -116,6 +140,8 @@ class DemandScheduler:
     if now >= self.recover:
       self.recover = now + _RECOVERY
       self.due["jobs"] = self.due["cron"] = now
+      if self.settings.semantic_retrieval_maintenance_interval_seconds:
+        self.due["semantic"] = now
       if self.settings.lexical_maintenance_interval_seconds:
         self.due["lexical"] = now
       if self.settings.peer_lease_renew_interval_seconds:

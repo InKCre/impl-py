@@ -110,11 +110,16 @@ class LexicalRepository(Repository):
       rank,
       sqlalchemy.func.row_number().over(order_by=order).label("pos"),
     ).cte("hit")
+    return self.owned_items(hit, rules, filters, "items")
+
+  @staticmethod
+  def owned_items(hit, rules, filters, name: str):
+    """Apply Resolver ownership equally to lexical and vector candidates."""
     if filters and filters.has_conditions:
       # Exact Block filters do not follow representation or body relations.
       return sqlalchemy.select(
         hit, hit.c.id.label("target"), sqlalchemy.literal(0).label("priority")
-      ).cte("items")
+      ).cte(name)
     owner = aliased(BlockModel, name="owner")
     edge = col(RelationModel.content)
     fields = sqlalchemy.case(
@@ -163,7 +168,7 @@ class LexicalRepository(Repository):
         sqlalchemy.func.coalesce(unique.c.priority, 0).label("priority"),
       )
       .outerjoin(unique, hit.c.id == unique.c.id)
-      .cte("items")
+      .cte(name)
     )
 
   @staticmethod

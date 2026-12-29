@@ -22,13 +22,16 @@ from tests.database import TestSession
 pytestmark = pytest.mark.database
 
 
-def _request(inputs, *, purpose: EmbeddingPurpose = "document"):
+def _request(inputs, *, purpose: EmbeddingPurpose = "document", managed=False, alias=11):
   provider = AIProviderModel(
-    id=11, name="test", dialect="core.heroku-inference.v1", config={}
+    id=alias,
+    name="test",
+    dialect="core.heroku-inference.v2" if managed else "core.heroku-inference.v1",
+    config={},
   )
   model = AIModelModel(
     id=12,
-    provider=11,
+    provider=alias,
     native_model_id=heroku.MODEL,
     capabilities=(
       EmbeddingCapability(input_modalities=["text"], output_modalities=["vector"]),
@@ -129,3 +132,114 @@ def test_invalid_receipt_does_not_release_money_or_log_body(async_runner, monkey
         await _request(["repo B"])
 
   async_runner.run(scenario())
+
+
+def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
+  from inkcre_core.business.ai import InvalidAIProviderConfigError
+
+  account = uuid4().hex
+  monkeypatch.setattr(
+    heroku, "_TARIFF", replace(heroku._TARIFF, account=account, trial_nusd=1)
+  )
+  monkeypatch.setenv("INFERENCE_KEY", "private-deployment-key")
+  monkeypatch.delenv("HEROKU_INFERENCE_MONTHLY_USD", raising=False)
+  sent = []
+
+  async def send(client, request, **kwargs):
+    assert request.headers["Authorization"] == "Bearer private-deployment-key"
+    body = json.loads(request.content)
+    inputs = body["input"]
+    assert len(inputs) <= 96 and all(len(item.encode()) <= 480 for item in inputs)
+    sent.append(body)
+    tokens = 512 * len(inputs)
+    return httpx.Response(
+      200,
+      json={
+        "model": heroku.MODEL,
+        "data": [{"index": i, "embedding": [1.0] * 1024} for i in range(len(inputs))],
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+      },
+    )
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", send)
+  with pytest.raises(InvalidAIProviderConfigError):
+    async_runner.run(_request(["doc"], managed=True))
+  assert not sent
+  monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0050688")
+  values = async_runner.run(_request(["doc"] * 97, managed=True))
+  assert len(values) == 97
+  query = "文" * 160 + "末尾"
+  assert (
+    len(async_runner.run(_request([query], managed=True, alias=13, purpose="query"))) == 1
+  )
+  assert [len(item["input"]) for item in sent] == [96, 1, 2]
+  assert sent[-1]["input_type"] == "search_query" and "".join(sent[-1]["input"]) == query
+  with pytest.raises(AIQuotaExceeded):
+    async_runner.run(_request(["new alias"], managed=True, alias=14))
+  assert len(sent) == 3
+
+
+@pytest.mark.parametrize("status", [429, 502])
+def test_managed_unsuccessful_dispatch_keeps_the_reservation(
+  async_runner, monkeypatch, status
+):
+  from inkcre_core.business.ai.contracts import AIRateLimited
+
+  monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=uuid4().hex))
+  monkeypatch.setenv("INFERENCE_KEY", "test-key")
+  monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0000512")
+  sent = []
+
+  async def send(client, request, **kwargs):
+    sent.append(request)
+    return httpx.Response(status, headers={"Retry-After": "73"}, text="private input")
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", send)
+  with pytest.raises(AIRateLimited if status == 429 else AIOutputContractError) as exc:
+    async_runner.run(_request(["private input"], managed=True))
+  if isinstance(exc.value, AIRateLimited):
+    assert exc.value.retry_after == 73
+  assert "private input" not in str(exc.value)
+  with pytest.raises(AIQuotaExceeded):
+    async_runner.run(_request(["another"], managed=True, alias=123))
+  assert len(sent) == 1
+
+
+def test_managed_aliases_share_last_reservation_across_months(async_runner, monkeypatch):
+  import asyncio
+
+  account = uuid4().hex
+  monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=account))
+  monkeypatch.setenv("INFERENCE_KEY", "test-key")
+  monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0000512")
+  sent = []
+
+  async def send(client, request, **kwargs):
+    sent.append(request)
+    raise httpx.ReadTimeout("unknown")
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", send)
+
+  async def race():
+    return await asyncio.gather(
+      _request(["index"], managed=True),
+      _request(["query"], managed=True, purpose="query", alias=22),
+      return_exceptions=True,
+    )
+
+  outcomes = async_runner.run(race())
+  assert {type(result) for result in outcomes} == {httpx.ReadTimeout, AIQuotaExceeded}
+  assert len(sent) == 1
+
+  with TestSession() as db:
+    db.connection().execute(
+      sa.text("""
+        UPDATE inkcre_internal.ai_cost_reservations
+        SET period=period-interval '1 month' WHERE account=:account
+      """),
+      {"account": account},
+    )
+    db.commit()
+  with pytest.raises(AIQuotaExceeded):
+    async_runner.run(_request(["next month"], managed=True))
+  assert len(sent) == 1

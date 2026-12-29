@@ -9,8 +9,6 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
-  SemanticRetrievalNotConfiguredError,
-  EmbeddingProfileNotFoundError,
 )
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.peer import PeerRef
@@ -123,15 +121,10 @@ async def retrieve_lexical(
 async def retrieve_semantic(
   body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
 ) -> dict[str, typing.Any]:
-  try:
-    with ranked_retrieval():
-      result = await SemanticRetrievalManager.retrieve_request(
-        body, route_to_peer=route_to_peer
-      )
-  except SemanticRetrievalNotConfiguredError as error:
-    raise fastapi.HTTPException(409, str(error)) from error
-  except EmbeddingProfileNotFoundError as error:
-    raise fastapi.HTTPException(404, str(error)) from error
+  with ranked_retrieval():
+    result = await SemanticRetrievalManager.retrieve_request(
+      body, route_to_peer=route_to_peer
+    )
   projected = result.model_dump(mode="json")
   for match, output in zip(result.matches, projected["matches"]):
     if match.type == "relation":

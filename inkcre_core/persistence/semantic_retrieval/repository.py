@@ -9,6 +9,8 @@ import sqlmodel
 from sqlmodel import col
 
 from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.lexical_retrieval.repository import LexicalRepository
+from inkcre_core.schemas.semantic_retrieval import PassageEvidence, QueryEmbedding
 from inkcre_core.schemas.deployment_config import DeploymentConfigModel
 from inkcre_core.schemas.info_base.block import BlockModel, ResolverType
 from inkcre_core.schemas.info_base.main import Vector
@@ -233,16 +235,130 @@ class SemanticRetrievalRepository(Repository):
       statement = statement.where(distance <= 1 - options.min_score)
     return statement, distance
 
+  async def has_ready_passages(self, profile: EmbeddingProfileID) -> bool:
+    return bool(
+      await self._session.scalar(
+        sqlalchemy.text("""
+      SELECT EXISTS (
+        SELECT FROM inkcre_internal.semantic_index_targets
+        WHERE profile = :profile AND due_at IS NULL AND reason IS NULL
+      )
+      """),
+        {"profile": profile},
+      )
+    )
+
+  def _passage_candidates(self, profile, vectors, options, rules, relation_ids=None):
+    sa = sqlalchemy
+    targets = sa.table(
+      "semantic_index_targets",
+      *(sa.column(n) for n in ("id", "profile", "block", "relation", "due_at", "reason")),
+      schema="inkcre_internal",
+    )
+    segments = sa.table(
+      "semantic_segments",
+      sa.column("embedding", VECTOR()),
+      sa.column("target"),
+      sa.column("start_offset"),
+      sa.column("end_offset"),
+      schema="inkcre_internal",
+    )
+    t, s = targets.c, segments.c
+    distances = [
+      s.embedding.op("<=>", return_type=sa.Float)(sa.bindparam(f"q{i}", v, type_=VECTOR()))
+      for i, v in enumerate(vectors)
+    ]
+    distance = (distances[0] if len(distances) == 1 else sa.func.least(*distances)).label(
+      "distance"
+    )
+    base = (
+      sa.select(t.block, t.relation, distance, s.start_offset, s.end_offset)
+      .select_from(targets)
+      .join(segments, s.target == t.id)
+      .where(
+        t.profile == profile.id,
+        t.due_at.is_(None),
+        t.reason.is_(None),
+        sa.func.vector_dims(s.embedding) == profile.dimensions,
+      )
+    )
+    if options.min_score is not None:
+      base = base.where(distance <= 1 - options.min_score)
+    branches = []
+    null = sa.cast(sa.null(), sa.Integer)
+    if "block" in options.entity_types:
+      hit = (
+        base.join(BlockModel, col(BlockModel.id) == t.block)
+        .where(*block_predicates(options.filters), *self._vector_eligible(BlockModel))
+        .with_only_columns(
+          t.block.label("id"),
+          col(BlockModel.resolver).label("kind"),
+          distance,
+          s.start_offset,
+          s.end_offset,
+        )
+        .distinct(t.block)
+        .order_by(t.block, distance, s.start_offset)
+        .cte("passage_hits")
+      )
+      owned = LexicalRepository.owned_items(hit, rules, options.filters, "passage_owners").c
+      # Collapse representations before RRF, the global limit and pagination.
+      branches.append(
+        sa.select(
+          owned.target.label("block_id"),
+          null.label("relation_id"),
+          owned.distance,
+          owned.id.label("source_id"),
+          owned.start_offset,
+          owned.end_offset,
+        )
+        .join_from(owned.target.table, BlockModel, col(BlockModel.id) == owned.target)
+        .where(*self._vector_eligible(BlockModel))
+        .distinct(owned.target)
+        .order_by(owned.target, owned.distance, owned.priority, owned.id)
+      )
+    if "relation" in options.entity_types and not (
+      options.filters and options.filters.has_conditions
+    ):
+      left, right = sa.orm.aliased(BlockModel), sa.orm.aliased(BlockModel)
+      edges = (
+        base.join(RelationModel, col(RelationModel.id) == t.relation)
+        .join(left, col(left.id) == col(RelationModel.from_))
+        .join(right, col(right.id) == col(RelationModel.to_))
+        .where(*self._vector_eligible(left, right))
+        .with_only_columns(
+          null.label("block_id"),
+          t.relation.label("relation_id"),
+          distance,
+          t.relation.label("source_id"),
+          s.start_offset,
+          s.end_offset,
+        )
+        .distinct(t.relation)
+        .order_by(t.relation, distance, s.start_offset)
+      )
+      if relation_ids is not None:
+        edges = edges.where(t.relation.in_(relation_ids))
+      branches.append(edges)
+    if not branches:
+      return None
+    return (branches[0] if len(branches) == 1 else sa.union_all(*branches)).subquery()
+
   def candidates(
     self,
     profile: EmbeddingProfileModel,
-    query_vector: Vector,
+    query_vector: QueryEmbedding,
     options: VectorRetrievalOptions,
     *,
     per_type_limit: int | None = None,
+    rules=None,
   ):
     """Keep ids and distances until after the global Block/Relation page is selected."""
-    vector = sqlalchemy.bindparam("query_vector", query_vector, type_=VECTOR())
+    if profile.segmented:
+      return self._passage_candidates(
+        profile, (query_vector.first, *query_vector.rest), options, rules or {}
+      )
+    vector = sqlalchemy.bindparam("query_vector", query_vector.first, type_=VECTOR())
     branches = []
     if "block" in options.entity_types:
       blocks, distance = self._block_matches(profile, vector, options)
@@ -279,13 +395,18 @@ class SemanticRetrievalRepository(Repository):
   async def retrieve_matches(
     self,
     profile: EmbeddingProfileModel,
-    query_vector: Vector,
+    query_vector: QueryEmbedding,
     options: VectorRetrievalOptions,
     *,
     window: RankWindow,
-  ) -> list[tuple[BlockModel | RelationModel, float]]:
+    rules=None,
+  ) -> list[tuple[BlockModel | RelationModel, float, PassageEvidence | None]]:
     hits = self.candidates(
-      profile, query_vector, options, per_type_limit=window.offset + window.fetch_size
+      profile,
+      query_vector,
+      options,
+      per_type_limit=window.offset + window.fetch_size,
+      rules=rules,
     )
     if hits is None:
       return []
@@ -303,15 +424,41 @@ class SemanticRetrievalRepository(Repository):
       .outerjoin(RelationModel, col(RelationModel.id) == page.c.relation_id)
       .order_by(*self.order(page))
     )
+    if profile.segmented:
+      statement = statement.add_columns(
+        page.c.source_id, page.c.start_offset, page.c.end_offset
+      )
     return [
-      (block if block is not None else relation, distance)
-      for block, relation, distance in await self._session.execute(statement)
+      (
+        row[0] if row[0] is not None else row[1],
+        row[2],
+        PassageEvidence(source=row[3], start=row[4], end=row[5])
+        if profile.segmented
+        else None,
+      )
+      for row in await self._session.execute(statement)
     ]
 
   async def relation_distances(
-    self, profile: EmbeddingProfileModel, query_vector: Vector, ids: tuple[int, ...]
+    self,
+    profile: EmbeddingProfileModel,
+    query_vector: QueryEmbedding,
+    ids: tuple[int, ...],
   ) -> dict[int, float]:
-    statement, _ = self._fresh_relation_distances(profile, query_vector)
+    if profile.segmented:
+      hits = self._passage_candidates(
+        profile,
+        (query_vector.first, *query_vector.rest),
+        VectorRetrievalOptions(entity_types=frozenset({"relation"})),
+        {},
+        ids,
+      )
+      assert hits is not None
+      rows = await self._session.execute(
+        sqlalchemy.select(hits.c.relation_id, hits.c.distance)
+      )
+      return {identity: distance for identity, distance in rows}
+    statement, _ = self._fresh_relation_distances(profile, query_vector.first)
     result = await self._session.execute(statement.where(col(RelationModel.id).in_(ids)))
     return {cast(int, relation.id): distance for relation, distance in result}
 

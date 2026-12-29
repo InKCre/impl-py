@@ -2,7 +2,74 @@
 
 同一资料可以有多套向量。每个 Profile 绑定模型和维数，写入与查询须保持同一向量空间。更换权重、分词器或文档投影规则时，另建 Profile，重新建索引并验收后再切换。不同空间的分数不能直接比较。
 
-## 运行本地模型
+## 启用自动分段索引
+
+先完成数据库迁移和运行角色授权。已有 Profile 的 `segmented` 默认为 false，升级不会启动计费。启用时，Core 用已有 Resolver 的词法投影建立索引，按块和有向关系维护。用户选择云端模型后，现有和新增来源、手工资料、邮件、笔记、日历、任务及已提取的文字都可能发送给该模型。沿用解释器的 `vector_index` 声明，任一端禁用向量时关系也跳过。无来源标记的资料正常参加。索引器不另行触发正文采集、OCR、转录、摘要或媒体原件上传。
+
+Heroku 的正式适配器是 `core.heroku-inference.v2`，供应商配置为 `{}`。在 Core 的运行环境提供 `INFERENCE_KEY` 或 `EMBEDDING_KEY` 和正数 `HEROKU_INFERENCE_MONTHLY_USD`。目前调用美国区的 `cohere-embed-multilingual`，1024 维。密钥和月预算都不写入供应商记录。按[价目表](https://elements.heroku.com/addons/heroku-inference)、[嵌入接口](https://devcenter.heroku.com/articles/heroku-inference-api-v1-embeddings)和 [Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html) 的输入上限，每次物理请求最多 96 条，每条按 512 token、每百万输入 token 0.10 美元预占。切分按段落和句末优先，用 480 个 UTF-8 字节作为单条保守上界。长查询分别匹配各段，要求单个向量的脚本临时投影使用分段均值归一化。
+
+同一库的 Heroku 供应商别名、文档、查询、手动作业和检索程序共用账户账本。每次发送前在短事务内锁定账户并预占，提交后才联网。可信回执按实际用量结算，未知结果保留预占并跨 UTC 月继续占用。超出预占的回执阻止后续调用。预算控制限于经过本库 AIManager 的调用，其他库、密钥的外部使用以及平台资源另计。更换价目时更新适配器，在新价格生效前核验计量单位。账本不保存输入或向量。
+
+下例为新建一个空间的完整 SQL。执行一次即可，已有模型可直接引用。首次启用分段或变更该空间的模型和维度时，初始化事务会等待进行中的块和关系写入，并在登记完存量目标前暂缓新写入。请单独提交该事务，向量计算在提交后异步进行。创建分段 Profile 后，具备执行能力的 Core 即可后台索引。可以先用显式 Profile 验收，再切默认。
+
+```sql
+WITH provider AS (
+  INSERT INTO inkcre.ai_providers (name, dialect, config)
+  VALUES ('Managed embeddings', 'core.heroku-inference.v2', '{}') RETURNING id
+), model AS (
+  INSERT INTO inkcre.ai_models (provider, native_model_id, capabilities)
+  SELECT id, 'cohere-embed-multilingual',
+    '[{"type":"embedding","input_modalities":["text"],"output_modalities":["vector"]}]'::jsonb
+  FROM provider RETURNING id
+)
+INSERT INTO inkcre.embedding_profiles (name, ai_model, dimensions, segmented)
+SELECT 'Multilingual passages', id, 1024, true FROM model RETURNING id;
+```
+
+用实际返回的 ID 替换示例中的 42。切换前记录旧配置。更换供应商时新建独立的模型和 Profile，待覆盖满足要求再切换。
+
+```sql
+INSERT INTO inkcre.configs (key, schema, value)
+VALUES ('semantic_retrieval', 'core.semantic_retrieval.config.v1', '{"default_profile":42}')
+ON CONFLICT (key) DO UPDATE SET schema = excluded.schema, value = excluded.value;
+```
+
+### 日常维护与检索
+
+- Core 和 PostgREST 写入均在同一事务内撤销旧版本的可见性。数据库只记录待办。删除块和关系会级联删除派生片段。索引只消费版本相符的词法记录，请保持自动词法维护可用。资料的可读文字发生变化时，使用同一目标、同一 Profile 已有的相同片段，缺失部分分批补齐。完成前整份资料的该代片段都不会参与排序。
+- 既有 Core Job 执行器同时处理回填和更新。常规调度与按需模式共用作业。按需模式在启动、唤醒、本进程提交和恢复检查时发现工作。外部静默写入最晚由已有的 20 分钟恢复检查发现，休眠期间积压。默认每 60 秒检查，每轮最多 100 个输入、每批 20 个，单轮上限不限制总量。将 `SEMANTIC_RETRIEVAL_MAINTENANCE_INTERVAL_SECONDS` 设为 0 可关闭自动调度。未结任务的认领在 5 分钟后失效。
+- 使用 MCP 的 `features` 选择词法、语义或混合。纯词法不调用模型。分段索引尚无可查片段时，语义查询会提示不可用，不发送查询文本。混合查询遇到语义不可用时保留词法和错误说明。语义命中先在同一资料内取最佳片段，再参与全局排名与分页。来源归属实时按 Resolver 声明计算，显式块过滤保留原件。HTTP 的 `passage` 给出原块或关系 ID 和可读投影内从零计数的字符区间，包含起点、排除终点。相似度是近邻证据，判断事实时仍需核对原件。
+- 暂停外发可禁用对应 AI Provider 或模型。仅切换查询默认值不会停止此前 Profile 的后台维护。撤销分段索引时将该 Profile 的 `segmented` 设为 false，会删除其派生片段和进度。原资料、其他空间及费用账本保留。旧版 Peer 只实现单向量表，请把分段空间的读写交给支持该格式的 Core。
+
+### 核对覆盖和费用
+
+在拥有内部表读取权限的连接执行以下只读查询。按主语的直接管理来源归类，来源为空包括手工资料和只有间接归属的正文。多来源保存为一组，数量相加不会重复计算。待补全、重试和明确跳过均保留独立原因。
+
+```sql
+WITH managed AS (
+  SELECT r.to_ AS block, array_agg(DISTINCT s.id ORDER BY s.id) AS sources
+  FROM inkcre.relations r JOIN inkcre.sources s ON s.block = r.from_
+  WHERE r.content = 'manages' GROUP BY r.to_
+)
+SELECT t.profile, m.sources, b.resolver, t.relation IS NOT NULL AS is_relation,
+       coalesce(t.reason, CASE WHEN t.due_at IS NULL THEN 'ready' ELSE 'pending' END) AS state,
+       count(*) AS targets, min(t.changed_at) FILTER (WHERE t.due_at IS NOT NULL) AS oldest,
+       max(t.indexed_at) AS last_success
+FROM inkcre_internal.semantic_index_targets t
+LEFT JOIN inkcre.relations r ON t.relation = r.id
+JOIN inkcre.blocks b ON b.id = coalesce(t.block, r.from_)
+LEFT JOIN managed m ON m.block = b.id
+GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5;
+
+SELECT account, purpose, count(*) AS requests, sum(input_tokens) AS tokens,
+       count(*) FILTER (WHERE settled_nusd IS NULL) AS unresolved,
+       sum(coalesce(settled_nusd, reserved_nusd)) / 1000000000.0 AS committed_usd
+FROM inkcre_internal.ai_cost_reservations
+WHERE period = date_trunc('month', now() AT TIME ZONE 'UTC')::date OR settled_nusd IS NULL
+GROUP BY account, purpose;
+```
+
+## 可选的本地模型
 
 仅在负责推理的 Python Peer 安装可选依赖。已验证的 CPU 组合为 Python 3.12、onnxruntime 1.32.0、tokenizers 0.22.2 及项目已有的 NumPy。在受信目录放入 [multilingual-e5-small 的这一版文件](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3) 中的 `tokenizer.json` 和 `onnx/model.onnx`，两者在本地同级存放。启动该 Peer 时注册一次。
 
@@ -17,13 +84,13 @@ register_multilingual_e5(Path("/srv/models/multilingual-e5-small"))
 
 跨语言查询若明显偏向同语种文本，可在供应商配置中提供 `han_query_baseline`。它是独立编写的通用问句数组，最多 64 句，每句最多 256 字符。不要使用历史查询或敏感内容。仅对包含基本汉字的查询减去样本均值并重新归一化，向量太短时保留原值。汉字检测不能区分中日文。应使用独立问题核对效果，校准后的分数阈值也需单独验收。未配置时使用原始模型。
 
-## 选取资料与检索
+## 旧版单向量试验
 
 在已绑定 Core 的受信进程内调用 `SemanticRetrievalManager.index_selected_blocks(profile_id, approved, eligible=...)`。一次只交付一批经过审核的 Block ID 与投影全文映射。回调检查最新快照的来源、可见性及存储边界。先限制候选再投影，跳过已有的有效向量。投影不符时整批拒绝。写入时锁定并复查块和 Profile 版本。调用不会清空先前的记录，范围缩小时应另建索引或清理被移除项。获准索引的资料范围与查询时对词法结果的过滤范围相互独立。
 
 MCP 的 `query` 支持显式选择，例如 `{"query":"给网络摄像头做物体检测","features":["lexical","semantic"],"profile":42}`。替换为本库实际 ID。续查保持相同配置。Profile 只控制语义通道，词法和向量按原有规则融合，再分页。单一通道故障时查看 `errors`，以区分缺失与没有命中。
 
-## 受管调用
+## 旧版手动授权
 
 `core.heroku-inference.v1` 只支持 `cohere-embed-multilingual`，1024 维。它不能用作默认配置或全库维护，供应商配置必须为空对象。未在受信进程中显式建立 `heroku_embedding_trial` 上下文时，连指定该 Profile 的请求也不能调用模型。上下文只接受专用密钥、带时区的截止时间和分别核准的文档、问题原文。每一项按同一用途的批准次数消耗。不得从 HTTP 请求、MCP 或数据库供应商记录构造授权。不要在多个数据库中共用计费凭据。
 

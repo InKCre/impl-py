@@ -180,6 +180,12 @@ class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     )
   )
+  segmented: bool = sqlmodel.Field(
+    default=False,
+    sa_column=sqlalchemy.Column(
+      sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()
+    ),
+  )
   dimensions: int = sqlmodel.Field(
     sa_column=sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
   )

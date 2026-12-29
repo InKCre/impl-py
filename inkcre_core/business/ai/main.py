@@ -44,6 +44,7 @@ from .contracts import (
   InvalidAIProviderConfigError,
   UnknownAIDialectError,
 )
+from .segmentation import passages
 from .telemetry import model_attributes
 
 AdapterT = typing.TypeVar("AdapterT", bound=type[AIDialectAdapter])
@@ -197,6 +198,11 @@ class AIManager:
     return registration.adapter.embedding_mode if registration else "standard"
 
   @classmethod
+  def embedding_limits(cls, provider: AIProviderModel) -> tuple[int | None, int | None]:
+    adapter = cls._registration(provider.dialect).adapter
+    return adapter.max_input_bytes, adapter.max_batch_size
+
+  @classmethod
   async def can_execute(
     cls,
     model: AIModelID,
@@ -286,39 +292,70 @@ class AIManager:
       )
       if target.adapter.embedding_mode == "query" and purpose != "query":
         raise AIInputUnavailableError("This Peer can embed queries only")
-      batch = tuple(inputs)
-      request = target.adapter.prepare_embedding(
-        target.config,
-        target.model.native_model_id,
-        batch,
-        dimensions,
-        purpose,
-      )
-      reservation = None
-      if request.tariff is not None:
-        reservation = await reserve(request.tariff, purpose, len(batch))
-        span.set_attribute("inkcre.ai.reserved_nusd", reservation.ceiling)
-      # No retries or refunds on ambiguous outcomes (including cancellation).
-      vectors, tokens = await request.send()
-      if reservation is not None:
-        if tokens is None:
-          raise AIOutputContractError("Missing metered embedding receipt")
-        await settle(reservation, tokens)
-        span.set_attribute("inkcre.ai.settled_nusd", tokens * reservation.tariff.token_nusd)
-      if len(vectors) != len(inputs):
-        raise AIOutputContractError(
-          f"Embedding result count {len(vectors)} does not match input count {len(inputs)}"
+      limit = target.adapter.max_input_bytes
+      groups = [
+        [p.text for p in passages(value, limit)] if limit is not None else [value]
+        for value in inputs
+      ]
+      if not all(groups):
+        raise AIInputUnavailableError("Embedding input is empty")
+      texts = tuple(part for group in groups for part in group)
+      batch_size = target.adapter.max_batch_size or len(texts)
+      results: list[Vector] = []
+      for offset in range(0, len(texts), batch_size):
+        batch = texts[offset : offset + batch_size]
+        request = target.adapter.prepare_embedding(
+          target.config,
+          target.model.native_model_id,
+          batch,
+          dimensions,
+          purpose,
         )
-      for vector in vectors:
-        if len(vector) != dimensions:
-          raise AIOutputContractError(
-            f"Embedding dimension {len(vector)} does not match requested {dimensions}"
+        reservation = None
+        if request.tariff is not None:
+          reservation = await reserve(request.tariff, purpose, len(batch))
+          span.set_attribute("inkcre.ai.reserved_nusd", reservation.ceiling)
+        # No retries or refunds on ambiguous outcomes (including cancellation).
+        vectors, tokens = await request.send()
+        if reservation is not None:
+          if tokens is None:
+            raise AIOutputContractError("Missing metered embedding receipt")
+          await settle(reservation, tokens)
+          span.set_attribute(
+            "inkcre.ai.settled_nusd", tokens * reservation.tariff.token_nusd
           )
-        if not vector or not all(math.isfinite(value) for value in vector):
-          raise AIOutputContractError("Embedding vectors must be finite and non-empty")
-        if not any(value != 0 for value in vector):
-          raise AIOutputContractError("Embedding vectors must be non-zero")
-      return vectors
+        if len(vectors) != len(batch):
+          raise AIOutputContractError(
+            f"Embedding result count {len(vectors)} does not match input count {len(batch)}"
+          )
+        for vector in vectors:
+          if len(vector) != dimensions:
+            raise AIOutputContractError(
+              f"Embedding dimension {len(vector)} does not match requested {dimensions}"
+            )
+          if not vector or not all(math.isfinite(value) for value in vector):
+            raise AIOutputContractError("Embedding vectors must be finite and non-empty")
+          if not any(value != 0 for value in vector):
+            raise AIOutputContractError("Embedding vectors must be non-zero")
+        results.extend(vectors)
+      if len(texts) == len(inputs):
+        return tuple(results)
+      # Callers requesting a single vector (e.g. a program projection) retain
+      # their one-to-one contract. Passage search supplies separate inputs.
+      merged: list[Vector] = []
+      at = 0
+      for group in groups:
+        values = results[at : at + len(group)]
+        at += len(group)
+        if len(values) == 1:
+          merged.append(values[0])
+          continue
+        mean = tuple(math.fsum(axis) / len(group) for axis in zip(*values))
+        norm = math.hypot(*mean)
+        if not norm:
+          raise AIOutputContractError("Cannot combine opposing embeddings")
+        merged.append(tuple(item / norm for item in mean))
+      return tuple(merged)
 
   @classmethod
   async def chat(
