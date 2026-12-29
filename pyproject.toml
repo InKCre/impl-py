@@ -110,7 +110,7 @@ format = { cmd = "ruff format .", help = "用 Ruff 格式化 Python 文件" }
 "format:check" = { cmd = "ruff format --check .", help = "只检查 Python 格式" }
 typecheck = { cmd = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no", help = "用 Pyrefly 检查静态类型" }
 test = { cmd = "python -m pytest -q {args}", help = "向 pytest 传入路径或筛选条件" }
-"test:offline" = { cmd = "python -m pytest -q -m 'not database and not acceptance'", help = "跳过数据库和显式验收" }
+"test:offline" = { cmd = "python -m scripts.database_tests --offline {args}", help = "跳过数据库和显式验收" }
 "test:s3" = { help = "用本机 gofakes3 验证存储", shell = """
 set -eu
 version=v1.3.0

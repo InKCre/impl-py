@@ -5,7 +5,7 @@
 <a id="shared-runtime-boundary-diagnostics"></a>
 ## 独占 PostgreSQL 回归
 
-在 Python 工作树根目录执行。可在 `--isolated` 后加 pytest 路径、`-k` 或 `-x`。只想找用例时，用 `pdm run test:database --collect-only`。下列测试命令加 `--help` 或 `--collect-only` 都不会启动数据库。
+在 Python 工作树根目录执行。可在 `--isolated` 后加路径、`-k`、`-m` 或 `-x`。离线、数据库、邮件和各项真实模型验收都有固定范围。路径和 `-m` 只在当前范围内筛选。只想找用例时，用 `pdm run test:database --collect-only`。下列测试命令加 `--help` 或 `--collect-only` 都不会启动数据库。
 
 ```bash
 pdm run test:database --isolated
@@ -18,10 +18,10 @@ pdm run test:database --isolated tests/test_readiness.py
 
 ### 单跑通过，整套失败
 
-用固定种子混排离线和数据库用例，检查上一个用例是否留下日志配置、全局注册或已提交的数据。默认顺序不变。
+用 `--with-offline` 明确加入离线用例，再用固定种子混排，检查上一个用例是否留下日志配置、全局注册或已提交的数据。默认顺序不变。
 
 ```bash
-pdm run test:database --isolated -m 'not acceptance' --random-order-bucket=global --random-order-seed=9 -xv
+pdm run test:database --isolated --with-offline --random-order-bucket=global --random-order-seed=9 -xv
 ```
 
 复现时保留同一提交、筛选条件和种子。把 `--isolated` 换成 `--collect-only` 并去掉 `-xv`，可直接查看执行顺序。缩小范围时，把可疑前置用例和失败用例的完整 ID 按先后传给同一命令，去掉两个 `--random-order-*` 参数。
@@ -92,7 +92,7 @@ docker run --rm --pull never "$(jq -er .image "$receipt")" python scripts/contai
 
 - 验证邮件图、刊物分组和自动展开用 `pdm run test:database --isolated tests/extensions/mail`。这些场景使用本地数据，不需要邮箱、Dovecot 或模型凭据。
 - 运行 `pdm run test:mail` 需要支持 IMAP 的 Dovecot 2.4（已用 2.4.5 验证）。将 `dovecot` 加入 `PATH`，或让 `INKCRE_DOVECOT_ACCEPTANCE_ROOT` 指向含 `install/sbin/dovecot` 的目录。命令启动临时实例和独占的 `inkcre_mail_acceptance` 库，只向回环地址发送测试邮件。可用 `INKCRE_ACCEPTANCE_WORK_ROOT` 指定已有的临时目录。手工选库时，邮件验收会核对实际库名含有 `mail_acceptance`，再允许清空图。
-- 只看 [IMAP → Job → 图 → 读取](../../tests/extensions/mail/acceptance/test_mail_vertical.py) 这一条路径时，用 `pdm run test:mail -k mail_collection_backfill_and_materialization`。加 `--collect-only` 可在启动数据库和邮箱前确认选择。排错时按 [Job 诊断范围](../30-unit-tdd/mail-extension.md#增量采集与排错) 区分同步、删除和已读回写。
+- 单独运行邮件用例时可直接传入文件路径或完整的 pytest 用例 ID。只看 [IMAP → Job → 图 → 读取](../../tests/extensions/mail/acceptance/test_mail_vertical.py) 这一条路径时，用 `pdm run test:mail -k mail_collection_backfill_and_materialization`。加 `--collect-only` 可在启动数据库和邮箱前确认选择。排错时按 [Job 诊断范围](../30-unit-tdd/mail-extension.md#增量采集与排错) 区分同步、删除和已读回写。
 - `pdm run test:s3` 启动本机的内存对象存储。首次运行需要 Go 1.24 以上。已有 gofakes3 时可将 `INKCRE_TEST_GOFAKES3` 设为可执行文件路径。
 - 验证 IPFS 时将 `INKCRE_TEST_KUBO` 设为 Kubo 的 `ipfs` 可执行文件路径，运行 `pdm run test tests/info_base/integration/test_ipfs_storage.py`。测试使用独立的临时仓库和离线守护进程。
 

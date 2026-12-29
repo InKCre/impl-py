@@ -1,7 +1,12 @@
-"""在当前工作树运行 PostgreSQL 回归。以下命令均可追加 pytest 参数。
+"""在当前工作树运行测试。可追加路径、-k 和 -m 来缩小范围。
+
+pdm run test:offline
+  运行离线测试，不需要数据库或外部服务。
 
 pdm run test:database --isolated
   用 Docker Compose 启动并回收独占数据库。可追加测试路径和 -k 表达式。
+pdm run test:database --isolated --with-offline
+  在同一进程混跑离线和数据库用例，排查测试间的影响。
 pdm run test:mail
   验收邮件采集、回填和附件。需要 Dovecot 2.4。
 pdm run test:accounting
@@ -21,12 +26,14 @@ pdm run test:database
 
 import argparse
 from contextlib import AsyncExitStack, ExitStack
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 import pytest
 from sqlalchemy.engine import make_url
@@ -92,7 +99,7 @@ def start_isolated(cleanup: ExitStack | AsyncExitStack, database: str) -> None:
   )
 
 
-def run_tests(args: list[str]) -> int:
+def report_database() -> None:
   for label, variable in (
     ("Runtime", "INKCRE_TEST_DATABASE_URL"),
     ("Migration", "MIGRATION_DATABASE_URL"),
@@ -112,7 +119,38 @@ def run_tests(args: list[str]) -> int:
       f"database={url.query.get('dbname', url.database)!r}",
       flush=True,
     )
-  return pytest.main(["-q", "-rs", *args])
+
+
+type _Group = Literal["offline", "database", "acceptance"]
+
+
+@dataclass(frozen=True)
+class _Suite:
+  groups: tuple[_Group, ...]
+  root: Path | None = None
+
+  def run(self, filters: list[str]) -> int:
+    # A positional directory would add ALL its tests even with a single node ID.
+    defaults = ["-o", f"testpaths={self.root}"] if self.root else []
+    return pytest.main(["-q", "-rs", *defaults, *filters], plugins=[self])
+
+  def includes(self, item: pytest.Item) -> bool:
+    if self.root and not item.path.is_relative_to(self.root.absolute()):
+      return False
+    if item.get_closest_marker("acceptance"):
+      return "acceptance" in self.groups
+    return ("database" if item.get_closest_marker("database") else "offline") in self.groups
+
+  def pytest_collection_modifyitems(
+    self, config: pytest.Config, items: list[pytest.Item]
+  ) -> None:
+    # Independent of -m so an extra filter can only narrow the selected suite.
+    selected, skipped = [], []
+    for item in items:
+      (selected if self.includes(item) else skipped).append(item)
+    if skipped:
+      config.hook.pytest_deselected(items=skipped)
+      items[:] = selected
 
 
 def main(args: list[str]) -> int:
@@ -120,30 +158,36 @@ def main(args: list[str]) -> int:
     description=__doc__,
     formatter_class=argparse.RawDescriptionHelpFormatter,
     allow_abbrev=False,
+    fromfile_prefix_chars="@",
   )
   parser.add_argument("--isolated", action="store_true", help="临时创建并回收独占数据库")
   group = parser.add_mutually_exclusive_group()
+  group.add_argument("--offline", action="store_true", help="离线回归")
+  group.add_argument(
+    "--with-offline", action="store_true", help="在数据库回归中加入离线测试"
+  )
   group.add_argument("--mail", action="store_true", help="邮件验收，自动使用临时库")
   group.add_argument("--live", metavar="PATH", help="真实模型验收路径，可能产生费用")
   options, filters = parser.parse_known_args(args)
-  if options.live:
-    tests = ["-m", "acceptance", options.live, *filters]
-  elif options.mail:
-    tests = ["tests/extensions/mail", *filters]
+  collect = {"--co", "--collect-only"}.intersection(filters)
+  if options.offline:
+    return _Suite(("offline",)).run(filters)
+  if options.mail:
+    suite = _Suite(("offline", "database", "acceptance"), Path("tests/extensions/mail"))
+  elif options.live:
+    suite = _Suite(("acceptance",), Path(options.live))
   else:
-    tests = ["-m", "database", *filters]
-  if {"--co", "--collect-only"}.intersection(filters) or (
-    options.live and not options.isolated
-  ):
-    return pytest.main(["-q", "-rs", *tests])
-  if not (options.isolated or options.mail):
-    return run_tests(tests)
-  try:
-    with ExitStack() as cleanup:
-      start_isolated(cleanup, "inkcre_mail_acceptance" if options.mail else "inkcre")
-      return run_tests(tests)
-  except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-    raise SystemExit(f"Isolated database failed: {error}") from None
+    suite = _Suite(("database", "offline") if options.with_offline else ("database",))
+
+  with ExitStack() as cleanup:
+    if not collect and (options.isolated or options.mail):
+      try:
+        start_isolated(cleanup, "inkcre_mail_acceptance" if options.mail else "inkcre")
+      except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Isolated database failed: {error}") from None
+    if not collect and (not options.live or options.isolated):
+      report_database()
+    return suite.run(filters)
 
 
 if __name__ == "__main__":
