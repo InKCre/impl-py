@@ -35,7 +35,7 @@ svc dev up database --workspace .
 pdm run dev:database status
 ```
 
-初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。
+初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。只有构建镜像时才会上传源码。
 
 `pdm run dev:database ensure` 仅在地址变化时更新开发 Peer 的 `http_public_base_url`，保留 `extension_registry_url` 等其他设置。更新期间有其他写入时会重新读取配置。
 
@@ -50,6 +50,8 @@ pdm run dev:database status
 | 配置匹配，SSH 断开或容器换了端口 | 执行 `pdm run dev:database ensure`。命令按实际端口重建隧道，保留开发库和本地地址。若提示控制路径被占用，先核对工作树和进程，切勿直接删除该文件。 |
 
 `svc dev up` 会复用已完成的启动任务。直接重跑它可能一直等到超时。同一实例一次只接受一次启动、重置或停止操作。发生冲突时，先查状态再决定是否重试。其他实例和只读探测不受影响。
+
+**重置会清空开发数据和自定义 Peer 配置。** 确认要清空时运行 `pdm run dev:database reset <实例名> --yes`。省略实例名会选中当前工作树的 SVC 实例。命令暂停 Core 和 PostgREST，使用原镜像和卷恢复开发基线，并等到 Core 重新注册。中途失败时，用 `pdm run dev:database ensure <实例名>` 恢复服务。该命令无法找回已清空的数据。
 
 **`svc dev down database --workspace .` 会删除该工作树的开发数据库卷。** 需要保留数据时，只停止消费者。
 

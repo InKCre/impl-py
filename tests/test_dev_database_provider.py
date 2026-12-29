@@ -20,7 +20,9 @@ def _clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(key, raising=False)
 
 
-def test_stop_refuses_a_different_docker_daemon(tmp_path, monkeypatch):
+def test_destructive_commands_require_the_selected_instance_and_daemon(
+  tmp_path, monkeypatch, capsys
+):
   instance = "0123456789abcdef"
   monkeypatch.setattr(dev_database, "PROJECT_ROOT", tmp_path)
   monkeypatch.setenv("INKCRE_DATABASE_PROVIDER", "local")
@@ -42,8 +44,14 @@ def test_stop_refuses_a_different_docker_daemon(tmp_path, monkeypatch):
   monkeypatch.setattr(dev_database, "diagnose_database_provider", lambda _: current)
   monkeypatch.setattr(provider.ComposeProject, "run", lambda *_: pytest.fail("ran Compose"))
 
-  with pytest.raises(RuntimeError, match="Docker daemon"):
-    dev_database.stop(instance)
+  monkeypatch.setattr(
+    dev_database, "_svc_instance", lambda: pytest.fail("fell back to SVC")
+  )
+  for command in ("stop", "reset"):
+    assert dev_database.main([command, "", "--yes"]) == 1
+    assert "runtime identity" in capsys.readouterr().err
+    assert dev_database.main([command, instance, "--yes"]) == 1
+    assert "Docker daemon" in capsys.readouterr().err
   assert json.loads(path.read_text()) == record
 
 

@@ -359,22 +359,23 @@ def _configure_peer_advertisement(
   raise TimeoutError("core Peer did not publish the expected development capabilities")
 
 
+def _database(project: ComposeProject, *args: str, timeout: int) -> str:
+  return project.run(
+    "run",
+    "--rm",
+    "--no-deps",
+    "init",
+    "python",
+    "scripts/container.py",
+    "db",
+    *args,
+    timeout=timeout,
+  )
+
+
 def _readiness(state: Mapping[str, Any]) -> dict[str, Any]:
   result = json.loads(
-    _project(state).run(
-      "run",
-      "--rm",
-      "--no-deps",
-      "init",
-      "python",
-      "scripts/container.py",
-      "db",
-      "ready",
-      "--profile",
-      "development",
-      "--json",
-      timeout=45,
-    )
+    _database(_project(state), "ready", "--profile", "development", "--json", timeout=45)
   )
   if not isinstance(result, dict):
     raise RuntimeError("database readiness returned an invalid payload")
@@ -425,37 +426,18 @@ def _owned_state(instance: str) -> tuple[dict[str, Any], dict[str, str]]:
   return state, sources
 
 
-def ensure(instance: str) -> dict[str, Any]:
-  """Create or converge the exact runtime owned by this core-py worktree."""
-  instance = _validate_instance(instance)
-  directory = _runtime_directory(instance)
-  if (directory / "runtime.json").is_file():
-    state, sources = _owned_state(instance)
-    credentials = _read_json(directory / "credential.json")
-    _refresh_artifact_state(state)
-  else:
-    configured_provider, sources = resolve_database_provider()
-    diagnostics = _diagnose_provider(configured_provider, sources)
-    state, credentials = _new_state(instance, configured_provider, diagnostics)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    write_runtime_file(directory / "credential.json", _stable_json(credentials))
+def _save_runtime(state: dict[str, Any], *, converging: bool) -> None:
+  state["converging"] = converging
+  directory = _runtime_directory(state["identity"])
+  write_runtime_file(directory / "runtime.json", _stable_json(state))
 
-  state["converging"] = True
-  runtime_file = directory / "runtime.json"
-  write_runtime_file(runtime_file, _stable_json(state))
-  project = _configure_compose(state, credentials)
-  print(f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr)
-  project.run(
-    "up",
-    "--build",
-    "--detach",
-    "--remove-orphans",
-    "postgres",
-    "init",
-    "core",
-    "postgrest",
-    timeout=600,
-  )
+
+def _expose_runtime(
+  project: ComposeProject, state: dict[str, Any], credentials: Mapping[str, Any]
+) -> dict[str, Any]:
+  """Reconnect the published ports and wait for this Core to advertise them."""
+  instance = state["identity"]
+  directory = _runtime_directory(instance)
   remote_ports = {
     "postgres": project.port("postgres", 5432),
     "core": project.port("core", 8000),
@@ -477,7 +459,7 @@ def ensure(instance: str) -> dict[str, Any]:
     else None,
   )
   state["remote_ports"] = remote_ports
-  write_runtime_file(runtime_file, _stable_json(state))
+  _save_runtime(state, converging=True)
   print("Verifying Core, PostgREST and Peer capabilities", file=sys.stderr)
   _wait_for_runtime(state)
   _configure_peer_advertisement(state, credentials)
@@ -486,8 +468,40 @@ def ensure(instance: str) -> dict[str, Any]:
     raise RuntimeError("development database contract readiness failed")
   write_runtime_file(directory / "readiness.json", _stable_json(readiness))
   write_runtime_file(directory / "profile.json", _stable_json(_profile(state)))
-  state["converging"] = False
-  write_runtime_file(runtime_file, _stable_json(state))
+  _save_runtime(state, converging=False)
+  return readiness
+
+
+def ensure(instance: str) -> dict[str, Any]:
+  """Create or converge the exact runtime owned by this core-py worktree."""
+  instance = _validate_instance(instance)
+  directory = _runtime_directory(instance)
+  if (directory / "runtime.json").is_file():
+    state, sources = _owned_state(instance)
+    credentials = _read_json(directory / "credential.json")
+    _refresh_artifact_state(state)
+  else:
+    configured_provider, sources = resolve_database_provider()
+    diagnostics = _diagnose_provider(configured_provider, sources)
+    state, credentials = _new_state(instance, configured_provider, diagnostics)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_runtime_file(directory / "credential.json", _stable_json(credentials))
+
+  _save_runtime(state, converging=True)
+  project = _configure_compose(state, credentials)
+  print(f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr)
+  project.run(
+    "up",
+    "--build",
+    "--detach",
+    "--remove-orphans",
+    "postgres",
+    "init",
+    "core",
+    "postgrest",
+    timeout=600,
+  )
+  _expose_runtime(project, state, credentials)
   return {
     "status": "ok",
     "runtime": state,
@@ -558,24 +572,15 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
   if not confirmed:
     raise ValueError("reset requires --yes")
   state, _ = _owned_state(_validate_instance(instance))
-  _project(state).run(
-    "run",
-    "--rm",
-    "--no-deps",
-    "init",
-    "python",
-    "scripts/container.py",
-    "db",
-    "reset-dev",
-    "--confirm",
-    "reset-development-data",
-    timeout=120,
-  )
-  readiness = _readiness(state)
-  write_runtime_file(
-    _runtime_directory(instance) / "readiness.json", _stable_json(readiness)
-  )
-  return readiness
+  credentials = _read_json(_runtime_directory(instance) / "credential.json")
+  project = _project(state)
+  _save_runtime(state, converging=True)
+  # Reset removes the serving Peer as well as application data. Stop writers
+  # first, then register a fresh Core against the same volume and image.
+  project.run("stop", "core", "postgrest")
+  _database(project, "reset-dev", "--confirm", "reset-development-data", timeout=120)
+  project.run("up", "--detach", "--no-build", "--no-deps", "core", "postgrest")
+  return _expose_runtime(project, state, credentials)
 
 
 def stop(instance: str) -> dict[str, Any]:
@@ -680,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_instance = arguments.instance
     if raw_instance is None and arguments.command == "probe":
       raw_instance = _single_runtime_instance()
-    instance = _validate_instance(raw_instance or _svc_instance())
+    instance = _validate_instance(_svc_instance() if raw_instance is None else raw_instance)
     if arguments.command in ("probe", "status"):
       exit_code, result = status(instance, probe=arguments.command == "probe")
     else:
