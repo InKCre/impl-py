@@ -649,7 +649,12 @@ async def test_program_pages_across_seed_evidence_and_scan_boundaries(
     assert [item.entity for item in last.items or ()] == [
       f"block:{key}" for key in ids[101:104]
     ]
-  tail = await check(f'scan(Block.resolver == "{resolver}", limit=5, offset=500)')
+  # Reused lists can exceed the protocol's 65,535 parameters even on a short page.
+  tail = await check(
+    f'cond = Block.resolver.in_(["x"] * 511 + ["{resolver}"])\n'
+    "for _ in range(7):\n  cond = cond | cond\n"
+    "scan(cond, limit=5, offset=500)"
+  )
   assert [item.entity for item in tail.items or ()] == [f"block:{key}" for key in ids[500:]]
   text = await check(f"fetch({source})[0].text(offset=12000, length=20)")
   assert text.value == "尾页"
