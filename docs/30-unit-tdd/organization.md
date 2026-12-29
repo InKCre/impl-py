@@ -78,10 +78,12 @@ Agent 将频道正文与图标签当作来源数据处理，保留时间戳、�
 
 ### 视频忠实文本与分页读取
 
-`core.resolver.video` 使用 `core.resolver.video.config.v1`，可独立配置 `transcript_model`、`text_model`
-和 `subtitle_lookup`。部署配置保留 OpenSubtitles 凭据原值，默认输出掩码，频道不可用日志记录失败类别。
+`core.resolver.video` 使用 `core.resolver.video.config.v1`，可独立配置语音转写 `transcript_model` 和画面文字识别 `text_model`。此版本不再通过文件指纹或标题查找公网字幕。需要其他语言的字幕时，请显式关联字幕文件。
+
+旧 Peer 仍可能读取同一份配置并访问 OpenSubtitles。更新 OCR 或转写模型时，补丁会保留旧的 `subtitle_lookup` 字段。确认所有 Peer 都已升级后，可将其设为 `null` 并撤销旧凭据。已授权的配置读取接口会返回存储原值，请勿将输出粘贴到日志。
+
 `get_faithful_text` 优先复用已确认且完整的物化文本。图内字幕仅采信显式出站 `video --subtitle-->` 边（`core.text.v1` 直接作为已确认字幕，字幕文件块规范化后以 `subtitle:linked:v1:{"source_block_id":...}` 落库），绝不把同父节点或非 `subtitle` 邻接块当作字幕归属。
-内嵌字幕落库为裸 `subtitle` 边；公网字幕匹配（OpenSubtitles）落库为 `subtitle:external:v1:<json>`，在关系上保留提供方、匹配方式（`moviehash` 或 `title_query`）、外部文件 ID、语言、匹配标题及查询或哈希依据。
+内嵌字幕落库为裸 `subtitle` 边。历史 `subtitle:external:v1:<json>` 关系继续保留提供方、匹配方式（`moviehash` 或 `title_query`）、外部文件 ID 及其他匹配依据。
 仅已确认字幕（裸 `subtitle` 或 `subtitle:linked:v1:`）默认跳过音频分段转写；外部匹配字幕可复用但不会压制已配置的音频转写，也可通过 `include_transcript_with_subtitle` 或 `refresh=True` 显式请求转写。
 音频分段转写与关键帧 OCR 独立执行：全部单元成功时以裸 `transcript` / `text` 边连接 `core.text.v1` 子块；若部分单元失败但已有非空文本，则以 `transcript:partial:v1:<json>` / `text:partial:v1:<json>` 落库，记录 `completed_units`、`failed_units` 与 `total_units`。
 读取时完整通道优先于部分通道，已确认字幕优先于外部匹配字幕。常规物化遇到仅有部分结果的通道会重试补全（成功则升级为完整边，结果相同则去重，重试为空则保留既有部分结果）；`materialize_missing=False` 仅读取已物化子块并如实返回 `complete=false` 及覆盖统计。刷新会追加有变化的非空文本。

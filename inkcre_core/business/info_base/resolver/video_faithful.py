@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 import json
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from urllib.parse import unquote, urlsplit
@@ -18,7 +18,6 @@ from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart, JSONValue
 from inkcre_core.schemas.info_base.block import BlockID, BlockModel
 
 from .main import ResolverManager
-from .subtitle_lookup import OpenSubtitlesLookupConfig, OpenSubtitlesLookupProvider
 from .video_media import (
   VideoKeyframe,
   extract_audio_chunks,
@@ -85,7 +84,7 @@ class VideoChannelRelation(NamedTuple):
 
 
 class ChannelRevision(NamedTuple):
-  kind: Literal["linked", "external", "partial"]
+  kind: Literal["linked", "partial"]
   metadata: dict[str, JSONValue]
 
   def encode(self, role: VideoTextRole) -> tuple[str, str]:
@@ -242,30 +241,6 @@ async def linked_subtitle(block_id: BlockID, subtitle: BlockModel, *, refresh: b
       cues = await asyncio.to_thread(parse_subtitles, raw)
       return format_timestamped_subtitles(cues)
   return ""
-
-
-async def media_subtitles(
-  block_id: BlockID,
-  solved: VideoSolvedContent,
-  lookup: OpenSubtitlesLookupConfig | None,
-  query: str | None,
-) -> tuple[str, ChannelRevision | None] | None:
-  if embedded_text := format_timestamped_subtitles(solved.subtitle_cues):
-    return embedded_text, None
-  if lookup is not None:
-    with channel_attempt(block_id, "public_subtitle"):
-      match = await OpenSubtitlesLookupProvider(lookup).lookup(
-        solved.content, query=query, video_duration_ms=solved.duration_ms
-      )
-      if match is not None and (text := format_timestamped_subtitles(match.cues)):
-        provenance = {
-          field.name: getattr(match, field.name)
-          for field in fields(match)
-          if field.name != "cues"
-        }
-        return text, ChannelRevision("external", provenance)
-      warn_channel(block_id, "public_subtitle", "no_matched_cues")
-  return None
 
 
 async def transcribe(

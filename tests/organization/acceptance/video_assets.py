@@ -1,28 +1,22 @@
 """Real video inputs for the credentialed video organization journeys."""
 
 from fractions import Fraction
-import hashlib
 from collections.abc import Iterable
 from pathlib import Path
 
 import av
 from av.stream import Stream
-import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from inkcre_core.business.info_base.resolver.video_media import SubtitleCue, parse_subtitles
 from tests.lexical_retrieval.acceptance.prepare_media_assets import prepare_assets
 
 
-ASSET_DIRECTORY = Path(__file__).parent / ".assets"
-SINTEL_URL = "https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4"
-SINTEL_SHA256 = "93df4e31869e879354a5055a8549fb9335df0f5f73f4963c9bf0db2c888bb704"
 SLIDE_TOPICS = (
   ("Orbital telemetry", "Collect sensor readings"),
   ("Packet validation", "Verify checksum and sequence"),
   ("Ground station handoff", "Forward verified telemetry"),
 )
-CAPTURE_TOPICS = (("Desktop notes", "Wednesday meeting checklist"),)
 
 
 def _nasa_without_subtitles(
@@ -90,8 +84,6 @@ def render_slides(
 ) -> Path:
   """Render repeated frames with distinct slide layouts and readable text."""
   with av.open(str(path), "w") as output:
-    # Default gop_size=1 keeps short captures large enough to send a genuine
-    # moviehash to OpenSubtitles; longer lecture fixtures use lower fps / larger GOP.
     stream = output.add_stream(
       "libx264", rate=rate, options={"g": str(gop_size), "crf": "16"}
     )
@@ -109,30 +101,4 @@ def render_slides(
           output.mux(packet)
     for packet in stream.encode(None):
       output.mux(packet)
-  return path
-
-
-def sintel_asset() -> Path:
-  """Download the pinned full Blender Foundation film, with no subtitle track."""
-  ASSET_DIRECTORY.mkdir(parents=True, exist_ok=True)
-  path = ASSET_DIRECTORY / "sintel-source.mp4"
-  if path.is_file():
-    with path.open("rb") as cached:
-      if hashlib.file_digest(cached, "sha256").hexdigest() == SINTEL_SHA256:
-        return path
-  temporary = path.with_suffix(".part")
-  try:
-    with (
-      httpx.stream("GET", SINTEL_URL, follow_redirects=True, timeout=90) as response,
-      temporary.open("wb") as target,
-    ):
-      response.raise_for_status()
-      checksum = hashlib.sha256()
-      for chunk in response.iter_bytes(1024 * 1024):
-        target.write(chunk)
-        checksum.update(chunk)
-    assert checksum.hexdigest() == SINTEL_SHA256, "Sintel asset digest changed"
-    temporary.replace(path)
-  finally:
-    temporary.unlink(missing_ok=True)
   return path

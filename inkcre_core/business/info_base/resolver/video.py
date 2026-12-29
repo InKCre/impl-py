@@ -5,6 +5,7 @@ from av.video.stream import VideoStream
 import pydantic
 
 from inkcre_core.business.deployment_config import DeploymentConfig
+from inkcre_core.configuration import PERSIST_CONFIG_SECRETS
 from inkcre_core.persistence.info_base.uow import graph_read_uow
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.info_base import BlockForm, BlockID, BlockModel, row_id
@@ -23,7 +24,6 @@ from .inspection import (
 )
 from .main import Resolver, ResolverManager
 from .materialization import materialize_text_child
-from .subtitle_lookup import OpenSubtitlesLookupConfig
 from .video_faithful import (
   ChannelRevision,
   VideoChannelCoverage,
@@ -35,6 +35,7 @@ from .video_faithful import (
 from .video_media import (
   SubtitleCue,
   extract_embedded_subtitle_cues,
+  format_timestamped_subtitles,
   VideoKeyframe,
 )
 
@@ -43,12 +44,38 @@ VIDEO_RESOLVER_CONFIG_KEY = "core.resolver.video"
 VIDEO_RESOLVER_CONFIG_SCHEMA = "core.resolver.video.config.v1"
 
 
+class _LegacySubtitleLookup(pydantic.BaseModel):
+  """Round-trip existing v1 settings for Peers still running the earlier resolver."""
+
+  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+  api_key: pydantic.SecretStr
+  username: str | None = None
+  password: pydantic.SecretStr | None = None
+  base_url: str = "https://api.opensubtitles.com/api/v1"
+  user_agent: str = "InKCre v0.15.0"
+  languages: tuple[str, ...] = ("zh-cn", "zh-tw", "en")
+
+  @pydantic.field_serializer("api_key", "password", when_used="json")
+  def serialize_credential(
+    self, value: pydantic.SecretStr | None, info: pydantic.FieldSerializationInfo
+  ) -> str | None:
+    if value is None:
+      return None
+    if info.context and info.context.get(PERSIST_CONFIG_SECRETS):
+      return value.get_secret_value()
+    return str(value)
+
+
 class VideoResolverConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
   text_model: int | None = None
   transcript_model: int | None = None
-  subtitle_lookup: OpenSubtitlesLookupConfig | None = None
+  subtitle_lookup: _LegacySubtitleLookup | None = pydantic.Field(
+    default=None,
+    description="Only used by older Peers. This resolver never queries subtitle services.",
+  )
 
 
 _CONFIG = DeploymentConfig(
@@ -369,9 +396,7 @@ class VideoResolver(
       "subtitle" in children and children["subtitle"].relation.preferred
     )
     needs_media_subtitle = needs("subtitle") and not linked
-    title = (
-      await self._title_hint() if needs_media_subtitle or include_media_facts else None
-    )
+    title = await self._title_hint() if include_media_facts else None
     config = await _CONFIG.get() or VideoResolverConfig()
 
     def transcript_model() -> int | None:
@@ -402,17 +427,9 @@ class VideoResolver(
         solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
 
     if solved is not None:
-      if needs_media_subtitle and (
-        subtitle := await video_faithful.media_subtitles(
-          self.block_id,
-          solved,
-          None if confirmed_subtitle else config.subtitle_lookup,
-          title,
-        )
-      ):
-        extracted, revision = subtitle
-        if await save("subtitle", extracted, revision):
-          confirmed_subtitle |= revision is None
+      if needs_media_subtitle:
+        if cues := format_timestamped_subtitles(solved.subtitle_cues):
+          confirmed_subtitle |= await save("subtitle", cues, None)
       if solved.has_audio and (model := transcript_model()) is not None:
         transcript = await video_faithful.transcribe(self.block_id, solved, model)
         await save("transcript", transcript.text, transcript.revision)

@@ -11,14 +11,11 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AlibabaModelStudioDialect
 from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.info_base.resolver import video_faithful
-from inkcre_core.business.info_base.resolver.subtitle_lookup import SubtitleLookupMatch
 from inkcre_core.business.info_base.resolver.tools import RESOLVER_TOOL
 from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
 )
-from inkcre_core.business.info_base.resolver.video_media import SubtitleCue
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
@@ -78,7 +75,6 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   video_contexts = {}
   read_pages: list[dict[str, Any]] = []
   asr_calls = []
-  lookup_calls = []
   ocr_text = _OCR
 
   async def chat(self, config, native_model_id, messages, tools, tool_choice):  # noqa: PLR0913
@@ -178,21 +174,9 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
     assert image.mime_type == "image/jpeg" and image.data.startswith(b"\xff\xd8")
     return OCRResult(text=ocr_text)
 
-  async def lookup(self, data, *, query, video_duration_ms):
-    lookup_calls.append(data)
-    return SubtitleLookupMatch(
-      cues=(SubtitleCue(0, 1000, "Matched public caption"),),
-      match_method="title_query",
-      external_file_id=7,
-      language="en",
-      query=query,
-      video_duration_ms=video_duration_ms,
-    )
-
   monkeypatch.setattr(AlibabaModelStudioDialect, "chat", chat)
   monkeypatch.setattr(AlibabaModelStudioDialect, "transcribe", transcribe)
   monkeypatch.setattr(AlibabaModelStudioDialect, "ocr", ocr)
-  monkeypatch.setattr(video_faithful.OpenSubtitlesLookupProvider, "lookup", lookup)
 
   await JobManager.sync_job_types()
   with TestSession() as db:
@@ -213,17 +197,18 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
     {
       "transcript_model": model_id,
       "text_model": model_id,
-      "subtitle_lookup": {
-        "api_key": "offline-subtitle-key",
-        "username": "offline",
-        "password": "offline-subtitle-password",
-      },
     },
   )
   assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
 
   subtitled_id = await _store_video(embedded)
   spoken_id = await _store_video(spoken, filename="Telemetry.mp4")
+  seed_relation(
+    spoken_id,
+    seed_block_id("[00:00] Matched public caption"),
+    'subtitle:external:v1:{"external_file_id":7,"match_method":"title_query",'
+    '"query":"Telemetry.mp4","provider":"opensubtitles"}',
+  )
   linked_id = await _store_video(silent)
   parent = seed_block_id('{"title":"Recovery drill"}')
   srt = await store_media(
@@ -258,7 +243,6 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
     await execute_job(EXPLICIT, {"block": video_id})
   assert chat_calls == [subtitled_id, spoken_id, linked_id]
   assert asr_calls == ["offline-media"]
-  assert lookup_calls == [spoken]
   assert _SUBTITLE in children(subtitled_id, "subtitle")[0].content
   assert _TRANSCRIPT in children(spoken_id, "transcript")[0].content
   (linked,) = children(linked_id, "subtitle")
@@ -292,7 +276,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   job = await execute_job(AUTOMATIC, {})
   assert job.state["selected"] == job.state["interpreted"] == 4
   assert chat_calls[3:] == [marked, *fallback]
-  assert "Matched public caption" in children(marked, "subtitle")[0].content
+  assert not children(marked, "subtitle")
   repeat = await execute_job(AUTOMATIC, {})
   assert repeat.state["selected"] == 0 and len(chat_calls) == 7
 

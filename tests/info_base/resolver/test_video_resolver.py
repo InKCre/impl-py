@@ -10,10 +10,6 @@ from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.resolver import video, video_faithful
-from inkcre_core.business.info_base.resolver.subtitle_lookup import (
-  OpenSubtitlesLookupConfig,
-  SubtitleLookupMatch,
-)
 from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
@@ -55,14 +51,13 @@ _SRT = "1\n00:00:04,000 --> 00:00:07,000\nLinked subtitle\n"
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("media_graph")]
 
 
-async def test_deployment_config_round_trips_credentials_without_exposing_them():
+async def test_patching_ocr_preserves_masked_legacy_settings_for_older_peers():
   view = await DeploymentConfigService.replace(
     VIDEO_RESOLVER_CONFIG_KEY, VIDEO_RESOLVER_CONFIG_SCHEMA, {"subtitle_lookup": _LOOKUP}
   )
   await DeploymentConfigService.patch(VIDEO_RESOLVER_CONFIG_KEY, {"text_model": 4})
   restored = await DeploymentConfigService.get(VIDEO_RESOLVER_CONFIG_KEY)
   assert isinstance(restored, VideoResolverConfig) and restored.text_model == 4
-  assert restored.subtitle_lookup == OpenSubtitlesLookupConfig.model_validate(_LOOKUP)
   with TestSession() as db:
     stored = db.get(DeploymentConfigModel, VIDEO_RESOLVER_CONFIG_KEY)
     assert stored is not None
@@ -217,60 +212,6 @@ async def test_only_configured_models_produce_timestamped_text(scene, available)
     assert not scene.asr_calls and not scene.ocr_calls and not scene.frame_extractions
 
 
-@pytest.fixture
-def lookup(scene, monkeypatch):
-  scene.config = VideoResolverConfig.model_validate(
-    {"transcript_model": 11, "text_model": 12, "subtitle_lookup": _LOOKUP}
-  )
-  provider = Mock(lookup=AsyncMock())
-  monkeypatch.setattr(
-    video_faithful, "OpenSubtitlesLookupProvider", lambda config: provider
-  )
-  return provider.lookup
-
-
-async def test_public_hash_match_preserves_provenance_and_does_not_suppress_asr(
-  scene, lookup
-):
-  lookup.return_value = SubtitleLookupMatch(
-    cues=(SubtitleCue(4000, 7000, "Linked subtitle"),),
-    match_method="moviehash",
-    external_file_id=9,
-    language="en",
-    release="Public edition",
-    moviehash="0000000000020000",
-    subtitle_end_ms=7000,
-    video_duration_ms=10000,
-  )
-  scene.fail_asr = {b"a", b"b"}
-
-  index = await scene.resolver.get_faithful_text_channels()
-  assert scene.asr_calls == [11, 11]
-  subtitle, _ = index.channels
-  assert subtitle.source == "external_lookup" and subtitle.complete
-  assert subtitle.provenance == {
-    "provider": "opensubtitles",
-    "match_method": "moviehash",
-    "external_file_id": 9,
-    "language": "en",
-    "release": "Public edition",
-    "moviehash": "0000000000020000",
-    "subtitle_end_ms": 7000,
-    "video_duration_ms": 10_000,
-  }
-  scene.fail_asr.clear()
-  result = await scene.resolver.get_faithful_text()
-  assert result.subtitle == "[00:04] Linked subtitle" and result.transcript
-  assert scene.asr_calls == [11] * 4
-  explicit = scene.seed_child("subtitle", "Confirmed caption")
-  seed_relation(scene.root.id, subtitle.block_id, scene.writes[0][0])
-  index = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
-  assert index.channels[0].block_id == explicit.id
-  assert index.channels[0].source == "confirmed"
-  lookup.assert_awaited_once()
-  assert scene.writes[0][0].startswith("subtitle:external:v1:")
-
-
 @pytest.mark.parametrize("refresh", [False, True])
 async def test_read_only_reads_latest_materialized_children(scene, monkeypatch, refresh):
   scene.seed_child("subtitle", "Old caption")
@@ -284,7 +225,6 @@ async def test_read_only_reads_latest_materialized_children(scene, monkeypatch, 
 
   monkeypatch.setattr(BlockModel, "get_hydrated_content", forbidden)
   monkeypatch.setattr(DeploymentConfigService, "get", forbidden)
-  monkeypatch.setattr(video_faithful, "OpenSubtitlesLookupProvider", forbidden)
 
   result = await scene.resolver.get_faithful_text(
     refresh=refresh, materialize_missing=False, include_transcript_with_subtitle=True
@@ -502,23 +442,14 @@ async def test_video_title_prefers_file_metadata_then_newest_usable_title(scene)
   assert (await scene.resolver.prepare_for_interpretation()).title_hint == "Sintel"
 
 
-async def test_partial_channels_retry_and_keep_complete_precedence(
-  scene, lookup, monkeypatch
-):
-  scene.root.content = "storage pointer"
-  scene.seed_child("Title", '{"title":"Launch briefing"}')
+async def test_partial_channels_retry_and_keep_complete_precedence(scene, monkeypatch):
   scene.fail_asr = {b"a"}
   scene.fail_ocr = {b"\x00"}
-  lookup.side_effect = RuntimeError("fake-password")
   warning = Mock()
   monkeypatch.setattr(video_faithful.LOGGER, "warning", warning)
 
   initial = await scene.resolver.get_faithful_text_channels()
-  lookup.assert_awaited_once_with(
-    scene.solved.content, query="Launch briefing", video_duration_ms=125_000
-  )
   assert {c.kwargs["extra"]["channel"] for c in warning.call_args_list} == {
-    "public_subtitle",
     "transcript_chunk",
     "ocr_frame",
   }
@@ -577,21 +508,31 @@ async def test_partial_channels_retry_and_keep_complete_precedence(
   )
 
 
-async def test_malformed_relation_and_blank_child_never_shadow_valid_channel(scene):
-  scene.config = VideoResolverConfig()
-  scene.seed_child(
-    'subtitle:external:v1:{"external_file_id":7,"match_method":"moviehash","provider":"opensubtitles"}',
-    "[00:01] External cue",
+async def test_historical_external_subtitle_keeps_provenance_without_suppressing_asr(scene):
+  role = (
+    'subtitle:external:v1:{"external_file_id":7,"match_method":"moviehash",'
+    '"provider":"opensubtitles"}'
   )
+  old = scene.seed_child(role, "[00:01] External cue")
   scene.seed_child("subtitle", "   ")
   scene.seed_child("subtitle:external:v1:not-json", "[00:02] Corrupted")
-
   channels = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
-  assert len(channels.channels) == 1
-  assert channels.channels[0].source == "external_lookup"
-  assert (await scene.resolver.get_faithful_text(materialize_missing=False)).subtitle == (
-    "[00:01] External cue"
-  )
+  (previous,) = channels.channels
+  assert previous.block_id == old.id and previous.source == "external_lookup"
+  assert previous.provenance == {
+    "provider": "opensubtitles",
+    "match_method": "moviehash",
+    "external_file_id": 7,
+  }
+  result = await scene.resolver.get_faithful_text()
+  assert result.subtitle == "[00:01] External cue" and result.transcript
+  assert scene.asr_calls == [11, 11]
+
+  explicit = scene.seed_child("subtitle", "Confirmed caption")
+  seed_relation(scene.root.id, old.id, role)
+  index = await scene.resolver.get_faithful_text_channels(materialize_missing=False)
+  assert index.channels[0].block_id == explicit.id
+  assert index.channels[0].source == "confirmed"
 
 
 @pytest.mark.parametrize(

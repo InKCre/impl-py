@@ -11,7 +11,6 @@ import time
 from typing import Any
 
 import av
-import httpx
 import openai
 import pytest
 
@@ -19,15 +18,11 @@ from inkcre_core.business.agent import READ_TOOL_OUTPUT_TOOL
 from inkcre_core.business.ai import AIOutputContractError, AIManager
 from inkcre_core.business.ai.dialects.openai_compatible import INLINE_MEDIA_MAX_BYTES
 from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.info_base.resolver import video_faithful
 from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
 )
 from inkcre_core.business.info_base.resolver import register_core_resolvers
-from inkcre_core.business.info_base.resolver.subtitle_lookup import (
-  OpenSubtitlesLookupProvider,
-)
 from inkcre_core.business.info_base.resolver.video_media import (
   extract_audio_chunks,
   format_timestamped_subtitles,
@@ -75,10 +70,8 @@ from tests.media import add_media
 from tests.database import TestSession, isolated_config, required_id
 
 from .video_assets import (
-  CAPTURE_TOPICS,
   nasa_assets,
   render_slides,
-  sintel_asset,
   srt_bytes,
 )
 
@@ -91,7 +84,6 @@ pytestmark = [
   pytest.mark.acceptance(
     "INKCRE_ACCEPTANCE_AI_API_KEY",
     "INKCRE_ACCEPTANCE_AI_BASE_URL",
-    "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
   ),
   pytest.mark.usefixtures("job_execution", "video_agent"),
 ]
@@ -101,38 +93,6 @@ pytestmark = [
 class ProviderCalls:
   ai: dict[str, list[str]] = field(default_factory=lambda: {"asr": [], "ocr": []})
   chat: list[dict[str, Any]] = field(default_factory=list)
-  subtitles: list[dict[str, Any]] = field(default_factory=list)
-
-
-class SubtitleTransport(httpx.AsyncHTTPTransport):
-  """Observe the production lookup's real HTTPS requests without retaining URLs."""
-
-  def __init__(self, calls: ProviderCalls) -> None:
-    super().__init__()
-    self._calls = calls
-
-  async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-    official = request.url.host in {"api.opensubtitles.com", "vip-api.opensubtitles.com"}
-    route = request.url.path.removeprefix("/api/v1/")
-    endpoint = (
-      route if official and route in {"subtitles", "login", "download"} else "subtitle_file"
-    )
-    event: dict[str, Any] = {"endpoint": endpoint}
-    if official:
-      event["host"] = request.url.host
-    if endpoint == "subtitles":
-      event["mode"] = "moviehash" if "moviehash" in request.url.params else "query"
-    elif endpoint == "download":
-      event["file_id"] = json.loads(request.content)["file_id"]
-    elif endpoint == "subtitle_file":
-      assert "api-key" not in request.headers and "authorization" not in request.headers
-    self._calls.subtitles.append(event)
-    response = await super().handle_async_request(request)
-    event["status"] = response.status_code
-    if endpoint == "subtitles" and response.is_success:
-      await response.aread()
-      event["hits"] = len(response.json()["data"])
-    return response
 
 
 @pytest.fixture(scope="module")
@@ -227,11 +187,6 @@ def calls(monkeypatch: pytest.MonkeyPatch, model_studio_slot) -> ProviderCalls:
     return result
 
   monkeypatch.setattr(AIManager, "chat", observed_chat)
-  monkeypatch.setattr(
-    video_faithful,
-    "OpenSubtitlesLookupProvider",
-    lambda config: OpenSubtitlesLookupProvider(config, transport=SubtitleTransport(calls)),
-  )
   return calls
 
 
@@ -262,9 +217,6 @@ def run_report(models) -> Iterator[dict[str, Any]]:
   for name in (
     "INKCRE_ACCEPTANCE_AI_API_KEY",
     "INKCRE_ACCEPTANCE_OPENAI_API_KEY",
-    "INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY",
-    "INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME",
-    "INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD",
     "INKCRE_TEST_DATABASE_URL",
   ):
     if value := os.getenv(name):
@@ -374,11 +326,6 @@ async def video_agent(models, empty_graph, seed_record):
   agent_id = required_id(agent.id)
 
   with isolated_config(*keys):
-    username = os.getenv("INKCRE_ACCEPTANCE_OPENSUBTITLES_USERNAME")
-    password = os.getenv("INKCRE_ACCEPTANCE_OPENSUBTITLES_PASSWORD")
-    assert bool(username) == bool(password), (
-      "Supply both optional OpenSubtitles login fields"
-    )
     await DeploymentConfigService.replace(
       MEDIA_INTERPRETATION_CONFIG_KEY,
       MEDIA_INTERPRETATION_CONFIG_SCHEMA,
@@ -390,12 +337,6 @@ async def video_agent(models, empty_graph, seed_record):
       {
         "transcript_model": model_ids["asr"],
         "text_model": model_ids["ocr"],
-        "subtitle_lookup": {
-          "api_key": os.environ["INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY"],
-          "username": username,
-          "password": password,
-          "languages": ["en"],
-        },
       },
     )
     assert await MediaInterpretationBehaviorResolver.can_handle_automatic()
@@ -626,84 +567,6 @@ async def test_large_video_automatic_linked_srt_and_revision(
     "unmarked_discovery": discovered,
     "graph": updated,
     "edited": {"id": edited.id, "from": edited.from_block_id, "to": edited.to_block_id},
-    "recognition": calls.ai,
-    "chat": calls.chat,
-  }
-
-
-async def test_opensubtitles_real_download_and_personal_capture_rejection(
-  tmp_path, calls, run_report
-):
-  movie_path = sintel_asset()
-  movie_media = _inspect(movie_path)
-  assert "subtitle" not in movie_media["streams"]
-  assert 880_000 <= movie_media["duration_ms"] <= 900_000
-  movie, movie_links = await _store(movie_path, title="Sintel")
-  movie_job = await execute_job(EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": movie})
-  movie_graph = await _graph(movie)
-  assert len(TIMESTAMP.findall(_faithful(movie_graph, "subtitle"))) >= 10
-  assert len(movie_graph["interpretation"]) == 1, calls.chat
-  (visual_samples,) = [
-    call["keyframes_ms"] for call in calls.chat if call.get("video") == movie
-  ]
-  assert visual_samples[-1] >= movie_media["duration_ms"] * 0.8
-  _markdown(movie_graph["interpretation"][0], ("sintel", "dragon", "scales", "journey"))
-  (external,) = movie_graph["subtitle"]
-  prefix = "subtitle:external:v1:"
-  assert external["relation_content"].startswith(prefix)
-  provenance = json.loads(external["relation_content"].removeprefix(prefix))
-  assert provenance["provider"] == "opensubtitles"
-  assert provenance["match_method"] in {"moviehash", "title_query"}
-  if provenance["match_method"] == "title_query":
-    assert provenance["query"] == "Sintel"
-  else:
-    assert provenance["moviehash"]
-  assert provenance["external_file_id"] > 0
-  assert provenance["subtitle_end_ms"] > 0
-  assert abs(provenance["video_duration_ms"] - movie_media["duration_ms"]) < 1_000
-  assert "text" in calls.ai["asr"], calls.ai["asr"]
-  assert _faithful(movie_graph, "transcript")
-  positive_requests = list(calls.subtitles)
-  succeeded = {
-    event.get("mode", event["endpoint"])
-    for event in positive_requests
-    if event.get("status") == 200
-  }
-  assert {"moviehash", "download", "subtitle_file"} <= succeeded
-  if provenance["match_method"] == "title_query":
-    assert "query" in succeeded
-
-  capture_path = render_slides(tmp_path / "Screen Recording 2026-12-05.mp4", CAPTURE_TOPICS)
-  capture_media = _inspect(capture_path)
-  assert capture_media["streams"] == ["video"] and capture_media["duration_ms"] < 60_000
-  capture, capture_links = await _store(capture_path, title=capture_path.name)
-  capture_job = await execute_job(
-    EXPLICIT_MEDIA_INTERPRETATION_JOB_TYPE, {"block": capture}
-  )
-  capture_graph = await _graph(capture)
-  assert not capture_graph["subtitle"]
-  assert "meeting checklist" in _faithful(capture_graph, "text").casefold()
-  assert len(capture_graph["interpretation"]) == 1, calls.chat
-  _markdown(capture_graph["interpretation"][0], ("desktop", "meeting", "checklist"))
-  negative_requests = calls.subtitles[len(positive_requests) :]
-  assert negative_requests
-  assert all(event.get("mode") == "moviehash" for event in negative_requests)
-  assert negative_requests[-1]["status"] == 200
-  run_report["opensubtitles"] = {
-    "movie": {
-      "input": movie_media,
-      "attachments": movie_links,
-      "job": _job_report(movie_job),
-      "graph": movie_graph,
-      "requests": positive_requests,
-    },
-    "personal_capture": {
-      "input": capture_media,
-      "attachments": capture_links,
-      "job": _job_report(capture_job),
-      "graph": capture_graph,
-      "requests": negative_requests,
-    },
     "recognition": calls.ai,
     "chat": calls.chat,
   }

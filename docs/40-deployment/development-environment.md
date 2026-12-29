@@ -148,7 +148,7 @@ pdm run bench:aggregate --postings 2000 --repetitions 5
 | [语义检索与整理前后对照](../../tests/semantic_retrieval/acceptance/test_vertical_quality.py) | `pdm run test:acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_EMBEDDING_MODEL`、`INKCRE_ACCEPTANCE_CHAT_MODEL` |
 | [自动整理与人工复核](../../tests/organization/acceptance/test_black_box.py) | `pdm run test:organization-acceptance --isolated` | `INKCRE_ORGANIZATION_ACCEPTANCE_AI_API_KEY`、`INKCRE_ORGANIZATION_ACCEPTANCE_CHAT_MODEL` |
 | [多模态词法检索](../../tests/lexical_retrieval/acceptance/README.md) | `pdm run test:multimodal-acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL`、`INKCRE_ACCEPTANCE_MULTIMODAL_MODEL` |
-| [视频解读](../../tests/organization/acceptance/README.md) | `pdm run test:video-acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL`、`INKCRE_ACCEPTANCE_OPENSUBTITLES_API_KEY` |
+| [视频解读](../../tests/organization/acceptance/README.md) | `pdm run test:video-acceptance --isolated` | `INKCRE_ACCEPTANCE_AI_API_KEY`、`INKCRE_ACCEPTANCE_AI_BASE_URL` |
 
 语义检索可另设 `INKCRE_ACCEPTANCE_AI_BASE_URL` 和 `INKCRE_ACCEPTANCE_EMBEDDING_DIMENSIONS`，默认 256 维。自动整理可另设 `INKCRE_ORGANIZATION_ACCEPTANCE_AI_BASE_URL`。人工复核时在输出中找 `ORGANIZATION_ACCEPTANCE_EVIDENCE`。
 
