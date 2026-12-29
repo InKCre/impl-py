@@ -46,17 +46,23 @@ class AIRepository(Repository):
         SELECT coalesce(sum(coalesce(settled_nusd, reserved_nusd)) FILTER (
                  WHERE period = clock.month OR settled_nusd IS NULL
                ), 0) AS monthly_cost,
+               coalesce(sum(coalesce(settled_nusd, reserved_nusd)) FILTER (
+                 WHERE provider = :provider
+                   AND (period = clock.month OR settled_nusd IS NULL)
+               ), 0) AS provider_cost,
                coalesce(sum(coalesce(settled_nusd, reserved_nusd)), 0) AS trial_cost,
                bool_or(settled_nusd > reserved_nusd) AS breached
         FROM inkcre_internal.ai_cost_reservations CROSS JOIN clock
-        WHERE account = :account
+        WHERE account = :account AND released_at IS NULL
       )
       INSERT INTO inkcre_internal.ai_cost_reservations
-        (attempt, account, period, tariff, purpose, reserved_nusd)
-      SELECT :attempt, :account, clock.month, :tariff, :purpose, :ceiling
+        (attempt, account, period, tariff, purpose, reserved_nusd, provider)
+      SELECT :attempt, :account, clock.month, :tariff, :purpose, :ceiling, :provider
       FROM usage CROSS JOIN clock
       WHERE breached IS NOT TRUE
-        AND monthly_cost + :ceiling <= :monthly
+        AND (CAST(:monthly AS bigint) IS NULL OR monthly_cost + :ceiling <= :monthly)
+        AND (CAST(:provider_limit AS bigint) IS NULL
+             OR provider_cost + :ceiling <= :provider_limit)
         AND (CAST(:trial AS bigint) IS NULL OR trial_cost + :ceiling <= :trial)
       RETURNING attempt
     """)
@@ -69,10 +75,21 @@ class AIRepository(Repository):
         "purpose": purpose,
         "ceiling": reservation.ceiling,
         "monthly": tariff.monthly_nusd,
+        "provider": reservation.provider,
+        "provider_limit": tariff.provider_monthly_nusd,
         "trial": tariff.trial_nusd,
       },
     )
     return result.scalar_one_or_none() is not None
+
+  async def release_cost(self, attempt: UUID) -> None:
+    await self._session.execute(
+      text("""
+      UPDATE inkcre_internal.ai_cost_reservations SET released_at = statement_timestamp()
+      WHERE attempt = :attempt AND settled_nusd IS NULL AND released_at IS NULL
+    """),
+      {"attempt": attempt},
+    )
 
   async def settle_cost(self, attempt: UUID, tokens: int, amount: int) -> bool:
     # Pending amounts carry forward. A call settling after midnight UTC
@@ -84,7 +101,7 @@ class AIRepository(Repository):
           period = greatest(
             period, date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date
           )
-      WHERE attempt = :attempt AND settled_nusd IS NULL
+      WHERE attempt = :attempt AND settled_nusd IS NULL AND released_at IS NULL
       RETURNING attempt
     """),
       {"attempt": attempt, "tokens": tokens, "amount": amount},

@@ -22,6 +22,7 @@ from ..contracts import (
   AIInputUnavailableError,
   AIOutputContractError,
   AIRateLimited,
+  AIRequestDeclined,
   EmbeddingPurpose,
   EmbeddingRequest,
 )
@@ -33,7 +34,15 @@ _MAX_BATCH = 96
 _MAX_BYTES = 480
 # Heroku Inference, 2026-12. USD 0.10 per million input tokens, Embed v3
 # accepts at most 512 tokens per string. One pool across all provider aliases.
-_TARIFF = TokenTariff("heroku", MODEL + "/2026-12", 100, 512, 5_000_000_000, 30_000_000)
+_INPUT_USD_PER_MILLION = Decimal("0.10")
+_TARIFF = TokenTariff(
+  account="heroku",
+  version=MODEL + "/2026-12",
+  token_nusd=int(_INPUT_USD_PER_MILLION * 1000),
+  max_tokens_per_input=512,
+  monthly_nusd=5_000_000_000,
+  trial_nusd=30_000_000,
+)
 
 
 class _Config(pydantic.BaseModel):
@@ -125,24 +134,36 @@ class HerokuInferenceDialect(AIDialectAdapter):
 
 
 class _ManagedConfig(_Config):
-  # A provider record can select this dialect but cannot set the price, host,
-  # account, secret or budget. All aliases share the deployment's ledger.
+  monthly_budget_usd: Decimal | None = pydantic.Field(
+    default=None, ge=Decimal(0), le=Decimal(2**63 - 1) / 10**9, decimal_places=9
+  )
+
   @pydantic.model_validator(mode="after")
   def configured(self):
-    _deployment()
+    _deployment(self.monthly_budget_usd)
     return self
 
 
-def _deployment() -> tuple[pydantic.SecretStr, TokenTariff]:
+def _deployment(provider_budget: Decimal | None) -> tuple[pydantic.SecretStr, TokenTariff]:
   key = os.getenv("INFERENCE_KEY") or os.getenv("EMBEDDING_KEY")
   try:
-    budget = Decimal(os.getenv("HEROKU_INFERENCE_MONTHLY_USD", "0"))
+    raw = os.getenv("HEROKU_INFERENCE_MONTHLY_USD")
+    budget = Decimal(raw) if raw is not None else None
   except InvalidOperation:
     raise ValueError("Invalid Heroku inference budget") from None
-  if not key or not budget.is_finite() or not 0 < budget <= Decimal(2**63 - 1) / 10**9:
-    raise ValueError("Heroku inference requires a runtime key and positive monthly budget")
+  if budget is not None and (
+    not budget.is_finite() or not 0 <= budget <= Decimal(2**63 - 1) / 10**9
+  ):
+    raise ValueError("Invalid Heroku inference account limit")
+  if not key or (budget is None and provider_budget is None):
+    raise ValueError("Heroku inference requires a runtime key and a monthly budget")
   return pydantic.SecretStr(key), replace(
-    _TARIFF, monthly_nusd=int(budget * 10**9), trial_nusd=None
+    _TARIFF,
+    monthly_nusd=int(budget * 10**9) if budget is not None else None,
+    provider_monthly_nusd=int(provider_budget * 10**9)
+    if provider_budget is not None
+    else None,
+    trial_nusd=None,
   )
 
 
@@ -169,7 +190,8 @@ class ManagedHerokuInferenceDialect(AIDialectAdapter):
       or any(not x.strip() or len(x.encode()) > _MAX_BYTES for x in inputs)
     ):
       raise AIInputUnavailableError("Unsupported Heroku embedding request")
-    key, tariff = _deployment()
+    assert isinstance(config, _ManagedConfig)
+    key, tariff = _deployment(config.monthly_budget_usd)
     return _request(key, inputs, purpose, tariff)
 
 
@@ -203,6 +225,8 @@ def _request(
         int(delay) if delay.isascii() and delay.isdigit() and len(delay) < 10 else 60
       )
       raise AIRateLimited(max(seconds, 1))
+    if response.status_code in {400, 401, 403, 404, 413, 422}:
+      raise AIRequestDeclined(f"Heroku embedding rejected (HTTP {response.status_code})")
     if not response.is_success:
       raise AIOutputContractError(f"Heroku embedding HTTP {response.status_code}")
     try:

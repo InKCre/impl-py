@@ -6,16 +6,16 @@
 
 先完成数据库迁移和运行角色授权。已有 Profile 的 `segmented` 默认为 false，升级不会启动计费。启用时，Core 用已有 Resolver 的词法投影建立索引，按块和有向关系维护。用户选择云端模型后，现有和新增来源、手工资料、邮件、笔记、日历、任务及已提取的文字都可能发送给该模型。沿用解释器的 `vector_index` 声明，任一端禁用向量时关系也跳过。无来源标记的资料正常参加。索引器不另行触发正文采集、OCR、转录、摘要或媒体原件上传。
 
-Heroku 的正式适配器是 `core.heroku-inference.v2`，供应商配置为 `{}`。在 Core 的运行环境提供 `INFERENCE_KEY` 或 `EMBEDDING_KEY` 和正数 `HEROKU_INFERENCE_MONTHLY_USD`。目前调用美国区的 `cohere-embed-multilingual`，1024 维。密钥和月预算都不写入供应商记录。按[价目表](https://elements.heroku.com/addons/heroku-inference)、[嵌入接口](https://devcenter.heroku.com/articles/heroku-inference-api-v1-embeddings)和 [Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html) 的输入上限，每次物理请求最多 96 条，每条按 512 token、每百万输入 token 0.10 美元预占。切分按段落和句末优先，用 480 个 UTF-8 字节作为单条保守上界。长查询分别匹配各段，要求单个向量的脚本临时投影使用分段均值归一化。
+Heroku 的正式适配器是 `core.heroku-inference.v2`，在 Core 的运行环境提供 `INFERENCE_KEY` 或 `EMBEDDING_KEY`。在对应提供商的配置中设置 `monthly_budget_usd`，金额以美元计，零表示暂停。可另用 `HEROKU_INFERENCE_MONTHLY_USD` 限制同一库所有 Heroku 配置共用的账户总额。两项至少设置一项，均不影响其他厂商。目前调用美国区的 `cohere-embed-multilingual`，1024 维。密钥只从部署环境读取。按[价目表](https://elements.heroku.com/addons/heroku-inference)、[嵌入接口](https://devcenter.heroku.com/articles/heroku-inference-api-v1-embeddings)和 [Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html) 的输入上限，每次物理请求最多 96 条，每条按 512 token、每百万输入 token 0.10 美元预占。切分按段落和句末优先，用 480 个 UTF-8 字节作为单条保守上界。长查询分别匹配各段，要求单个向量的脚本临时投影使用分段均值归一化。
 
-同一库的 Heroku 供应商别名、文档、查询、手动作业和检索程序共用账户账本。每次发送前在短事务内锁定账户并预占，提交后才联网。可信回执按实际用量结算，未知结果保留预占并跨 UTC 月继续占用。超出预占的回执阻止后续调用。预算控制限于经过本库 AIManager 的调用，其他库、密钥的外部使用以及平台资源另计。更换价目时更新适配器，在新价格生效前核验计量单位。账本不保存输入或向量。
+每条提供商记录按 ID 统计文档、查询、手动作业和检索程序的合计用量。同一账户下可分别设置预算，同时配置账户上限时需两者均有余额。每次发送前在短事务内锁定账户并预占，提交后才联网。按发送时的模型单价和可信回执的输入 token 数结算。明确拒绝（如 401、429）释放预占，超时、5xx 和异常回执保留预占并跨 UTC 月继续占用。超出预占的回执阻止后续调用。预算控制限于经过本库 AIManager 的调用，其他库、密钥的外部使用以及平台资源另计。更换价目时更新适配器，在新价格生效前核验计量单位。账本不保存输入或向量。
 
-下例为新建一个空间的完整 SQL。执行一次即可，已有模型可直接引用。首次启用分段或变更该空间的模型和维度时，初始化事务会等待进行中的块和关系写入，并在登记完存量目标前暂缓新写入。请单独提交该事务，向量计算在提交后异步进行。创建分段 Profile 后，具备执行能力的 Core 即可后台索引。可以先用显式 Profile 验收，再切默认。
+下例为新建一个空间的完整 SQL，示例提供商每月限 5 美元。执行一次即可，已有模型可直接引用。首次启用分段或变更该空间的模型和维度时，初始化事务会等待进行中的块和关系写入，并在登记完存量目标前暂缓新写入。请单独提交该事务，向量计算在提交后异步进行。创建分段 Profile 后，具备执行能力的 Core 即可后台索引。可以先用显式 Profile 验收，再切默认。
 
 ```sql
 WITH provider AS (
   INSERT INTO inkcre.ai_providers (name, dialect, config)
-  VALUES ('Managed embeddings', 'core.heroku-inference.v2', '{}') RETURNING id
+  VALUES ('Managed embeddings', 'core.heroku-inference.v2', '{"monthly_budget_usd":"5"}') RETURNING id
 ), model AS (
   INSERT INTO inkcre.ai_models (provider, native_model_id, capabilities)
   SELECT id, 'cohere-embed-multilingual',
@@ -61,12 +61,16 @@ JOIN inkcre.blocks b ON b.id = coalesce(t.block, r.from_)
 LEFT JOIN managed m ON m.block = b.id
 GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5;
 
-SELECT account, purpose, count(*) AS requests, sum(input_tokens) AS tokens,
-       count(*) FILTER (WHERE settled_nusd IS NULL) AS unresolved,
-       sum(coalesce(settled_nusd, reserved_nusd)) / 1000000000.0 AS committed_usd
+SELECT account, provider, purpose, count(*) AS requests, sum(input_tokens) AS tokens,
+       count(*) FILTER (WHERE released_at IS NOT NULL) AS rejected,
+       coalesce(sum(settled_nusd), 0) / 1000000000.0 AS settled_usd,
+       coalesce(sum(reserved_nusd) FILTER (
+         WHERE settled_nusd IS NULL AND released_at IS NULL
+       ), 0) / 1000000000.0 AS held_usd
 FROM inkcre_internal.ai_cost_reservations
-WHERE period = date_trunc('month', now() AT TIME ZONE 'UTC')::date OR settled_nusd IS NULL
-GROUP BY account, purpose;
+WHERE period = date_trunc('month', now() AT TIME ZONE 'UTC')::date
+   OR (released_at IS NULL AND settled_nusd IS NULL)
+GROUP BY account, provider, purpose;
 ```
 
 ## 可选的本地模型

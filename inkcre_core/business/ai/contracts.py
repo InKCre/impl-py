@@ -70,7 +70,11 @@ class AIInputUnavailableError(RuntimeError):
   """A canonical input cannot be conveyed through the selected dialect."""
 
 
-class AIRateLimited(RuntimeError):
+class AIRequestDeclined(RuntimeError):
+  """The adapter received an explicit rejection before inference."""
+
+
+class AIRateLimited(AIRequestDeclined):
   """The provider requested a pause before another physical dispatch."""
 
   def __init__(self, retry_after: int):

@@ -9,6 +9,14 @@ depends_on = None
 
 
 def upgrade() -> None:
+  # Historical charges outlive the provider record, including after deletion.
+  op.execute("""
+    ALTER TABLE inkcre_internal.ai_cost_reservations
+      ADD COLUMN provider bigint,
+      ADD COLUMN released_at timestamptz,
+      ADD CONSTRAINT ai_cost_one_outcome
+        CHECK (released_at IS NULL OR settled_nusd IS NULL)
+  """)
   op.execute(
     "ALTER TABLE inkcre.embedding_profiles ADD segmented boolean NOT NULL DEFAULT false"
   )
@@ -162,6 +170,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+  op.execute("""
+    ALTER TABLE inkcre_internal.ai_cost_reservations
+      DROP COLUMN provider, DROP COLUMN released_at
+  """)
   for table in (
     "blocks",
     "relations",

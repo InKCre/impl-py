@@ -70,3 +70,22 @@ def test_unconfirmed_cost_survives_month_change(async_runner):
       await reserve(tariff, "document", 1)
 
   async_runner.run(scenario())
+
+
+def test_release_is_idempotent_and_exclusive_with_settlement(async_runner):
+  from inkcre_core.business.ai.budget import release
+
+  async def scenario():
+    tariff = TokenTariff(uuid4().hex, "test", 1, 10, 10)
+    declined = await reserve(tariff, "query", 1)
+    await release(declined)
+    await release(declined)
+    with pytest.raises(RuntimeError):
+      await settle(declined, 1)
+    successful = await reserve(tariff, "document", 1)
+    await settle(successful, 10)
+    await release(successful)
+    with pytest.raises(AIQuotaExceeded):
+      await reserve(tariff, "query", 1)
+
+  async_runner.run(scenario())

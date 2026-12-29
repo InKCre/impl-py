@@ -22,12 +22,14 @@ from tests.database import TestSession
 pytestmark = pytest.mark.database
 
 
-def _request(inputs, *, purpose: EmbeddingPurpose = "document", managed=False, alias=11):
+def _request(
+  inputs, *, purpose: EmbeddingPurpose = "document", managed=False, alias=11, budget=None
+):
   provider = AIProviderModel(
     id=alias,
     name="test",
     dialect="core.heroku-inference.v2" if managed else "core.heroku-inference.v1",
-    config={},
+    config={} if budget is None else {"monthly_budget_usd": budget},
   )
   model = AIModelModel(
     id=12,
@@ -179,11 +181,9 @@ def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
   assert len(sent) == 3
 
 
-@pytest.mark.parametrize("status", [429, 502])
-def test_managed_unsuccessful_dispatch_keeps_the_reservation(
-  async_runner, monkeypatch, status
-):
-  from inkcre_core.business.ai.contracts import AIRateLimited
+@pytest.mark.parametrize("status", [401, 429, 502])
+def test_only_explicit_declines_return_the_reservation(async_runner, monkeypatch, status):
+  from inkcre_core.business.ai.contracts import AIRateLimited, AIRequestDeclined
 
   monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=uuid4().hex))
   monkeypatch.setenv("INFERENCE_KEY", "test-key")
@@ -195,14 +195,17 @@ def test_managed_unsuccessful_dispatch_keeps_the_reservation(
     return httpx.Response(status, headers={"Retry-After": "73"}, text="private input")
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
-  with pytest.raises(AIRateLimited if status == 429 else AIOutputContractError) as exc:
+  expected = {429: AIRateLimited, 401: AIRequestDeclined, 502: AIOutputContractError}[
+    status
+  ]
+  with pytest.raises(expected) as exc:
     async_runner.run(_request(["private input"], managed=True))
   if isinstance(exc.value, AIRateLimited):
     assert exc.value.retry_after == 73
   assert "private input" not in str(exc.value)
-  with pytest.raises(AIQuotaExceeded):
+  with pytest.raises(AIQuotaExceeded if status == 502 else expected):
     async_runner.run(_request(["another"], managed=True, alias=123))
-  assert len(sent) == 1
+  assert len(sent) == (1 if status == 502 else 2)
 
 
 def test_managed_aliases_share_last_reservation_across_months(async_runner, monkeypatch):
@@ -243,3 +246,55 @@ def test_managed_aliases_share_last_reservation_across_months(async_runner, monk
   with pytest.raises(AIQuotaExceeded):
     async_runner.run(_request(["next month"], managed=True))
   assert len(sent) == 1
+
+
+def test_provider_budgets_and_shared_account_are_independent(async_runner, monkeypatch):
+  account = uuid4().hex
+  monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=account))
+  monkeypatch.setenv("INFERENCE_KEY", "test-key")
+  monkeypatch.delenv("HEROKU_INFERENCE_MONTHLY_USD", raising=False)
+  sent = []
+
+  async def send(client, request, **kwargs):
+    sent.append(request)
+    return httpx.Response(
+      200,
+      json={
+        "model": heroku.MODEL,
+        "data": [{"index": 0, "embedding": [1.0] * 1024}],
+        "usage": {"prompt_tokens": 7, "total_tokens": 7},
+      },
+    )
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", send)
+
+  def charge(provider, budget):
+    return async_runner.run(
+      _request(["hello"], managed=True, alias=provider, budget=budget)
+    )
+
+  # A holds 512 tokens initially, settles 7 and can reserve 512 again.
+  charge(21, "0.0000519")
+  charge(21, "0.0000519")
+  with pytest.raises(AIQuotaExceeded):
+    charge(21, "0.0000519")
+  charge(22, "0.0000512")
+  with pytest.raises(AIQuotaExceeded):
+    charge(23, 0)
+  monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0000532")
+  with pytest.raises(AIQuotaExceeded):
+    charge(24, "5")
+  assert len(sent) == 3
+  with TestSession() as db:
+    rows = (
+      db.connection()
+      .execute(
+        sa.text("""
+      SELECT provider, sum(settled_nusd) FROM inkcre_internal.ai_cost_reservations
+      WHERE account=:account GROUP BY provider ORDER BY provider
+    """),
+        {"account": account},
+      )
+      .all()
+    )
+    assert rows == [(21, 1400), (22, 700)]

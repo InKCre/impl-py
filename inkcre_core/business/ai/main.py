@@ -27,8 +27,9 @@ from inkcre_core.schemas.ai import (
 )
 from inkcre_core.schemas.info_base.main import Vector
 
-from .budget import reserve, settle
+from .budget import release, reserve, settle
 from .contracts import (
+  AIRequestDeclined,
   EmbeddingPurpose,
   AICapabilityUnavailableError,
   AIDialectAdapter,
@@ -313,16 +314,24 @@ class AIManager:
         )
         reservation = None
         if request.tariff is not None:
-          reservation = await reserve(request.tariff, purpose, len(batch))
+          reservation = await reserve(
+            request.tariff, purpose, len(batch), provider=target.model.provider
+          )
           span.set_attribute("inkcre.ai.reserved_nusd", reservation.ceiling)
         # No retries or refunds on ambiguous outcomes (including cancellation).
-        vectors, tokens = await request.send()
+        try:
+          vectors, tokens = await request.send()
+        except AIRequestDeclined:
+          if reservation is not None:
+            await release(reservation)
+            span.set_attribute("inkcre.ai.released_nusd", reservation.ceiling)
+          raise
         if reservation is not None:
           if tokens is None:
             raise AIOutputContractError("Missing metered embedding receipt")
           await settle(reservation, tokens)
           span.set_attribute(
-            "inkcre.ai.settled_nusd", tokens * reservation.tariff.token_nusd
+            "inkcre.ai.settled_nusd", reservation.tariff.input_cost(tokens)
           )
         if len(vectors) != len(batch):
           raise AIOutputContractError(
