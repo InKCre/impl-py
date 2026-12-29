@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from functools import partial
 import typing
 
@@ -19,7 +19,7 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from . import Extension
 from .adapter import access_binding, create_mail_adapter
-from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_session
+from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_mailbox
 from .reconcile import MailGraphReconciler
 from .schema import (
   FlagChangeFact,
@@ -81,10 +81,9 @@ def _attempt(
   except Exception as error:
     scope: dict[str, object]
     if uid is None:
-      with suppress(Exception):
-        LOGGER.exception(
-          f"Mail mailbox {action} failed", extra={"source": source, "mailbox": name}
-        )
+      LOGGER.exception(
+        f"Mail mailbox {action} failed", extra={"source": source, "mailbox": name}
+      )
       scope = {"scope": "mailbox"}
     else:
       scope = {"scope": "seen", "uid": uid}
@@ -104,10 +103,14 @@ class Source(
       async with asyncio.timeout(MAIL_SEARCH_TIMEOUT) as timeout:
         setup, _ = _access(source)
         exclusions = setup.excluded_mailboxes or await _mail_extension_default_exclusions()
-        with search_session(
-          Extension.search_sessions, self._id, setup.parameters, deadline=timeout.when()
-        ) as session:
-          return await session.search_mailbox(self._id, arguments, exclusions)
+        return await search_mailbox(
+          Extension.search_sessions,
+          self._id,
+          setup.parameters,
+          arguments,
+          exclusions,
+          deadline=timeout.when(),
+        )
     except MailSourceBindingError:
       raise SourceSearchError("unavailable", "Mail Source access binding changed") from None
     except TimeoutError as error:

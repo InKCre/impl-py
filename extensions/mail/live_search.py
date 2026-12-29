@@ -1,8 +1,8 @@
 """Exclusive IMAP sessions for read-only, interactive searches."""
 
 import asyncio
-from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from contextvars import Context
 import email
 import email.policy
@@ -55,6 +55,7 @@ IDLE_SECONDS = 60
 SESSION_LIFETIME = 300
 MAX_IDLE_SESSIONS = 8
 MAX_PROBE_SHAPES = 8
+FETCH_BATCH = 20
 _SEARCH_FIELDS = {"SUBJECT": "subject", "FROM": "sender"}
 _HEADERS = f"HEADER.FIELDS ({' '.join(_SEARCH_FIELDS)})"
 
@@ -97,12 +98,12 @@ type SearchPhase = Literal[
 
 
 def _preview_hit(
-  row: dict, locator: dict[str, str | int], fields: list[tuple[str, str]], needle: str
+  row: dict, locator: dict[str, str | int], fields: dict[str, str], needle: str
 ) -> SourceSearchHit | None:
   raw = row.get(f"BODY[{_HEADERS}]<0>".encode(), b"")
   message = email.message_from_bytes(raw or b"", policy=email.policy.default)
   if fields and not any(
-    needle in str(message.get(field) or "").casefold() for field, _ in fields
+    needle in str(message.get(field) or "").casefold() for field in fields
   ):
     return None
   internal_date = row.get(b"INTERNALDATE")
@@ -147,27 +148,33 @@ class LiveSearchSession:
         (time.perf_counter() - started) * 1000
       )
 
-  async def fetch_batch[T](
-    self, operation: Callable[[], T], *, can_resume: bool
-  ) -> T | None:
-    """Return None to end a resumable page before an unfinished batch."""
-    if (
-      can_resume
-      and self.deadline is not None
-      and asyncio.get_running_loop().time() + IMAP_OPERATION_TIMEOUT >= self.deadline
-    ):
-      self.metrics["reason"] = "fetch_budget"
-      return None
-    try:
-      return await self.run("fetch", operation)
-    except (IMAPClientAbortError, OSError) as error:
-      if not can_resume:
-        raise
-      self.close()
-      self.metrics["reason"] = (
-        "fetch_timeout" if isinstance(error, TimeoutError) else "fetch_disconnect"
-      )
-      return None
+  async def _fetch(
+    self, client: IMAPClient, window: list[int]
+  ) -> AsyncIterator[tuple[int, dict | None]]:
+    """Skip a late batch only once we have a UID to resume after."""
+    client.normalise_times = False
+    for index, batch in enumerate(batched(window, FETCH_BATCH)):
+      if (
+        index
+        and self.deadline is not None
+        and asyncio.get_running_loop().time() + IMAP_OPERATION_TIMEOUT >= self.deadline
+      ):
+        self.metrics["reason"] = "fetch_budget"
+        return
+      try:
+        rows = await self.run(
+          "fetch", client.fetch, batch, [f"BODY.PEEK[{_HEADERS}]<0.4096>", "INTERNALDATE"]
+        )
+      except (IMAPClientAbortError, OSError) as error:
+        if not index:
+          raise
+        self.close()
+        self.metrics["reason"] = (
+          "fetch_timeout" if isinstance(error, TimeoutError) else "fetch_disconnect"
+        )
+        return
+      for uid in batch:
+        yield uid, rows.get(uid)
 
   async def authenticated_client(self) -> IMAPClient:
     if self.client is not None:
@@ -208,48 +215,6 @@ class LiveSearchSession:
       with suppress(OSError):
         client.shutdown()
 
-  async def search_mailbox(
-    self,
-    source_id: int,
-    options: MailSearchInput,
-    exclusions: MailboxExclusionPolicy,
-  ) -> SourceSearchPage:
-    try:
-      with operation("mail.search", attributes=self.metrics):
-        try:
-          return await self._search_mailbox(source_id, options, exclusions)
-        except (IMAPClientAbortError, OSError) as error:
-          # A disconnect can follow a successful login as well as an idle
-          # interval. Replay only an authenticated read, once, in the same budget.
-          if not self.authenticated or isinstance(error, TimeoutError):
-            raise
-          self.close()
-          self.metrics["reason"] = "read_reconnect"
-          return await self._search_mailbox(source_id, options, exclusions)
-    except Exception as error:
-      if isinstance(error, SourceSearchError):
-        LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
-        raise
-      if isinstance(error, TimeoutError):
-        code, message = "timeout", "IMAP search timed out. Retry or check server latency."
-      elif isinstance(error, LoginError):
-        code, message = (
-          "authentication_failed",
-          "IMAP login rejected. Check the account and app password.",
-        )
-      elif isinstance(error, IMAPClientError):
-        code, message = (
-          "unsupported_protocol",
-          "IMAP search command failed. Check the server's IMAP and UTF-8 support.",
-        )
-      else:
-        code, message = (
-          "unavailable",
-          "IMAP search unavailable. Check the connection and Source settings.",
-        )
-      LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
-      raise SourceSearchError(code, message) from None
-
   async def _open_search_mailbox(
     self, mailbox: str, exclusions: MailboxExclusionPolicy
   ) -> tuple[IMAPClient, str, int, int]:
@@ -271,7 +236,7 @@ class LiveSearchSession:
       ) from None
     return client, name, _number(selected[b"UIDVALIDITY"]), _number(selected[b"EXISTS"])
 
-  async def _search_mailbox(
+  async def read_page(
     self,
     source_id: int,
     options: MailSearchInput,
@@ -299,7 +264,7 @@ class LiveSearchSession:
       LOGGER.info("IMAP content search unavailable: %s", type(error).__qualname__)
       candidates = None
 
-    fields: list[tuple[str, str]] = []
+    fields: dict[str, str] = {}
     if candidates is None:
       candidates = set()
       last_error = None
@@ -312,14 +277,13 @@ class LiveSearchSession:
           LOGGER.info("IMAP header search unavailable: %s", type(error).__qualname__)
           last_error = error
         else:
-          fields.append((field, label))
+          fields[field] = label
       if not fields and last_error is not None:
         raise last_error
 
     if fields:
-      mode = "_".join(label for _, label in fields)
-      labels = " and ".join(label for _, label in fields)
-      suffix = f" ({labels} only)"
+      mode = "_".join(fields.values())
+      suffix = f" ({' and '.join(fields.values())} only)"
     elif self.qq_search:
       # QQ can omit known matches even for an untruncated result set.
       mode = "qq_body_subject_sender"
@@ -348,36 +312,24 @@ class LiveSearchSession:
     self.metrics["inkcre.mail.continuation"] = int(before is not None)
     scope = name[: 512 - len(suffix)] + suffix
     buffer = SourceHitBuffer(scope, cursor_reserve=cursor.encode(1))
-    batch_size = 20
-    budget = max(limit, 3 * batch_size) if fields else limit
+    budget = max(limit, 3 * FETCH_BATCH) if fields else limit
     window = nlargest(budget, candidates)
-    client.normalise_times = False
     needle = query.casefold()
-    scanned = 0
-    checked = 0
-    for batch in batched(window, batch_size):
-      rows = await self.fetch_batch(
-        lambda: client.fetch(batch, [f"BODY.PEEK[{_HEADERS}]<0.4096>", "INTERNALDATE"]),
-        can_resume=scanned > 0,
-      )
-      if rows is None:
+    scanned = checked = 0
+    async for uid, row in self._fetch(client, window):
+      if row is not None:
+        checked += 1
+        locator: dict[str, str | int] = {
+          "mailbox": name,
+          "uid_validity": uid_validity,
+          "uid": uid,
+        }
+        hit = _preview_hit(row, locator, fields, needle)
+        if hit is not None and not buffer.append(hit):
+          break  # The next page starts with this hit.
+      scanned += 1
+      if len(buffer.hits) == limit:
         break
-      for uid in batch:
-        row = rows.get(uid)
-        if row is not None:
-          checked += 1
-          hit = _preview_hit(
-            row, {"mailbox": name, "uid_validity": uid_validity, "uid": uid}, fields, needle
-          )
-          if hit is not None and not buffer.append(hit):
-            # This hit belongs to the next page, even though it was fetched.
-            break
-        scanned += 1
-        if len(buffer.hits) == limit:
-          break
-      else:
-        continue
-      break
 
     # A header scan may use up its budget without a single verified match.
     more = scanned < len(candidates)
@@ -474,9 +426,9 @@ def _search_uids(
     if literal is not None:
       raise LiteralSearchAbort("IMAP literal search aborted") from error
     raise
-  if literal is not None and status == "OK" and (not data or data[0] is None):
-    raise LiteralSearchAbort("IMAP literal search completed without a SEARCH result")
   if status != "OK" or not data or data[0] is None:
+    if literal is not None and status == "OK":
+      raise LiteralSearchAbort("IMAP literal search completed without a SEARCH result")
     raise ProtocolError("IMAP server did not return a SEARCH result")
   try:
     return {int(uid) for uid in data[0].split()}
@@ -533,26 +485,57 @@ class SearchSessions:
     self._idle[source_id] = session, timer
 
 
-@contextmanager
-def search_session(
+async def search_mailbox(  # noqa: PLR0913
   pool: SearchSessions | None,
   source_id: int,
   parameters: IMAPParameters,
+  options: MailSearchInput,
+  exclusions: MailboxExclusionPolicy,
   *,
   deadline: float | None,
-) -> Generator[LiveSearchSession, None, None]:
-  # Only an active Extension can own a session beyond this request.
+) -> SourceSearchPage:
+  """Only return authenticated, uninterrupted connections to the active Extension."""
   session = pool.take(source_id, parameters) if pool else LiveSearchSession(parameters)
   session.deadline = deadline
+  completed = False
   try:
-    yield session
-  except BaseException:
-    session.close()
-    raise
-  if not session.authenticated:
-    # A page can still be returned after discarding an interrupted connection.
-    return
-  if pool is None:
-    session.close()
-  else:
-    pool.put(source_id, session)
+    with operation("mail.search", attributes=session.metrics):
+      try:
+        page = await session.read_page(source_id, options, exclusions)
+      except (IMAPClientAbortError, OSError) as error:
+        # Replay an authenticated read once within the same budget, never a login.
+        if not session.authenticated or isinstance(error, TimeoutError):
+          raise
+        session.close()
+        session.metrics["reason"] = "read_reconnect"
+        page = await session.read_page(source_id, options, exclusions)
+    completed = True
+    return page
+  except Exception as error:
+    if isinstance(error, SourceSearchError):
+      LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, error.code)
+      raise
+    if isinstance(error, TimeoutError):
+      code, message = "timeout", "IMAP search timed out. Retry or check server latency."
+    elif isinstance(error, LoginError):
+      code, message = (
+        "authentication_failed",
+        "IMAP login rejected. Check the account and app password.",
+      )
+    elif isinstance(error, IMAPClientError):
+      code, message = (
+        "unsupported_protocol",
+        "IMAP search command failed. Check the server's IMAP and UTF-8 support.",
+      )
+    else:
+      code, message = (
+        "unavailable",
+        "IMAP search unavailable. Check the connection and Source settings.",
+      )
+    LOGGER.warning("IMAP search failed: %s (%s)", type(error).__qualname__, code)
+    raise SourceSearchError(code, message) from None
+  finally:
+    if not completed or pool is None:
+      session.close()
+    elif session.authenticated:
+      pool.put(source_id, session)
