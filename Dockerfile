@@ -16,10 +16,13 @@ RUN pip install --no-cache-dir "pdm==${PDM_VERSION}" "unearth==0.18.3" "hishel==
 COPY pyproject.toml pdm.lock ./
 RUN --mount=type=cache,target=/root/.cache/pdm,sharing=locked \
     pdm install -G app --prod --no-editable --frozen-lockfile --no-self
+# Resolve the build backend before copying sources. Only the wheel goes into the app venv.
+RUN python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"], sep="\n")' > /tmp/build.txt \
+    && pip install --no-cache-dir -r /tmp/build.txt
 COPY README.md LICENSE ./
 COPY inkcre_core/ inkcre_core/
-RUN --mount=type=cache,target=/root/.cache/pdm,sharing=locked \
-    pdm install -G app --prod --no-editable --frozen-lockfile \
+RUN --network=none pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/dist . \
+    && .venv/bin/python -m pip install --no-deps --no-index /tmp/dist/*.whl \
     && test -x /app/.venv/bin/monty
 
 

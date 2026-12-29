@@ -1,6 +1,5 @@
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from io import BytesIO
 from pathlib import Path
 import json
 import os
@@ -8,13 +7,11 @@ import re
 import shlex
 import socket
 import subprocess
-import tarfile
 from typing import Literal
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = PROJECT_ROOT / "docker-compose.yml"
-REMOTE_RUNNER = PROJECT_ROOT / "scripts" / "remote-compose.sh"
 BASE_CONFIG = PROJECT_ROOT / "svc.json"
 LOCAL_ENV_FILE = PROJECT_ROOT / ".svc.env.local"
 LOCAL_CONFIG = PROJECT_ROOT / "svc.local.json"
@@ -150,15 +147,10 @@ def _validate_ssh_alias(value: str, label: str) -> str:
   return value
 
 
-def _validate_remote_value(value: str, label: str) -> str:
-  if not value or len(value) > 512 or "\0" in value or "\n" in value or "\r" in value:
-    raise ValueError(f"{label} must be one non-empty line")
-  return value
-
-
 def quote_environment_value(value: str) -> str:
-  """Quote one already newline-validated value for a POSIX env file."""
-  _validate_remote_value(value, "environment value")
+  """Quote one value for the instance's Compose env file."""
+  if not value or any(char in value for char in "\0\n\r"):
+    raise ValueError("Compose values must be nonempty and newline-free")
   return "'" + value.replace("'", "'\\''") + "'"
 
 
@@ -205,11 +197,16 @@ def resolve_database_provider() -> tuple[DatabaseProvider, dict[str, str]]:
   if not target:
     raise ValueError("SSH database provider requires INKCRE_DATABASE_SSH_TARGET")
   docker_bin = configured_value("INKCRE_DATABASE_SSH_DOCKER_BIN", "docker")
+  if docker_bin != "docker":
+    raise ValueError(
+      "SSH requires docker on the remote PATH. Remove INKCRE_DATABASE_SSH_DOCKER_BIN "
+      "after checking that docker selects the original daemon."
+    )
   forward_host = configured_value("INKCRE_DATABASE_SSH_FORWARD_HOST", "127.0.0.1")
   provider = DatabaseProvider(
     kind=kind,
     target=_validate_ssh_alias(target, "SSH database provider target"),
-    docker_bin=_validate_remote_value(docker_bin, "remote Docker executable"),
+    docker_bin=docker_bin,
     forward_host=_validate_ssh_alias(forward_host, "remote forwarding host"),
   )
   return provider, sources
@@ -226,14 +223,13 @@ def _run(
   arguments: Sequence[str],
   *,
   cwd: Path = PROJECT_ROOT,
-  input_bytes: bytes | None = None,
   env: Mapping[str, str] | None = None,
   timeout: int = 180,
 ) -> subprocess.CompletedProcess:
   return subprocess.run(  # noqa: S603
     list(arguments),
     cwd=cwd,
-    input=input_bytes,
+    stdin=subprocess.DEVNULL,
     env=env,
     check=True,
     capture_output=True,
@@ -283,7 +279,7 @@ def iter_build_context_files() -> Iterable[Path]:
   """Yield the exact source surface admitted to the OCI development build."""
   for relative_path in BUILD_CONTEXT_PATHS:
     path = PROJECT_ROOT / relative_path
-    if not path.exists():
+    if path.is_symlink() or not path.exists():
       raise FileNotFoundError(f"required Docker build input is missing: {relative_path}")
     if path.is_file():
       yield path
@@ -291,57 +287,43 @@ def iter_build_context_files() -> Iterable[Path]:
     for directory, folders, names in path.walk():
       folders[:] = filter(_included, folders)
       for name in names:
-        if _included(name) and (directory / name).is_file():
-          yield directory / name
+        file = directory / name
+        if _included(name) and file.is_file() and not file.is_symlink():
+          yield file
 
 
-def _remote_payload(
-  compose_environment: Path,
-  arguments: Sequence[str],
-) -> bytes:
-  for argument in arguments:
-    if "\0" in argument or "\n" in argument or "\r" in argument:
-      raise ValueError("Compose arguments must be newline-free")
-
-  payload = BytesIO()
-  with tarfile.open(
-    fileobj=payload, mode="w:gz", compresslevel=1, format=tarfile.USTAR_FORMAT
-  ) as archive:
-    archive.add(COMPOSE_FILE, arcname="database.compose.yml")
-    archive.add(compose_environment, arcname="compose.env")
-    archive.add(REMOTE_RUNNER, arcname="remote-compose.sh")
-
-    encoded_arguments = f"{'\n'.join(arguments)}\n".encode()
-    argument_info = tarfile.TarInfo("compose.args")
-    argument_info.size = len(encoded_arguments)
-    argument_info.mode = 0o600
-    archive.addfile(argument_info, BytesIO(encoded_arguments))
-
-    # Non-build commands use the image tagged for this instance.
-    if (arguments and arguments[0] == "build") or "--build" in arguments:
-      for path in iter_build_context_files():
-        archive.add(path, arcname=f"context/{path.relative_to(PROJECT_ROOT)}")
-  return payload.getvalue()
-
-
-REMOTE_BOOTSTRAP = (
-  "set -eu; "
-  'payload_dir=$(mktemp -d "${TMPDIR:-/tmp}/inkcre-compose.XXXXXX"); '
-  "trap 'rm -rf \"$payload_dir\"' EXIT HUP INT TERM; "
-  'tar -m -xzf - -C "$payload_dir"; '
-  'chmod 700 "$payload_dir/remote-compose.sh"; '
-  '"$payload_dir/remote-compose.sh" "$payload_dir"'
-)
-
-
-def _ssh(provider: DatabaseProvider, command: str, payload: bytes, timeout: int):
-  if provider.target is None:
-    raise ValueError("SSH database provider target is missing")
-  return _run(
-    ("ssh", "-T", "-o", "BatchMode=yes", provider.target, command),
-    input_bytes=payload,
-    timeout=timeout,
-  )
+def _docker(
+  provider: DatabaseProvider,
+  *args: str,
+  timeout: int,
+  env_file: Path | None = None,
+) -> str:
+  if provider.kind == "ssh":
+    # Do not interpolate local service credentials (e.g. OTEL headers) on a remote host.
+    names = (
+      "PATH",
+      "HOME",
+      "USER",
+      "TMPDIR",
+      "SSH_AUTH_SOCK",
+      "DOCKER_CONFIG",
+      "XDG_CONFIG_HOME",
+      "XDG_RUNTIME_DIR",
+      "SYSTEMROOT",
+      "USERPROFILE",
+    )
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    env["DOCKER_HOST"] = f"ssh://{provider.target}"
+  else:
+    env = os.environ.copy()
+    if env_file:
+      # Compose gives shell variables priority over --env-file.
+      for line in env_file.read_text().splitlines():
+        env.pop(line.partition("=")[0], None)
+  try:
+    return _run(("docker", *args), env=env, timeout=timeout).stdout.decode()
+  except subprocess.CalledProcessError as error:
+    raise _compose_failure(error, env_file, provider) from error
 
 
 def write_runtime_file(path: Path, text: str) -> None:
@@ -359,11 +341,7 @@ class ComposeProject:
   env_file: Path
 
   def configure(self, values: dict[str, str]) -> None:
-    env = {
-      "INKCRE_COMPOSE_PROJECT_NAME": self.name,
-      "INKCRE_REMOTE_DOCKER_BIN": self.provider.docker_bin or "docker",
-      **values,
-    }
+    env = {"INKCRE_COMPOSE_PROJECT_NAME": self.name, **values}
     data = "".join(
       f"{name}={quote_environment_value(value)}\n" for name, value in env.items()
     )
@@ -377,77 +355,27 @@ class ComposeProject:
     return int(match.group(1))
 
   def run(self, *arguments: str, timeout: int = 180) -> str:
-    try:
-      if self.provider.kind == "local":
-        # Host variables override Compose --env-file, including test credentials.
-        env = os.environ.copy()
-        for line in self.env_file.read_text().splitlines():
-          env.pop(line.partition("=")[0], None)
-        result = _run(
-          (
-            "docker",
-            "compose",
-            "--file",
-            str(COMPOSE_FILE),
-            "--env-file",
-            str(self.env_file),
-            "--project-name",
-            self.name,
-            *arguments,
-          ),
-          env=env,
-          timeout=timeout,
-        )
-      else:
-        result = _ssh(
-          self.provider,
-          REMOTE_BOOTSTRAP,
-          _remote_payload(self.env_file, arguments),
-          timeout,
-        )
-    except subprocess.CalledProcessError as error:
-      raise _compose_failure(error, self.env_file, self.provider) from error
-    return result.stdout.decode()
-
-
-# The configured executable is data on stdin, never part of the remote shell command.
-REMOTE_DIAGNOSIS = """
-set -eu
-IFS= read -r docker_bin
-"$docker_bin" info --format '{{.ID}}{{println}}{{.Name}}{{println}}{{.ServerVersion}}'
-"$docker_bin" compose version --short
-"""
+    return _docker(
+      self.provider,
+      "compose",
+      "--file",
+      str(COMPOSE_FILE),
+      "--env-file",
+      str(self.env_file),
+      "--project-name",
+      self.name,
+      *arguments,
+      timeout=timeout,
+      env_file=self.env_file,
+    )
 
 
 def diagnose_database_provider(provider: DatabaseProvider) -> ProviderDiagnostics:
   """Resolve the exact Docker daemon and Compose implementation."""
-  if provider.kind == "local":
-    identity = _run(
-      (
-        "docker",
-        "info",
-        "--format",
-        "{{.ID}}\n{{.Name}}\n{{.ServerVersion}}",
-      ),
-      timeout=15,
-    ).stdout.decode()
-    compose = _run(("docker", "compose", "version", "--short"), timeout=15).stdout.decode()
-  else:
-    if provider.target is None:
-      raise ValueError("SSH database provider target is missing")
-    _run(("ssh", "-G", provider.target), timeout=5)
-    binary = _validate_remote_value(
-      provider.docker_bin or "docker", "remote Docker executable"
-    )
-    try:
-      output = _ssh(
-        provider, REMOTE_DIAGNOSIS, (binary + "\n").encode(), 20
-      ).stdout.decode()
-    except subprocess.CalledProcessError as error:
-      raise _compose_failure(error, None, provider) from error
-    *identity_lines, compose = output.strip().splitlines()
-    identity = "\n".join(identity_lines)
-
+  identity = _docker(
+    provider, "info", "--format", "{{.ID}}\n{{.Name}}\n{{.ServerVersion}}", timeout=15
+  )
+  compose = _docker(provider, "compose", "version", "--short", timeout=15)
   daemon_id, daemon_name, engine = identity.strip().splitlines()
   if not all((daemon_id, daemon_name, engine, compose.strip())):
     raise RuntimeError("Docker provider returned incomplete diagnostics")

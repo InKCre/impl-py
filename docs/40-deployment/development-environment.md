@@ -35,7 +35,7 @@ svc dev up database --workspace .
 pdm run dev:database status
 ```
 
-初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。只有构建镜像时才会上传源码。
+初次启动会构建镜像，需能访问基础镜像和依赖源。改动 `inkcre_core/` 源码后，如果依赖层仍在缓存，Core 的 wheel 在断网构建步骤中打包、安装。首次构建、基础镜像或依赖层失效时仍需要联网。扩展独立分发，单改 `extensions/` 不会重建 Core。本机 Compose 调用所选的 Docker 引擎构建镜像，只发送参与指纹计算的构建文件。SSH 模式不会把终端中的遥测设置或应用凭据代入远端 Compose 服务。
 
 `pdm run dev:database ensure` 仅在地址变化时更新开发 Peer 的 `http_public_base_url`，保留 `extension_registry_url` 等其他设置。更新期间有其他写入时会重新读取配置。
 
@@ -57,18 +57,20 @@ pdm run dev:database status
 
 ## 选择 Docker 主机
 
-回归和联调都默认使用本机 Docker Compose。通过 SSH 运行时，在 `.svc.env.local` 写入以下两项，替换 SSH 别名。仅在远端找不到 `docker` 时指定 `INKCRE_DATABASE_SSH_DOCKER_BIN`。
+回归和联调都默认使用本机 Docker Compose。通过 SSH 运行时，在 `.svc.env.local` 写入以下两项，替换 SSH 别名。本机需要 Docker CLI、Compose 插件和 OpenSSH。远端 PATH 上的 `docker` 负责访问引擎。数据库服务只向所选主机的回环地址发布，跨主机访问仍由 SSH 隧道处理。
 
 ```dotenv
 INKCRE_DATABASE_PROVIDER=ssh
 INKCRE_DATABASE_SSH_TARGET=my-dev-host
 ```
 
+原先指定了其他 `INKCRE_DATABASE_SSH_DOCKER_BIN` 时，先用 `docker --host ssh://my-dev-host info --format '{{.ID}}'` 核对原实例的 `docker.daemon_id`，再移除旧选项。已记录其他可执行文件的旧实例继续通过原版工具访问。需要迁移时先备份，再在新工作树上验证新配置。不要通过清卷或手改描述文件切换引擎。
+
 直接运行 PDM 命令时，优先读取进程环境，再依次查当前工作树、主工作树的 `.svc.env.local` 和当前工作树的旧版 `svc.local.json`。SVC 启动服务时会先把配置文件里的值写入进程环境，当前工作树优先。用 `pdm run dev:database status` 核对配置来源和运行实例。
 
 实例生成的 Compose 配置优先于终端里的同名变量，包括镜像、端口和凭据。主机选择则按变量逐项覆盖。引号后的注释可以保留，例如 `INKCRE_DATABASE_SSH_TARGET="dev-box" # 本机 SSH 别名`。留空会阻止继承该值，缺少必需的别名时命令会报错。希望沿用主工作树设置时，删除当前工作树里对应的那一行。更新工作树后若缺少 `dotenv`，按[准备步骤](../../CONTRIBUTING.md#development-setup)同步依赖。
 
-若直接探测成功而 `svc dev status database` 显示 `ready=false`，先比对 `selection.configuration_sources` 与 `runtime.provider`。SVC 后续探测可能读不到启动终端临时导出的变量。将服务依赖的设置写入同一工作树的 `.svc.env.local`，包括非默认的 Docker 路径，再查看状态。外部服务的 `state=unknown` 表示进程由 Docker 管理，是否可用看 `ready`。
+若直接探测成功而 `svc dev status database` 显示 `ready=false`，先比对 `selection.configuration_sources` 与 `runtime.provider`。SVC 后续探测可能读不到启动终端临时导出的变量。将服务依赖的设置写入同一工作树的 `.svc.env.local`，再查看状态。外部服务的 `state=unknown` 表示进程由 Docker 管理，是否可用看 `ready`。
 
 ## 跨仓消费者
 

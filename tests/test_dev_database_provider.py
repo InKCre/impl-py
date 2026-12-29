@@ -1,7 +1,6 @@
-from io import BytesIO
+from pathlib import Path
 import json
 import subprocess
-import tarfile
 
 import pytest
 
@@ -55,26 +54,30 @@ def test_destructive_commands_require_the_selected_instance_and_daemon(
   assert json.loads(path.read_text()) == record
 
 
-def test_only_builds_need_core_sources(tmp_path):
-  environment = tmp_path / "compose.env"
-  environment.write_text("INKCRE_COMPOSE_PROJECT_NAME='test-context'\n")
-  for args in (
-    ("port", "core", "8000"),
-    ("down",),
-    ("up", "--no-build", "postgres"),
-    ("run", "--rm", "--no-deps", "init", "python", "scripts/container.py", "db", "ready"),
-  ):
-    with tarfile.open(
-      fileobj=BytesIO(provider._remote_payload(environment, args))
-    ) as small:
-      assert not any(name.startswith("context/") for name in small.getnames())
-  payload = provider._remote_payload(environment, ("up", "--build"))
-  with tarfile.open(fileobj=BytesIO(payload)) as archive:
-    names = set(archive.getnames())
-  assert "context/inkcre_core/__init__.py" in names
-  assert "context/LICENSE" in names
-  assert "context/.dockerignore" in names
-  assert not any(name.startswith("context/extensions/") for name in names)
+def test_dev_build_only_sends_fingerprinted_sources(tmp_path, monkeypatch):
+  worktree = tmp_path / "repo"
+  worktree.mkdir()
+  for module in (dev_database, provider):
+    monkeypatch.setattr(module, "PROJECT_ROOT", worktree)
+  monkeypatch.setattr(provider, "BUILD_CONTEXT_PATHS", (Path("app"),))
+  (worktree / "docker-compose.yml").touch()
+  app = worktree / "app"
+  app.mkdir()
+  (app / "main.py").write_text("print(1)")
+  secret = worktree / ".env"
+  secret.write_text("private")
+  (app / "other.py").symlink_to(secret)
+  (app / ".env").write_text("private")
+  stage = tmp_path / "build"
+  before = dev_database._source_fingerprint(stage)
+  assert (stage / "app/main.py").read_text() == "print(1)"
+  assert not any(
+    path.read_text() == "private" for path in stage.rglob("*") if path.is_file()
+  )
+  secret.write_text("updated")
+  assert before == dev_database._source_fingerprint()
+  (app / "main.py").write_text("print(2)")
+  assert before != dev_database._source_fingerprint()
 
 
 def test_compose_failure_keeps_both_streams_and_redacts_credentials(tmp_path):
@@ -122,10 +125,13 @@ def test_provider_selection_reads_local_env_and_inherits_main_worktree(
   _clear_provider_env(monkeypatch)
   monkeypatch.setenv("INKCRE_DATABASE_SSH_DOCKER_BIN", "test Docker")
 
+  with pytest.raises(ValueError, match="INKCRE_DATABASE_SSH_DOCKER_BIN"):
+    provider.resolve_database_provider()
+  monkeypatch.setenv("INKCRE_DATABASE_SSH_DOCKER_BIN", "docker")
   selection, sources = provider.resolve_database_provider()
   assert selection.kind == "ssh"
   assert selection.target == "worktree-ssh"
-  assert selection.docker_bin == "test Docker"
+  assert selection.docker_bin == "docker"
   assert sources == {
     "INKCRE_DATABASE_PROVIDER": "main worktree .svc.env.local",
     "INKCRE_DATABASE_SSH_TARGET": ".svc.env.local",

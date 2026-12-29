@@ -5,3 +5,5 @@
 真实模型验收可加 `--isolated`。运行前会列出缺少的凭据，或在测试库已有资料或任务时停止。命令和环境变量见 `docs/40-deployment/development-environment.md` 的“真实服务验收”。
 
 开发数据库更新中断后可用 `pdm run dev:database ensure` 保留原卷重试。同一工作树的同一实例会拒绝重叠的启动、停止和重置操作，状态命令仍能使用。
+
+SSH 开发库与隔离回归均使用本机 Docker CLI、Compose 插件和 OpenSSH。远端仅需能从 PATH 执行 `docker` 并访问原引擎。自定义过 `INKCRE_DATABASE_SSH_DOCKER_BIN` 的实例请先用旧版管理，迁移步骤见开发环境文档。修改 Core 源码后，依赖层命中缓存时可离线打包 Python wheel。

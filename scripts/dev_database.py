@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -75,19 +76,26 @@ def _source_revision() -> str:
   return result.stdout.strip()
 
 
-def _source_fingerprint() -> str:
+def _source_fingerprint(context: Path | None = None) -> str:
+  """Hash the same bytes we stage for Docker, without exposing the worktree."""
   digest = sha256()
   runtime_paths = [PROJECT_ROOT / "docker-compose.yml", *iter_build_context_files()]
   for path in sorted(runtime_paths):
     relative_path = path.relative_to(PROJECT_ROOT)
     digest.update(str(relative_path).encode())
     digest.update(b"\0")
-    digest.update(path.read_bytes())
+    content = path.read_bytes()
+    if context is not None and relative_path != Path("docker-compose.yml"):
+      target = context / relative_path
+      target.parent.mkdir(parents=True, exist_ok=True)
+      target.write_bytes(content)
+      shutil.copymode(path, target)
+    digest.update(content)
     digest.update(b"\0")
   return digest.hexdigest()
 
 
-def _refresh_artifact_state(state: dict[str, Any]) -> None:
+def _refresh_artifact_state(state: dict[str, Any], context: Path) -> None:
   from app.database_contract.readiness import get_repository_heads
   from inkcre_core.database_contract.constants import CONTRACT_REVISION
 
@@ -95,7 +103,7 @@ def _refresh_artifact_state(state: dict[str, Any]) -> None:
   state["contract_revision"] = CONTRACT_REVISION
   state["migration_head"] = get_repository_heads()[0]
   state["source_revision"] = source_revision
-  source_fingerprint = _source_fingerprint()
+  source_fingerprint = _source_fingerprint(context)
   state["source_fingerprint"] = source_fingerprint
   state["core_image"] = (
     f"inkcre-core-py-development:{state['identity']}-{source_revision[:12]}-{source_fingerprint}"
@@ -155,7 +163,7 @@ def _profile(state: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _configure_compose(
-  state: Mapping[str, Any], credentials: Mapping[str, Any]
+  state: Mapping[str, Any], credentials: Mapping[str, Any], context: Path
 ) -> ComposeProject:
   published_ports = (
     state["local_ports"]
@@ -163,11 +171,11 @@ def _configure_compose(
     else {"postgres": 0, "core": 0, "postgrest": 0}
   )
   environment = {
-    "INKCRE_BUILD_CONTEXT": (
-      str(PROJECT_ROOT) if state["provider"]["kind"] == "local" else "./context"
-    ),
+    "INKCRE_BUILD_CONTEXT": str(context),
     "INKCRE_CORE_IMAGE": state["core_image"],
     "INKCRE_SOURCE_REVISION": state["source_revision"],
+    "POSTGRES_DB": "inkcre",
+    "POSTGRES_USER": "postgres",
     "POSTGRES_PORT": str(published_ports["postgres"]),
     "CORE_PORT": str(published_ports["core"]),
     "POSTGREST_PORT": str(published_ports["postgrest"]),
@@ -235,7 +243,6 @@ def _new_state(
     },
     "tunnel": {"control_socket": None},
   }
-  _refresh_artifact_state(state)
   credentials: dict[str, str | int] = {
     "format": 1,
     "JWT_SECRET": _local_secret(instance, "jwt"),
@@ -479,7 +486,6 @@ def ensure(instance: str) -> dict[str, Any]:
   if (directory / "runtime.json").is_file():
     state, sources = _owned_state(instance)
     credentials = _read_json(directory / "credential.json")
-    _refresh_artifact_state(state)
   else:
     configured_provider, sources = resolve_database_provider()
     diagnostics = _diagnose_provider(configured_provider, sources)
@@ -487,20 +493,25 @@ def ensure(instance: str) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_runtime_file(directory / "credential.json", _stable_json(credentials))
 
-  _save_runtime(state, converging=True)
-  project = _configure_compose(state, credentials)
-  print(f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr)
-  project.run(
-    "up",
-    "--build",
-    "--detach",
-    "--remove-orphans",
-    "postgres",
-    "init",
-    "core",
-    "postgrest",
-    timeout=600,
-  )
+  with TemporaryDirectory(prefix="inkcre-core-") as build_dir:
+    context = Path(build_dir)
+    _refresh_artifact_state(state, context)
+    _save_runtime(state, converging=True)
+    project = _configure_compose(state, credentials, context)
+    print(
+      f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr
+    )
+    project.run(
+      "up",
+      "--build",
+      "--detach",
+      "--remove-orphans",
+      "postgres",
+      "init",
+      "core",
+      "postgrest",
+      timeout=600,
+    )
   _expose_runtime(project, state, credentials)
   return {
     "status": "ok",
