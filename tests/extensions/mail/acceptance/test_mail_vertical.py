@@ -28,6 +28,7 @@ from inkcre_core.schemas.info_base.storage import StorageBlobModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
 from inkcre_core.schemas.source import SourceModel
 from extensions.mail.adapter import IMAPAdapter, MailAdapterError
+from extensions.mail.drafts import PrepareDraft, SaveDraft, prepare_draft, save_draft
 from extensions.mail.reconcile import (
   EMAIL_ADDRESS_RESOLVER,
   EMAIL_RESOLVER,
@@ -167,6 +168,16 @@ def _set_source_config(source_id: int, config: MailSourceConfig) -> None:
     db.get_one(SourceModel, source_id).config = config.model_dump(mode="json")
 
 
+def _imap_parameters(dovecot: DovecotHarness) -> dict[str, str | int]:
+  return {
+    "host": "127.0.0.1",
+    "port": dovecot.port,
+    "security": "plain",
+    "username": dovecot.username,
+    "password": dovecot.password,
+  }
+
+
 @pytest.fixture
 async def source(dovecot: DovecotHarness, mail_source_type: str) -> SourceModel:
   return await SourceManager.create(
@@ -174,13 +185,7 @@ async def source(dovecot: DovecotHarness, mail_source_type: str) -> SourceModel:
     nickname="Real Dovecot acceptance",
     config={
       "protocol": "imap",
-      "parameters": {
-        "host": "127.0.0.1",
-        "port": dovecot.port,
-        "security": "plain",
-        "username": dovecot.username,
-        "password": dovecot.password,
-      },
+      "parameters": _imap_parameters(dovecot),
       "excluded_mailboxes": None,
       "ordinary_mark_as_seen": True,
       "backfill_mark_as_seen": False,
@@ -420,3 +425,46 @@ async def test_mail_collection_backfill_and_materialization(
   assert _locator(inbox.id, removal_uid) is not None
   assert _email("deep-module-parent@inkcre.acceptance") is not None
   assert _email("ownership-before-mechanism@inkcre.acceptance") is not None
+
+
+async def test_reply_draft_preserves_unread_and_survives_retry(
+  mail_source_type: str, dovecot: DovecotHarness
+) -> None:
+  dovecot.create_mailbox("Drafts")
+  source = await SourceManager.create(
+    mail_source_type,
+    config={"parameters": _imap_parameters(dovecot)},
+  )
+  assert source.id is not None
+  uid = dovecot.append(
+    "INBOX",
+    CORPUS / "current-reply.eml",
+    internal_date=source.created_at + datetime.timedelta(seconds=5),
+  )
+  result = await run_source_job(SOURCE_COLLECT_JOB_TYPE, source.id)
+  assert result.state["diagnostics"] == []
+  assert "\\Seen" not in dovecot.flags("INBOX", uid)
+
+  original = _email("deep-module-reply@inkcre.acceptance")
+  assert original is not None and original.id is not None
+  preview = await prepare_draft(
+    PrepareDraft(
+      source=source.id,
+      sender="notes@inkcre.test",
+      reply_to=original.id,
+      body="Thanks for the example.",
+    )
+  )
+  save = SaveDraft(draft=preview.draft, sha256=preview.sha256, mailbox="Drafts")
+  assert not (await save_draft(save)).already_present
+  assert (await save_draft(save)).already_present
+  assert "\\Seen" not in dovecot.flags("INBOX", uid)
+
+  with dovecot.connect() as client:
+    assert client.select("Drafts", readonly=True) == ("OK", [b"1"])
+    status, data = client.fetch("1", "(FLAGS BODY.PEEK[HEADER.FIELDS (TO IN-REPLY-TO)])")
+    assert status == "OK" and isinstance(data[0], tuple)
+    flags, headers = data[0]
+    assert b"\\Draft" in flags
+    assert b"To: barbara@example.test" in headers
+    assert b"In-Reply-To: <deep-module-reply@inkcre.acceptance>" in headers

@@ -18,6 +18,7 @@ from pydantic_monty import (
   __version__ as MONTY_VERSION,
 )
 
+from inkcre_core.business.semantic_retrieval.main import query_execution
 from inkcre_core.business.python_program import (
   LIMITS,
   POOL,
@@ -239,7 +240,8 @@ async def run_retrieval_program(
   try:
     async with asyncio.timeout(REQUEST_SECONDS):
       script, prefix = _finalize_expression(request.script)
-      return await _run(request, pool, script)
+      with query_execution():
+        return await _run(request, pool, script)
   except ProgramError:
     raise
   except TimeoutError as error:

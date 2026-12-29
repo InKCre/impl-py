@@ -3,21 +3,23 @@ from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.ai import AIInputUnavailableError
 from inkcre_core.business.ai.budget import AIQuotaExceeded
+from inkcre_core.business.ai.contracts import AIRateLimited
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
+  SemanticIndexPendingError,
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.feature_retrieval import feature_read_uow
 from inkcre_core.schemas.ai import EmbeddingProfileModel
-from inkcre_core.schemas.info_base.main import Vector
+from inkcre_core.schemas.semantic_retrieval import QueryEmbedding
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.lexical_retrieval import LexicalTarget
-from inkcre_core.schemas.pagination import SearchCursor
+from inkcre_core.schemas.pagination import SearchCursor, InvalidCursor
 from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
 from inkcre_core.schemas.retrieval import (
   FeatureError,
@@ -120,14 +122,20 @@ async def _lexical(
   )
 
 
+def _locate(reason: FeatureReason, entity, source: int, start: int, end: int) -> None:
+  kind = "block" if isinstance(entity, BlockModel) else "relation"
+  reason.evidence = LexicalReasonEvidence(kind="passage", entity=f"{kind}:{source}")
+  reason.summary = f"语义命中第 {start + 1} 至 {end} 个字符"
+
+
 async def _semantic(
   request: FeatureQuery,
   blocks: dict[int, BlockModel] | None,
-  prepared: tuple[EmbeddingProfileModel, Vector] | None = None,
+  prepared: tuple[EmbeddingProfileModel, QueryEmbedding] | None = None,
 ) -> FeatureResult:
   window = request.window
   profile, vector = prepared or await SemanticRetrievalManager.prepare_query(
-    request.query, request.profile
+    request.query, request.profile, window=window
   )
   result = await SemanticRetrievalManager.retrieve_vector(
     profile,
@@ -142,6 +150,10 @@ async def _semantic(
     reason = FeatureReason(
       feature="semantic", rank=rank, score=match.score, profile=result.profile
     )
+    if match.passage:
+      _locate(
+        reason, match.entity, match.passage.source, match.passage.start, match.passage.end
+      )
     items.append(await _vector_item(match.entity, reason))
   return FeatureResult.page(items, result.next_cursor)
 
@@ -149,10 +161,12 @@ async def _semantic(
 async def _combined(
   request: FeatureQuery,
   blocks: dict[int, BlockModel] | None,
-  prepared: tuple[EmbeddingProfileModel, Vector],
+  prepared: tuple[EmbeddingProfileModel, QueryEmbedding],
 ) -> FeatureResult:
   window = request.window
   profile, vector = prepared
+  assert profile.id is not None
+  window = window.for_profile(profile.id)
   async with feature_read_uow() as repository:
     rows = await repository.fused_page(
       request,
@@ -179,6 +193,8 @@ async def _combined(
         score=SemanticRetrievalManager.score(first.distance),
         profile=profile.id,
       )
+      if profile.segmented:
+        _locate(reason, entity, first.source_id, first.start_offset, first.end_offset)
       if item is None:
         item = await _vector_item(entity, reason)
       elif request.features[0] == "semantic":
@@ -196,6 +212,8 @@ async def _combined(
 
 
 def _error(feature: FeatureName, error: Exception) -> FeatureError:
+  if isinstance(error, (SemanticIndexPendingError, AIRateLimited)):
+    return FeatureError(feature=feature, code="unavailable", message=str(error))
   if isinstance(error, AIQuotaExceeded):
     return FeatureError(
       feature=feature, code="unavailable", message="AI budget unavailable"
@@ -226,9 +244,11 @@ async def retrieve_features(
   if len(request.features) == 2:
     try:
       prepared = await SemanticRetrievalManager.prepare_query(
-        request.query, request.profile
+        request.query, request.profile, window=request.window
       )
       return await _combined(request, blocks, prepared)
+    except InvalidCursor:
+      raise
     except Exception as error:
       # Isolate a failed index or provider. A missing lexical table must not
       # hide a working semantic index, or cause a second embedding request.
@@ -254,6 +274,8 @@ async def retrieve_features(
     feature = request.features[0]
     try:
       return await (_lexical if feature == "lexical" else _semantic)(request, blocks)
+    except InvalidCursor:
+      raise
     except Exception as error:
       errors.append(_error(feature, error))
   return FeatureResult(status="failed", items=[], errors=errors, empty_lexical=False)

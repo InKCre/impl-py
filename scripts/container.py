@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import os
@@ -30,7 +29,7 @@ def _web() -> int:
 
 def _provision_extensions(failure_report: Path) -> int:
   from app.business.extension.main import EXTENSION_HOST
-  from app.core import CORE
+  from app.core import run_command
   from app.runtime import ENVIRONMENT_UNCHANGED
   from inkcre_core.libs.obsrv.main import get_logger
 
@@ -47,16 +46,9 @@ def _provision_extensions(failure_report: Path) -> int:
     checkpoint.write_text(str(progress), encoding="utf-8")
     checkpoint.replace(progress_path)
 
-  async def provision() -> bool:
-    with CORE.bind():
-      try:
-        return await EXTENSION_HOST.provision_enabled_distributions(
-          on_progress=record_progress
-        )
-      finally:
-        await CORE.aclose()
-
-  changed = asyncio.run(provision())
+  changed = run_command(
+    EXTENSION_HOST.provision_enabled_distributions(on_progress=record_progress)
+  )
   failure_report.write_text(
     json.dumps(EXTENSION_HOST.startup_install_failures), encoding="utf-8"
   )

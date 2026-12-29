@@ -4,6 +4,12 @@ from .config import CalDAVConfig
 
 class Extension(ExtensionBase[CalDAVConfig], ext_id="caldav"):
   @classmethod
+  def python_program(cls):
+    from .program import PROGRAM
+
+    return PROGRAM
+
+  @classmethod
   def api_dependencies(cls):
     return []
 

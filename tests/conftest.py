@@ -92,6 +92,18 @@ def anyio_backend():
 
 
 @pytest.fixture
+def async_runner(application_core_scope):
+  """Run async work inside a synchronous protocol client test."""
+  import asyncio
+
+  with asyncio.Runner() as runner:
+    try:
+      yield runner
+    finally:
+      runner.run(application_core_scope.engine.dispose())
+
+
+@pytest.fixture
 async def _database_pool():
   from app.core import CORE
 

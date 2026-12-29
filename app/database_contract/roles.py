@@ -134,6 +134,8 @@ def _reconcile_roles(cursor: Cursor, secrets: RoleSecrets) -> None:
 # TRUNCATE blocks CASCADE checks the privilege on every dependent table.
 CORE_TABLE_PRIVILEGES: dict[str, tuple[LiteralString, ...]] = {
   "publication_snapshots": ("SELECT", "INSERT", "DELETE", "TRUNCATE"),
+  "semantic_index_targets": ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"),
+  "semantic_segments": ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"),
   "ai_cost_reservations": ("SELECT", "INSERT", "UPDATE"),
 }
 INTERNAL_FUNCTIONS = ("check_jwt()", "update_updated_at_column()", "memo_v1_key(text)")

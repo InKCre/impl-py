@@ -24,6 +24,7 @@ from inkcre_core.business.peer import PeerHTTPOutbound, PeerManager
 from inkcre_core.business.peer.main import _Candidate
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
+  SemanticIndexPendingError,
   SemanticRetrievalDelegationError,
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
@@ -66,7 +67,11 @@ def remote(client, monkeypatch):
 
 @pytest.mark.parametrize(
   "failure",
-  [(EmbeddingProfileNotFoundError, 404), (SemanticRetrievalNotConfiguredError, 409)],
+  [
+    (EmbeddingProfileNotFoundError, 404),
+    (SemanticRetrievalNotConfiguredError, 409),
+    (SemanticIndexPendingError, 409),
+  ],
 )
 async def test_semantic_failure_survives_round_trip(client, remote, monkeypatch, failure):
   error, status = failure

@@ -852,6 +852,26 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
         links.setdefault(label, []).append(target)
     return found
 
+  async def get_incoming_block_page(
+    self,
+    to_ids: typing.Collection[BlockID],
+    *,
+    resolvers: typing.Collection[str],
+    limit: int,
+    before: BlockID | None = None,
+  ) -> tuple[BlockModel, ...]:
+    """Page distinct incoming source Blocks by descending Block ID and resolver."""
+    if not to_ids or not resolvers:
+      return ()
+    related = sqlmodel.select(FROM_BLOCK).where(in_ids(TO_BLOCK, to_ids))
+    statement = sqlmodel.select(BlockModel).where(
+      BLOCK_ID.in_(related), in_text(BLOCK_RESOLVER, resolvers)
+    )
+    if before is not None:
+      statement = statement.where(BLOCK_ID < before)
+    statement = statement.order_by(BLOCK_ID.desc()).limit(limit)
+    return tuple(await self._session.scalars(statement))
+
   async def get_with_outgoing(
     self,
     block_ids: typing.Collection[BlockID],

@@ -4,6 +4,7 @@ import datetime
 import pydantic
 import sqlalchemy
 from sqlalchemy import event
+from sqlalchemy.orm import Synonym
 import sqlmodel
 
 from inkcre_core.schemas import fields
@@ -20,6 +21,7 @@ class RelationMetadata(typing.NamedTuple):
 
 
 _LEGACY_ENDPOINT_NAMES = {"from_block_id": "from_", "to_block_id": "to_"}
+_ENDPOINT_NAME = {old: name for name, old in _LEGACY_ENDPOINT_NAMES.items()}
 
 
 def normalize_relation_keywords(kwargs: dict[str, object]) -> None:
@@ -89,22 +91,14 @@ class RelationModel(RelationForm, table=True):
     default=0,
   )
 
-  # Older extension wheels still read and assign these attributes.
-  @property
-  def from_(self) -> BlockID:
-    return self.from_block_id
+  # Older wheels use these names both on rows and in SELECT expressions.
+  model_config = {"ignored_types": (Synonym,)}
+  from_ = Synonym[BlockID]("from_block_id")
+  to_ = Synonym[BlockID]("to_block_id")
 
-  @from_.setter
-  def from_(self, value: BlockID) -> None:
-    self.from_block_id = value
-
-  @property
-  def to_(self) -> BlockID:
-    return self.to_block_id
-
-  @to_.setter
-  def to_(self, value: BlockID) -> None:
-    self.to_block_id = value
+  def __setattr__(self, name: str, value: object) -> None:
+    # SQLModel writes instrumented fields directly, bypassing synonym setters.
+    super().__setattr__(_ENDPOINT_NAME.get(name, name), value)
 
 
 @event.listens_for(RelationModel, "init")

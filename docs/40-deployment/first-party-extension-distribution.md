@@ -23,7 +23,7 @@
 
 ## 声明配置和状态
 
-从 Python Host SDK 0.3.23 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
+从 Python Host SDK 0.3.24 起，直接继承 `app.business.extension.ExtensionBase` 的扩展在泛型参数中声明模型。类型检查器和宿主使用同一份声明。
 
 ```python
 class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
@@ -35,15 +35,15 @@ class Extension(ExtensionBase[TwitterExtensionConfig, TwitterExtensionState], ex
 
 省略第二个类型时使用 SDK 的空状态。直接继承未带参数的 `ExtensionBase` 默认使用空配置和空状态。`SourceBase[Config]` 和 `SinkBase[Config]` 同样读取各自的配置模型。
 
-先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.23`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
+先升级宿主，再安装采用新写法的 wheel。扩展的 `host-sdk-version` 下限至少为 `0.3.24`，旧宿主可能把只写在泛型中的配置当作空配置。新宿主仍接受旧 wheel，显式传入的 `config_cls` 和 `state_cls` 在运行时优先。要让类型检查器识别自定义状态，请使用两个泛型参数。
 
-扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.23 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
+扩展能直接使用最低宿主版本已提供的接口。例如 GitHub 从 0.3.24 起直接扫描图记录，Telegram 直接用 `WritableStorage.prepare_write`。提高版本下限时，检查并删除仅为更老宿主保留的分支。存量数据仍可能来自旧版，读取旧数据的规则要单独验证。
 
 处理图记录时，`inkcre_core.schemas.info_base.row_id(row)` 返回块或关系的整数 ID。新建对象在写入前可能还没有 ID，此时调用会报错。按 ID 查多条记录可用 `await uow.blocks.get_many_indexed(ids)` 或 `await uow.relations.get_many_indexed(ids)`，不存在的 ID 不出现在结果中。需要加锁时在同一个工作单元内传 `lock=True`，完成读写后再退出。
 
 做整批统计时，可以像[会计扩展](../../extensions/accounting/graph.py)一样直接读取需要的字段，减少数据库传输和内存开销。
 
-| 需要的数据 | 0.3.23 起提供的接口 |
+| 需要的数据 | 0.3.24 起提供的接口 |
 | --- | --- |
 | 指向某块的来源编号、解析器和原始正文 | `uow.blocks.get_incoming_contents(target, relation, resolvers=names)` |
 | 每个来源的原始正文和按关系名分组的目标 | `uow.blocks.content_with_targets(ids, prefix)`，按字面前缀匹配 |
@@ -103,7 +103,7 @@ pdm run python -m pip install --dry-run --no-index --only-binary=:all: .runtime/
 | 已应用但还未保存选择 | 请求重启。重新连接后先核对已保存的选择，磁盘上的包可能已经改变。 |
 | 应用失败 | 保持暂停。根据错误修复 Python 环境，重启后再核对版本和启用状态。 |
 
-Python Host SDK 0.3.23 提供 [`finish_in_thread`](../../inkcre_core/utils/threads.py)。仅当后续清理要关闭当前线程还在使用的资源时才需要它，例如 [IMAP 收取](../../extensions/mail/adapter.py)用完连接才能退出。调用者仍会收到取消，等待时间受底层同步操作影响，网络操作应自行设置超时。
+Python Host SDK 0.3.24 提供 [`finish_in_thread`](../../inkcre_core/utils/threads.py)。仅当后续清理要关闭当前线程还在使用的资源时才需要它，例如 [IMAP 收取](../../extensions/mail/adapter.py)用完连接才能退出。调用者仍会收到取消，等待时间受底层同步操作影响，网络操作应自行设置超时。
 
 ## 热停用和冷恢复
 

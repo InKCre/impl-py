@@ -41,6 +41,7 @@ from .schema import (
   MailboxExclusionPolicy,
   MailboxChanges,
   MailboxFact,
+  MessageContentFact,
   MessageFact,
   MimePartFact,
   ParticipantFact,
@@ -57,6 +58,10 @@ LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 class MailAdapterError(RuntimeError):
   """Remote Mail access failed without leaking protocol mechanics upstream."""
+
+
+class MailDraftTargetError(MailAdapterError):
+  """A caller must choose a selectable destination mailbox."""
 
 
 def _text(value: object) -> str | None:
@@ -176,24 +181,50 @@ def _beehiiv_publication(message: email.message.Message) -> CanonicalMailingList
   return CanonicalMailingList(list_id=f"beehiiv:{canonical}", name=host)
 
 
+def _canonical_address(address: str) -> str:
+  local, separator, domain = address.strip().partition("@")
+  if not separator or not local or not domain:
+    raise ValueError(f"Invalid email address: {address!r}")
+  if domain.startswith("[") and domain.endswith("]"):
+    canonical_domain = domain.lower()
+  else:
+    canonical_domain = domain.encode("idna").decode("ascii").lower()
+  return f"{local}@{canonical_domain}"
+
+
 def _participants(message: email.message.Message) -> typing.Iterator[ParticipantFact]:
   for role in PARTICIPANT_ROLES:
     values = message.get_all(role.replace("_", "-"), [])
     for order, (name, address) in enumerate(email.utils.getaddresses(values)):
-      local, _, domain = address.strip().partition("@")
-      if not local or not domain:
+      try:
+        canonical = _canonical_address(address)
+      except ValueError:
         continue
-      if not (domain.startswith("[") and domain.endswith("]")):
-        try:
-          domain = domain.encode("idna").decode("ascii")
-        except UnicodeError:
-          continue
       yield ParticipantFact(
         role=role,
         order=order,
-        address=f"{local}@{domain.lower()}",
+        address=canonical,
         display_name=_decode_header(name),
       )
+
+
+def parse_message_headers(
+  message: email.message.Message, *, email_id: str | None = None
+) -> MessageContentFact:
+  message_ids = _message_ids(message.get("Message-ID") or "")
+  date = message.get("Date")
+  return MessageContentFact(
+    root=CanonicalEmail(
+      message_id=message_ids[0] if message_ids else None,
+      email_id=email_id,
+      subject=_decode_header(message.get("Subject") or ""),
+      authored_at=date.datetime if isinstance(date, DateHeader) else None,
+    ),
+    participants=tuple(_participants(message)),
+    mailing_list=_mailing_list(message),
+    in_reply_to=_message_ids(message.get("In-Reply-To") or ""),
+    references=_message_ids(message.get("References") or ""),
+  )
 
 
 def decode_transfer(payload: bytes, encoding: str | None) -> bytes:
@@ -660,7 +691,10 @@ class IMAPAdapter:
     self, mailbox: MailboxFact, *, readonly: bool = False
   ) -> dict[bytes, typing.Any]:
     selected = self._connected().select_folder(mailbox.mailbox.name, readonly=readonly)
-    if _number(selected[b"UIDVALIDITY"]) != mailbox.uid_validity:
+    if (
+      not selected.get(b"UIDVALIDITY")
+      or _number(selected[b"UIDVALIDITY"]) != mailbox.uid_validity
+    ):
       raise MailAdapterError("Mailbox UIDVALIDITY changed. Collect the mailbox again.")
     return selected
 
@@ -701,28 +735,24 @@ class IMAPAdapter:
       for uid, fetched, internal_date in page:
         header = _response_value(fetched, b"BODY[HEADER]") or b""
         message = email.message_from_bytes(header, policy=email.policy.default)
-        date = message.get("Date")
+        headers = parse_message_headers(
+          message, email_id=_normalized_token(fetched.get(b"EMAILID"))
+        )
         flags, modseq = _message_flags(fetched)
-        message_ids = _message_ids(str(message.get("Message-ID") or ""))
         result.append(
           MessageFact(
             uid=uid,
             uid_validity=uid_validity,
             internal_date=internal_date,
-            root=CanonicalEmail(
-              message_id=message_ids[0] if message_ids else None,
-              email_id=_normalized_token(fetched.get(b"EMAILID")),
-              subject=_decode_header(str(message.get("Subject") or "")),
-              authored_at=date.datetime if isinstance(date, DateHeader) else None,
-            ),
-            participants=tuple(_participants(message)),
-            mailing_list=_mailing_list(message),
+            root=headers.root,
+            participants=headers.participants,
+            mailing_list=headers.mailing_list,
             bodies=tuple(
               body for p in parts[uid] if (body := bodies.get((uid, p.part_id))) is not None
             ),
             mime_parts=tuple(p for p in parts[uid] if isinstance(p, MimePartFact)),
-            in_reply_to=_message_ids(str(message.get("In-Reply-To") or "")),
-            references=_message_ids(str(message.get("References") or "")),
+            in_reply_to=headers.in_reply_to,
+            references=headers.references,
             flags=flags,
             modseq=modseq,
           )
@@ -733,6 +763,36 @@ class IMAPAdapter:
   def mark_seen(self, mailbox: MailboxFact, uid: int) -> None:
     self._select(mailbox)
     self._connected().add_flags([uid], [b"\\Seen"], silent=True)
+
+  @_serialized
+  def append_draft(
+    self, mailbox: str | None, message_id: str, message: bytes
+  ) -> tuple[str, bool]:
+    client = self._connected()
+    candidates = []
+    for flags, _delimiter, name in client.list_folders():
+      uses = {(_text(flag) or "").casefold() for flag in flags}
+      if "\\noselect" in uses:
+        continue
+      if (mailbox is None and "\\drafts" in uses) or (mailbox == name):
+        candidates.append(name)
+    if len(candidates) != 1:
+      raise MailDraftTargetError("Choose one existing Drafts mailbox by its exact name")
+    destination = candidates[0]
+    client.select_folder(destination, readonly=True)
+    # A response can be lost after APPEND succeeds. Retry the same prepared
+    # Message-ID only, checking for the exact header in the destination first.
+    uids = client.search(["HEADER", "Message-ID", message_id])
+    headers = client.fetch(uids, ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+    for uid in uids:
+      raw = _response_value(headers.get(uid, {}), b"BODY[HEADER.FIELDS")
+      if not isinstance(raw, bytes):
+        raise MailAdapterError("Unable to verify an existing draft candidate")
+      parsed = email.message_from_bytes(raw, policy=email.policy.default)
+      if str(parsed.get("Message-ID", "")).strip() == message_id:
+        return destination, True
+    client.append(destination, message, flags=(b"\\Draft",))
+    return destination, False
 
   @_serialized
   def fetch_part(self, mailbox: MailboxFact, uid: int, part_id: str) -> bytes:

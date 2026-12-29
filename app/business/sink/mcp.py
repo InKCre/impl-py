@@ -399,7 +399,15 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
     row = hit.model_dump(mode="json", exclude_none=True, by_alias=True)
     remaining -= text_size(json.dumps(row, ensure_ascii=False)) + 2
     if remaining < 0 and rows:
-      cursor = request.window.cursor_after(len(rows))
+      window = request.window
+      for item in result.items:
+        for reason in item.reasons:
+          if reason.kind == "feature" and reason.profile is not None:
+            window = window.for_profile(reason.profile)
+            break
+        if window.profile is not None:
+          break
+      cursor = window.cursor_after(len(rows))
       break
     rows.append(row)
   return {

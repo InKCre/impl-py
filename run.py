@@ -202,6 +202,16 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     )
   schedule_interval("jobs.check", "JobManager.check", JobManager.check, 30, immediate=True)
   schedule_interval("crons.check", "CronManager.check", CronManager.check, 30)
+  if settings.semantic_retrieval_maintenance_interval_seconds:
+    from app.demand import maintain_semantic_index
+
+    schedule_interval(
+      "semantic.maintain_automatic",
+      "semantic.maintain_automatic",
+      partial(maintain_semantic_index, settings),
+      settings.semantic_retrieval_maintenance_interval_seconds,
+      immediate=True,
+    )
   if settings.lexical_maintenance_interval_seconds:
     schedule_interval(
       "lexical.maintain_automatic",

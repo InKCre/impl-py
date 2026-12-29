@@ -326,3 +326,23 @@ def test_retrieval_program_parameter_errors_are_422(body, monkeypatch):
   )
   assert response.status_code == 422
   assert response.json()["kind"] == "preflight"
+
+
+@pytest.mark.parametrize("path", ["/retrieval/semantic", "/semantic-retrieval"])
+def test_semantic_endpoints_report_provider_backoff(path, monkeypatch):
+  from inkcre_core.business.ai.contracts import AIRateLimited
+  from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+
+  async def throttled(*args, **kwargs):
+    raise AIRateLimited(73)
+
+  monkeypatch.setattr(SemanticRetrievalManager, "retrieve_request", throttled)
+  response = TestClient(api_app).post(
+    path,
+    headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"},
+    json={"query": "example"},
+  )
+  assert response.status_code == 429
+  assert response.headers["Retry-After"] == "73"

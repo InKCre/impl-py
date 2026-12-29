@@ -25,12 +25,19 @@ class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
   search_sessions: SearchSessions | None = None
 
   @classmethod
+  def python_program(cls):
+    from .correspondence import PROGRAM
+
+    return PROGRAM
+
+  @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver as resolver_module  # noqa: F401
 
   @classmethod
   def _init_sources(cls) -> None:
     from .source import Source  # noqa: F401
+    from .archive_source import ArchiveSource  # noqa: F401
 
   @classmethod
   async def on_start_async(cls, app):
@@ -52,6 +59,9 @@ class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
   @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
     from .resolver import MailMimePartResolver
+    from .drafts import register_draft_apis
+
+    register_draft_apis(router)
 
     @router.post("/mime-parts/materialize")
     @peer_capability("extensions.mail.mime_part.materialize.v1")

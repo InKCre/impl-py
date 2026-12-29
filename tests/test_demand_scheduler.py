@@ -67,6 +67,8 @@ async def test_scheduler_uses_clock_and_does_not_extend_recovery_on_reads(monkey
   jobs = AsyncMock(return_value=None)
   cron = AsyncMock(return_value=650.0)
   peer = AsyncMock(return_value=False)
+  semantic = AsyncMock(return_value=None)
+  monkeypatch.setattr("app.demand.maintain_semantic_index", semantic)
   lexical = AsyncMock(return_value=None)
   monkeypatch.setattr(JobManager, "check_and_plan", jobs)
   monkeypatch.setattr(CronManager, "check_and_plan", cron)
@@ -74,11 +76,11 @@ async def test_scheduler_uses_clock_and_does_not_extend_recovery_on_reads(monkey
   monkeypatch.setattr("app.demand.maintain_index", lexical)
 
   await runtime.tick()
-  for fn in (jobs, cron, peer, lexical):
+  for fn in (jobs, cron, peer, lexical, semantic):
     fn.assert_awaited_once()
   now += 599
   await runtime.tick()
-  for fn in (jobs, cron, peer, lexical):
+  for fn in (jobs, cron, peer, lexical, semantic):
     fn.assert_awaited_once()
   runtime.activity()
   await runtime.tick()
@@ -103,7 +105,7 @@ async def test_scheduler_uses_clock_and_does_not_extend_recovery_on_reads(monkey
   runtime.signal("lexical")
   now += 15
   await runtime.tick()
-  assert lexical.await_count == 4
+  assert lexical.await_count == semantic.await_count == 4
 
 
 @pytest.mark.database
@@ -167,6 +169,7 @@ async def test_wakeup_during_scan_and_failure_retry(monkeypatch, caplog):
       update={
         "peer_lease_renew_interval_seconds": 0,
         "lexical_maintenance_interval_seconds": 0,
+        "semantic_retrieval_maintenance_interval_seconds": 0,
       }
     ),
     clock=lambda: now,
@@ -237,6 +240,7 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
       update={
         "peer_lease_renew_interval_seconds": 0,
         "lexical_maintenance_interval_seconds": 0,
+        "semantic_retrieval_maintenance_interval_seconds": 0,
       }
     ),
     clock=lambda: now,
@@ -319,6 +323,8 @@ async def test_cooperating_peers_resume_periodic_discovery_until_their_leases_ex
   monkeypatch.setattr(PeerManager, "maintain_on_demand", active)
   job = AsyncMock(return_value=None)
   cron = AsyncMock(return_value=None)
+  semantic = AsyncMock(return_value=None)
+  monkeypatch.setattr("app.demand.maintain_semantic_index", semantic)
   lexical = AsyncMock(return_value=None)
   monkeypatch.setattr(JobManager, "check_and_plan", job)
   monkeypatch.setattr(CronManager, "check_and_plan", cron)

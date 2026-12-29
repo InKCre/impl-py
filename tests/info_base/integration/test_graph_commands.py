@@ -501,6 +501,10 @@ async def test_legacy_extension_writes_reach_the_same_columns():
     assert loaded is not None and loaded.to_block_id == second
     loaded.to_ = first
   with TestSession() as db:
+    query = sqlmodel.select(RelationModel).where(
+      RelationModel.from_ == source, RelationModel.to_ == first
+    )
+    assert db.exec(query).one().id == key
     assert db.connection().execute(
       sqlalchemy.text("SELECT from_, to_ FROM inkcre.relations WHERE id = :id"),
       {"id": key},

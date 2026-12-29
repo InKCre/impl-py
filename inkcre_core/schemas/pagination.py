@@ -51,13 +51,20 @@ class RankWindow:
   scope: CursorScope
   offset: int
   limit: int
+  profile: int | None = None
+
+  def for_profile(self, profile: int) -> "RankWindow":
+    if self.profile is not None and self.profile != profile:
+      raise InvalidCursor
+    return RankWindow(self.scope, self.offset, self.limit, profile)
 
   @property
   def fetch_size(self) -> int:
     return self.limit + 1
 
   def cursor_after(self, count: int) -> str:
-    return self.scope.encode(self.offset + count)
+    cursor = self.scope.encode(self.offset + count)
+    return f"{self.profile}/{cursor}" if self.profile is not None else cursor
 
   def page[T](self, rows: Sequence[T]) -> tuple[Sequence[T], str | None]:
     """Remove the lookahead before projecting results or computing their labels."""
@@ -94,4 +101,16 @@ class RankedRequest(BaseModel):
     """
     limit, conditions = self._ranking()
     scope = CursorScope(type(self).__name__, conditions)
-    return RankWindow(scope, scope.decode(self.cursor) or 0, limit)
+    cursor = self.cursor
+    profile = None
+    if cursor and "/" in cursor:
+      prefix, cursor = cursor.split("/", 1)
+      if (
+        not prefix.isascii()
+        or not prefix.isdigit()
+        or len(prefix) > 19
+        or not hasattr(self, "profile")
+      ):
+        raise InvalidCursor
+      profile = int(prefix)
+    return RankWindow(scope, scope.decode(cursor) or 0, limit, profile)

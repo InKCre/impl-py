@@ -34,7 +34,7 @@ class MailSourceConfig(pydantic.BaseModel, extra="forbid"):
   protocol: MailProtocol = "imap"
   parameters: IMAPParameters
   excluded_mailboxes: MailboxExclusionPolicy | None = None
-  ordinary_mark_as_seen: bool = True
+  ordinary_mark_as_seen: bool = False
   backfill_mark_as_seen: bool = False
   synchronize_deletions: bool = False
 
@@ -171,12 +171,9 @@ class MailboxFact(pydantic.BaseModel, extra="forbid", frozen=True):
   uid_validity: int = pydantic.Field(gt=0)
 
 
-class MessageFact(pydantic.BaseModel, extra="forbid", frozen=True):
-  """Protocol-neutral accepted input for one exact remote occurrence."""
+class MessageContentFact(pydantic.BaseModel, extra="forbid", frozen=True):
+  """Intrinsic message facts shared by live and archived mail."""
 
-  uid: int = pydantic.Field(gt=0)
-  uid_validity: int = pydantic.Field(gt=0)
-  internal_date: datetime.datetime | None = None
   root: CanonicalEmail
   mailing_list: CanonicalMailingList | None = None
   participants: tuple[ParticipantFact, ...] = ()
@@ -185,7 +182,21 @@ class MessageFact(pydantic.BaseModel, extra="forbid", frozen=True):
   in_reply_to: tuple[str, ...] = ()
   references: tuple[str, ...] = ()
   flags: tuple[str, ...] = ()
+
+
+class MessageFact(MessageContentFact):
+  """Accepted input for one exact IMAP occurrence."""
+
+  uid: int = pydantic.Field(gt=0)
+  uid_validity: int = pydantic.Field(gt=0)
+  internal_date: datetime.datetime | None = None
   modseq: int | None = pydantic.Field(default=None, ge=1)
+
+
+class ArchiveMessageFact(MessageContentFact):
+  """One locally supplied RFC822 message, without a live locator."""
+
+  archive_sha256: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class FlagChangeFact(pydantic.BaseModel, extra="forbid", frozen=True):
@@ -211,6 +222,12 @@ class ContainsRelation(pydantic.BaseModel, extra="forbid"):
   type: typing.Literal["contains"] = "contains"
   uid_validity: int = pydantic.Field(gt=0)
   uid: int = pydantic.Field(gt=0)
+  flags: tuple[CanonicalMailFlag, ...] = ()
+
+
+class ArchiveContainsRelation(pydantic.BaseModel, extra="forbid"):
+  type: typing.Literal["contains"] = "contains"
+  archive_sha256: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
   flags: tuple[CanonicalMailFlag, ...] = ()
 
 
