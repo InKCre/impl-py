@@ -68,7 +68,8 @@ jobs:
         run: pdm run check
 
       - name: Run PostgreSQL business scenarios in an isolated database
-        run: pdm run test:database --isolated
+        timeout-minutes: 15
+        run: pdm run test:database --isolated -vv -o faulthandler_timeout=60 --durations=5
 
       - name: Build and verify all first-party wheels
         env:
