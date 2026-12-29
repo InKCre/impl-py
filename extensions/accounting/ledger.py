@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 
 from .catalog import list_accounts, load_book
 from .domain import LedgerQuery, VoucherQuery, exact, fail, is_transfer, period_for, signed
-from .graph import Data, Graph, batches, edge, resolver
+from .graph import Data, Graph, batches, edge, resolver, view
 from .monthly import SUMMARY, DateRange, period_coverage, period_documents
 
 
@@ -230,8 +230,16 @@ async def headers(  # noqa: PLR0913
 
 async def search_vouchers(graph: Graph, query: VoucherQuery) -> Data:
   start, end = query.window()
-  docs = await headers(graph, query.book, state=query.state, start=start, end=end)
-  return {"rows": docs[query.offset : query.offset + query.limit], "total": len(docs)}
+  rows, total = await graph.uow.blocks.incoming_json_page(
+    query.book,
+    edge("book"),
+    resolver("transaction"),
+    filters=(("state", "eq", query.state), ("date", "gte", start), ("date", "lte", end)),
+    order_by=(("date", "text"), ("series", "text"), ("number", "number")),
+    offset=query.offset,
+    limit=query.limit,
+  )
+  return {"rows": [view(row) for row in rows], "total": total}
 
 
 type Entry = tuple[Data, list[Data], list[int]]

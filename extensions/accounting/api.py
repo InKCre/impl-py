@@ -41,7 +41,7 @@ from .domain import (
 )
 from .export import export_report
 from .gnucash_xml import MAX_UPLOAD
-from .graph import Data, Graph, content, fingerprint, resolver, view
+from .graph import Data, Graph, content, fingerprint, resolver
 from .records import (
   BillGenerateResult,
   BillImportReceipt,
@@ -535,17 +535,14 @@ async def issue(book: ID, definition: ID, period: str, key: Key = None):
   return await mutate_book(
     lambda graph: reports.issue_report(graph, book, definition, period),
     book,
-    f"reports/{definition}/{period}/issue",
+    f"reports/{definition}/{reports.canonical_period(period)}/issue",
     key,
   )
 
 
 @api.get("/books/{book}/issued-reports/{identity}")
 async def issued(book: ID, identity: ID, format: Format = "json"):
-  async def fetch(graph):
-    return view(await graph.block(identity, "report", book))
-
-  result = await read(fetch, book=book)
+  result = await read(lambda graph: reports.issued_report(graph, book, identity), book=book)
   return rendered(result, format)
 
 

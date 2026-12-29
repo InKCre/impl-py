@@ -157,6 +157,9 @@ async def add_settlement(graph: Graph, book: int, body: Settlement) -> dict:
   (source, source_tx), (target, target_tx) = await settlement_postings(
     graph, book, nodes, ids
   )
+  await graph.require_references(
+    book, (), ({"party": line["party_id"]} for line in (source, target))
+  )
   if (
     source_tx == target_tx
     or source["account_id"] != target["account_id"]

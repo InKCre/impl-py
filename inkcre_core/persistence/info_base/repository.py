@@ -151,6 +151,54 @@ def _is_file_content(content):
   )
 
 
+def _incoming_blocks(to_id: BlockID, content: str, resolvers: typing.Collection[str]):
+  # Materialize source IDs once. Before ANALYZE catches up after a bulk import,
+  # a join can otherwise rescan every incoming edge for every matching Block.
+  sources = sa.select(FROM_BLOCK).where(TO_BLOCK == to_id, RELATION_CONTENT == content)
+  ids = sa.func.array(sources.scalar_subquery(), type_=ARRAY(sa.Integer))
+  return sa.select(BlockModel).where(
+    BLOCK_ID == sa.any_(ids), in_text(BLOCK_RESOLVER, resolvers)
+  )
+
+
+type _JSONFilters = typing.Sequence[
+  tuple[str, typing.Literal["eq", "gte", "lte"], str | None]
+]
+
+
+def _matching_incoming_json(
+  to_id: BlockID,
+  content: str,
+  resolver: ResolverType,
+  filters: _JSONFilters,
+  columns: Iterable[str],
+):
+  # Extract all filter, sort and result fields in one pass over each document.
+  names = dict.fromkeys([*(key for key, *_ in filters), *columns])
+  matches = _incoming_blocks(to_id, content, (resolver,))
+  if not names:
+    return matches, {}
+  fields = (
+    sa.func.jsonb_to_record(_BLOCK_JSON)
+    .table_valued(*(sa.column(key, JSONB) for key in names))
+    .render_derived(with_types=True)
+  )
+  matches = matches.join(fields, sa.true())
+  for key, op, value in filters:
+    if value is None:
+      continue
+    # An empty JSON path extracts a scalar as text, leaving projected JSON intact.
+    field = fields.c[key][()].astext.collate("C")
+    match op:
+      case "eq":
+        matches = matches.where(field == value)
+      case "gte":
+        matches = matches.where(field >= value)
+      case "lte":
+        matches = matches.where(field <= value)
+  return matches, fields.c
+
+
 def _inline_json_text(resolvers: typing.Collection[str], field: str):
   return sa.case(
     (
@@ -774,16 +822,7 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     json_ranges: _TextRanges | None,
   ) -> sa.Select[tuple[BlockModel]] | None:
     """Match a named edge and optionally one of the inclusive JSON field ranges."""
-    statement = (
-      sqlmodel.select(BlockModel)
-      .join(RelationModel, BLOCK_ID == FROM_BLOCK)
-      .where(
-        TO_BLOCK == to_id,
-        RELATION_CONTENT == content,
-        in_text(BLOCK_RESOLVER, resolvers),
-      )
-      .order_by(BLOCK_ID)
-    )
+    statement = _incoming_blocks(to_id, content, resolvers).order_by(BLOCK_ID)
     if json_ranges is not None:
       field, ranges = json_ranges
       if not ranges:
@@ -851,6 +890,73 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
       if target is not None:
         links.setdefault(label, []).append(target)
     return found
+
+  async def incoming_json_fields(
+    self,
+    to_id: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    filters: _JSONFilters,
+    fields: typing.Sequence[str] = (),
+  ) -> list[dict[str, typing.Any]]:
+    """Read just the matching Block IDs and selected JSON values in ID order."""
+    matches, columns = _matching_incoming_json(to_id, content, resolver, filters, fields)
+    identity = BLOCK_ID
+    statement = matches.with_only_columns(
+      identity, *(columns[key] for key in fields)
+    ).order_by(identity)
+    return [dict(row) for row in (await self._session.execute(statement)).mappings()]
+
+  async def incoming_json_page(  # noqa: PLR0913
+    self,
+    to_id: BlockID,
+    content: str,
+    resolver: ResolverType,
+    *,
+    filters: _JSONFilters,
+    order_by: typing.Sequence[tuple[str, typing.Literal["text", "number"]]],
+    offset: int,
+    limit: int,
+  ) -> tuple[tuple[BlockModel, ...], int]:
+    """Page a resolver's JSON objects in ascending field order, then by Block ID.
+
+    Text uses bytewise ordering. A None filter is omitted, and null numbers
+    sort as zero. The count includes all matches even on a past-end page.
+    """
+    matches, fields = _matching_incoming_json(
+      to_id, content, resolver, filters, (key for key, _ in order_by)
+    )
+    identity = BLOCK_ID
+    # Share only sort keys and IDs between the count and page. Fetch full
+    # Block content after LIMIT and preserve the count if the page is empty.
+    keys = []
+    for key, kind in order_by:
+      value = fields[key][()].astext
+      keys.append(
+        value.collate("C")
+        if kind == "text"
+        else sa.func.coalesce(sa.cast(value, sa.Numeric), 0)
+      )
+    candidates = matches.with_only_columns(*keys, identity).cte("candidates")
+    count = sa.select(sa.func.count().label("total")).select_from(candidates).subquery()
+    page = (
+      sa.select(candidates)
+      .order_by(*candidates.c)
+      # The API accepts arbitrarily large past-end offsets. PostgreSQL uses int8.
+      .offset(min(offset, 2**63 - 1))
+      .limit(limit)
+      .subquery()
+    )
+    statement = (
+      sa.select(BlockModel, count.c.total)
+      .select_from(count)
+      .outerjoin(page, sa.true())
+      .outerjoin(BlockModel, identity == page.c.id)
+      .order_by(*page.c)
+    )
+    rows = (await self._session.execute(statement)).all()
+    return tuple(block for block, _ in rows if block is not None), rows[0][1]
 
   async def get_incoming_block_page(
     self,

@@ -3,14 +3,17 @@
 import json
 import sys
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 
 from app.business import downloads
 from app.business.extension import EXTENSION_HOST
 from app.business.extension_program import runner
+from app.business.sink import mcp as transport
 from app.core import CORE
 from inkcre_core.persistence.extension_program import uow
 from inkcre_core.persistence.extension_program.uow import program_transaction
@@ -33,6 +36,51 @@ def notes_package(monkeypatch):
 
 def add(text: str) -> str:
   return f"notes_add({{'text': {text!r}}})"
+
+
+def test_extension_sink_requires_an_explicit_block_scope():
+  config = {"pat": "test", "extension": NAME}
+  for invalid in (
+    {},
+    {"blocks": None},
+    {"blocks": []},
+    {"blocks": [True]},
+    {"blocks": ["1"]},
+    {"blocks": [0]},
+    {"blocks": [2**31]},
+    {"blocks": [1], "write": 1},
+    {"blocks": [1], "extensions": {"inkcre/core": {"write": True}}},
+  ):
+    with pytest.raises(ValidationError):
+      transport.ExtensionMCPConfig.model_validate(config | invalid)
+  with pytest.raises(ValidationError):
+    transport.MCPSinkConfig.model_validate(config | {"blocks": [1]})
+
+
+async def test_restricted_grant_never_uses_an_ordinary_program(monkeypatch, empty_graph):
+  async with serve_extension(monkeypatch, NAME, blocks=[1]) as mcp:
+    mcp.grant(write=True)
+    assert "No active extensions" in await mcp.query("help()")
+    assert "unavailable" in (await mcp.query("notes_texts({})", error=True))["message"]
+    assert (await mcp.action(add("x"), error=True))["kind"] == "permission_denied"
+    mcp.sink.update_config({**mcp.sink.config.model_dump(), "extension": "inkcre/core"})
+    assert "No active extensions" in await mcp.query("help()")
+    denied = await mcp.action("core_extract_zip({'file': 1})", error=True)
+    assert denied["kind"] == "permission_denied"
+
+
+async def test_authenticated_program_cannot_inherit_replacement_grants(
+  monkeypatch, empty_graph
+):
+  async with serve_extension(monkeypatch, NAME) as mcp:
+    mcp.grant(write=False)
+
+    async def replace_before_admission(*args, **kwargs):
+      mcp.sink.update_config({"pat": uuid4().hex, "extensions": {NAME: {"write": True}}})
+      return await runner.run_extension_program(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "run_extension_program", replace_before_admission)
+    assert (await mcp.action(add("x"), error=True))["kind"] == "permission_denied"
 
 
 async def test_grants_decide_which_tools_and_functions_are_available(

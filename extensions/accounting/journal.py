@@ -302,6 +302,9 @@ async def draft(  # noqa: PLR0913
   extra: Data | None = None,
   context: BookContext | None = None,
 ) -> Data:
+  await graph.require_references(
+    book, body.evidence, (line.dimensions for line in body.lines)
+  )
   referenced = draft_references(body)
   if context is None:
     ids = referenced | {
@@ -327,6 +330,7 @@ async def draft(  # noqa: PLR0913
     doc["reference"] = stored.get("reference")
   if doc["kind"] == "profit_transfer":
     fail("transaction", "regenerate the profit transfer draft to change its entries", 409)
+  await require_unreferenced_draft(graph, node)
   await graph.uow.blocks.delete_many(node.targets("posting"))
   await graph.uow.relations.delete_many(
     {
@@ -348,8 +352,24 @@ def draft_node(nodes: dict[int, Node], book: int, tx: int) -> Node:
   return node
 
 
+async def require_unreferenced_draft(graph: Graph, node: Node) -> None:
+  if not graph.restrict_references:
+    return
+  # Deleting a draft or replacing postings must not cascade into another book.
+  # Lock the targets before checking references to block concurrent FK writers.
+  targets = [row_id(node.block), *node.targets("posting")]
+  await graph.uow.blocks.get_many(targets, lock=True)
+  expected = {row_id(link) for link in node.links if link.content == edge("posting")}
+  incoming = await graph.uow.relations.read_incident_edges(
+    targets, direction="in", contents=None, disabled_contents=(), limit=len(expected) + 1
+  )
+  if {link for _, link, *_ in incoming} != expected:
+    fail("transaction", "cannot replace or delete a referenced draft", 409)
+
+
 async def delete_draft(graph: Graph, book: int, tx: int) -> Data:
   node = draft_node(await graph.nodes((tx,)), book, tx)
+  await require_unreferenced_draft(graph, node)
   # Deleting the voucher also removes its links, never the evidence itself.
   await graph.uow.blocks.delete_many([tx, *node.targets("posting")])
   return {"id": tx, "deleted": True}
@@ -439,6 +459,11 @@ async def post_many(
     {tx: node.targets("posting") for tx, node in nodes.items()}
   )
   docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
+  await graph.require_references(
+    book,
+    (identity for doc in docs for identity in doc["evidence"]),
+    (line["dimensions"] for doc in docs for line in doc["lines"]),
+  )
   from .bills import require_unclaimed
 
   await require_unclaimed(graph, context, {doc["id"]: doc["evidence"] for doc in docs})
@@ -509,6 +534,9 @@ async def reverse(graph: Graph, book: int, body: Reverse, tx: int) -> Data:
       "evidence": original["evidence"],
       "lines": lines,
     }
+  )
+  await graph.require_references(
+    book, command.evidence, (line.dimensions for line in command.lines)
   )
   # Evidence and dimension targets came from existing foreign-key-backed edges.
   doc = prepare_voucher(
@@ -631,7 +659,9 @@ async def transfer_lines(
   return amounts
 
 
-async def profit_transfer(graph: Graph, book: int, body: Transfer, key: str) -> Data:
+async def profit_transfer(
+  graph: Graph, book: int, body: Transfer, key: str, *, reject_pending: bool = False
+) -> Data:
   _, last = period_bounds(key)
   context = await load_book(graph, book, ids=(body.account_id,))
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
@@ -639,6 +669,24 @@ async def profit_transfer(graph: Graph, book: int, body: Transfer, key: str) -> 
     fail("account_id", "profit transfer requires an active postable equity account")
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
+  if reject_pending:
+    pending = await graph.uow.blocks.incoming_json_fields(
+      book,
+      edge("book"),
+      resolver("transaction"),
+      filters=(
+        ("state", "eq", "draft"),
+        ("date", "eq", last.isoformat()),
+        ("kind", "eq", "profit_transfer"),
+      ),
+    )
+    if pending:
+      fail(
+        "period",
+        "review the existing profit transfer draft before regenerating",
+        409,
+        transaction_id=pending[0]["id"],
+      )
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
     return {"period": key, "lines": []}
@@ -703,13 +751,16 @@ async def change_period(
         )
     if sum(item.closing for item in closing.values()):
       issues.add("period", "trial balance differs from zero")
-    drafts = [
-      identity
-      for identity, _, row in await graph.records(book, "transaction")
-      if row["state"] == "draft" and period_for(row["date"]) <= key
-    ]
+    drafts = await graph.uow.blocks.incoming_json_fields(
+      book,
+      edge("book"),
+      resolver("transaction"),
+      filters=(("state", "eq", "draft"), ("date", "lte", end.isoformat())),
+    )
     if drafts:
-      issues.add("transactions", "period still has draft vouchers", ids=drafts)
+      issues.add(
+        "transactions", "period still has draft vouchers", ids=[d["id"] for d in drafts]
+      )
     issues.require_valid()
   period["closed"] = close
   period["history"].append(

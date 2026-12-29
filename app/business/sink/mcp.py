@@ -83,6 +83,7 @@ from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
 from app.business.extension.runtime import ExtensionPublication
 from app.business.extension_program.runner import (
+  ExtensionAccess as ProgramAccess,
   ExtensionProgramError,
   describe_extensions,
   run_extension_program,
@@ -133,12 +134,34 @@ class ExtensionAccess(pydantic.BaseModel, extra="forbid", frozen=True):
   write: pydantic.StrictBool = False
 
 
-class MCPSinkConfig(pydantic.BaseModel, extra="forbid", frozen=True):
-  pat: str = pydantic.Field(min_length=1)
-  extensions: dict[
-    typing.Annotated[str, pydantic.StringConstraints(pattern=EXTENSION_NAME_PATTERN)],
-    ExtensionAccess,
-  ] = pydantic.Field(default_factory=dict)
+ExtensionName = typing.Annotated[
+  str, pydantic.StringConstraints(pattern=EXTENSION_NAME_PATTERN)
+]
+
+
+class _MCPConfig(pydantic.BaseModel, extra="forbid", frozen=True):
+  pat: str = pydantic.Field(min_length=1, repr=False)
+
+  def grants(self) -> dict[str, ProgramAccess]:
+    raise NotImplementedError
+
+
+class MCPSinkConfig(_MCPConfig):
+  extensions: dict[ExtensionName, ExtensionAccess] = pydantic.Field(default_factory=dict)
+
+  def grants(self) -> dict[str, ProgramAccess]:
+    return {name: ProgramAccess(access.write) for name, access in self.extensions.items()}
+
+
+class ExtensionMCPConfig(_MCPConfig):
+  extension: ExtensionName
+  blocks: frozenset[typing.Annotated[int, pydantic.Field(strict=True, gt=0, lt=2**31)]] = (
+    pydantic.Field(min_length=1, description="Block IDs interpreted by the extension")
+  )
+  write: pydantic.StrictBool = False
+
+  def grants(self) -> dict[str, ProgramAccess]:
+    return {self.extension: ProgramAccess(self.write, self.blocks)}
 
 
 class ExtensionQuery(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
@@ -181,19 +204,22 @@ _EXTENSION_TOOLS: dict[str, tuple[type[ExtensionQuery], str]] = {
 
 
 class _BearerPAT:
-  def __init__(self, app: ASGIApp, get_pat: Callable[[], str]) -> None:
+  def __init__(self, app: ASGIApp, config: Callable[[], _MCPConfig]) -> None:
     self.app = app
-    self.get_pat = get_pat
+    self.config = config
 
   async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
     if scope["type"] == "http":
       headers = {key.lower(): value for key, value in scope.get("headers", ())}
-      if headers.get(b"authorization") != f"Bearer {self.get_pat()}".encode():
+      config = self.config()
+      if headers.get(b"authorization") != f"Bearer {config.pat}".encode():
         response = JSONResponse(
           {"detail": "Invalid MCP Sink bearer token"}, status_code=401
         )
         await response(scope, receive, send)
         return
+      # Bind admission to the grants of the PAT authenticated for this request.
+      scope["inkcre.mcp.config"] = config
     await self.app(scope, receive, send)
 
 
@@ -524,14 +550,14 @@ async def _run_program(request: RetrievalProgramRequest) -> CallToolResult:
 
 
 class _SinkMCPServer(MCPServer):
-  extension_grants: Callable[[], dict[str, bool]]
+  extension_grants: Callable[[], dict[str, ProgramAccess]]
   sink_id: int
 
   def add_model_tool[Request: pydantic.BaseModel](  # noqa: PLR0913
     self,
     name: str,
     model: type[Request],
-    run: Callable[[Request], Awaitable[CallToolResult]],
+    run: Callable[[Request, Context], Awaitable[CallToolResult]],
     *,
     invalid: Callable[[pydantic.ValidationError], CallToolResult],
     annotations: ToolAnnotations,
@@ -547,7 +573,7 @@ class _SinkMCPServer(MCPServer):
       except pydantic.ValidationError as error:
         record_safely(validation_reason, error)
         return invalid(error)
-      return await run(request)
+      return await run(request, ctx)
 
     # The SDK derives the schema from invoke(ctx), which has no public arguments.
     tool = self._tool_manager.add_tool(
@@ -608,29 +634,17 @@ class _SinkMCPServer(MCPServer):
       return await super().read_resource(uri, context)
 
 
-class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
-  """Expose InKCre evidence and graph navigation through MCP."""
-
+class _MCPSink[Config: _MCPConfig](SinkBase[Config]):
   _resources: AsyncExitStack | None = None
 
-  def _extension_grants(self) -> dict[str, bool]:
-    return {name: access.write for name, access in self.config.extensions.items()}
+  def _server(self) -> _SinkMCPServer:
+    raise NotImplementedError
 
-  def _create_server(self) -> MCPServer:
-    server = _SinkMCPServer(
-      name="inkcre",
-      version="1",
-      instructions=(
-        "Use InKCre as an evidence environment. Retrieve Blocks and directed "
-        "Relations, then use that evidence in the caller's current work."
-      ),
-      extensions=[InkCreSkillsExtension()],
-    )
-    server.extension_grants = self._extension_grants
-    self._register_tools(server)
-    self._register_extension_tools(server)
-    self._register_resources(server)
+  def _create_server(self) -> _SinkMCPServer:
+    server = self._server()
+    server.extension_grants = lambda: self.config.grants()
     server.sink_id = self.id
+    self._register_extension_tools(server)
     return server
 
   async def on_start(self, app: fastapi.FastAPI) -> None:
@@ -649,7 +663,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       )
       mount = Mount(
         f"/sinks/{self.id}",
-        app=_BearerPAT(child, lambda: self.config.pat),
+        app=_BearerPAT(child, lambda: self.config),
         name=f"sink-{self.id}-mcp",
       )
       app.router.routes.append(mount)
@@ -663,11 +677,17 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
       self._resources = None
 
   def _register_extension_tools(self, server: _SinkMCPServer) -> None:
-    async def execute(request: ExtensionQuery) -> CallToolResult:
+    async def execute(request: ExtensionQuery, ctx: Context) -> CallToolResult:
+      def current_grants() -> dict[str, ProgramAccess]:
+        http = ctx.request_context.request
+        if http is not None and http.scope.get("inkcre.mcp.config") is not self.config:
+          return {}
+        return self.config.grants()
+
       try:
         result = await run_extension_program(
           request.script,
-          self._extension_grants,
+          current_grants,
           writable=isinstance(request, ExtensionAction),
           password=request.password if isinstance(request, ExtensionAction) else None,
         )
@@ -697,6 +717,42 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
         annotations=write if model is ExtensionAction else _read_annotations(),
       )
 
+
+class ExtensionMCPSink(
+  _MCPSink[ExtensionMCPConfig],
+  sink_type="core.mcp-extension.v1",
+  config_cls=ExtensionMCPConfig,
+):
+  """Run one extension's restricted program on the specified Blocks over MCP."""
+
+  def _server(self) -> _SinkMCPServer:
+    return _SinkMCPServer(
+      name="inkcre",
+      version="1",
+      instructions=(
+        "Use query_extensions with help() to discover the scoped program. "
+        "There is no general retrieval, graph or Block access."
+      ),
+    )
+
+
+class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSinkConfig):
+  """Expose InKCre evidence and graph navigation through MCP."""
+
+  def _server(self) -> _SinkMCPServer:
+    server = _SinkMCPServer(
+      name="inkcre",
+      version="1",
+      instructions=(
+        "Use InKCre as an evidence environment. Retrieve Blocks and directed "
+        "Relations, then use that evidence in the caller's current work."
+      ),
+      extensions=[InkCreSkillsExtension()],
+    )
+    self._register_tools(server)
+    self._register_resources(server)
+    return server
+
   def _register_tools(self, server: _SinkMCPServer) -> None:
     retrieval = ToolAnnotations(
       read_only_hint=True, destructive_hint=False, open_world_hint=True
@@ -704,7 +760,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     server.add_model_tool(
       "query",
       QueryArguments,
-      _query_entities,
+      lambda request, _: _query_entities(request),
       annotations=retrieval,
       invalid=lambda error: _tool_error("invalid_arguments", str(error)),
       description=(
@@ -726,7 +782,7 @@ class MCPSink(SinkBase[MCPSinkConfig], sink_type="core.mcp.v1"):
     server.add_model_tool(
       "run_retrieval_program",
       RetrievalProgramRequest,
-      _run_program,
+      lambda request, _: _run_program(request),
       annotations=retrieval,
       invalid=_invalid_program,
     )

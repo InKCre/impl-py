@@ -97,6 +97,17 @@ class Report(BaseModel, extra="allow"):
   can_issue: bool
 
 
+class IssueReceipt(BaseModel):
+  id: int
+  issued_at: str
+  period: str
+  definition: ReportDefinition
+
+
+class IssuedReport(Report, IssueReceipt):
+  pass
+
+
 class PeriodStatus(BaseModel, extra="allow"):
   key: str
   closed: bool

@@ -89,8 +89,32 @@ def require_node(
 
 
 class Graph:
-  def __init__(self, uow: GraphUnitOfWork):
+  def __init__(self, uow: GraphUnitOfWork, *, restrict_references: bool = False):
     self.uow = uow
+    self.restrict_references = restrict_references
+
+  async def require_references(
+    self, book: int, evidence: Iterable[int], dimensions: Iterable[dict[str, int]]
+  ) -> None:
+    """The Peer can link arbitrary Blocks. A scoped program cannot."""
+    if not self.restrict_references:
+      return
+    targets = set(evidence)
+    parties = set()
+    for values in dimensions:
+      targets.update(values.values())
+      if party := values.get("party"):
+        parties.add(party)
+    for batch in batches(sorted(targets)):
+      nodes = await self.nodes(batch)
+      for identity in batch:
+        node = nodes.get(identity)
+        if (
+          node is None
+          or node.targets("book") != [book]
+          or (identity in parties and node.block.resolver != resolver("party"))
+        ):
+          fail("reference", "not found in this book", 404)
 
   async def lock(self, key: str) -> None:
     await self.uow.blocks.acquire_transaction_lock(PREFIX + key)

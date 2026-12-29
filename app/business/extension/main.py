@@ -212,6 +212,11 @@ class ExtensionBase(RuntimeExtensionBase[ConfigT, StateT], ext_id="_facade"):
     return None
 
   @classmethod
+  def python_program_for_blocks(cls, blocks: frozenset[int]) -> ExtensionProgram | None:
+    """Opt in to a program that enforces the extension's Block ownership rules."""
+    return None
+
+  @classmethod
   async def on_start_async(cls, app: fastapi.FastAPI) -> None:
     cls.get_config()
     await super().on_start_async(app)

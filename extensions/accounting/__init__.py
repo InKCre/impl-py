@@ -15,6 +15,12 @@ class Extension(ExtensionBase[AccountingConfig], ext_id="accounting"):
     return PROGRAM
 
   @classmethod
+  def python_program_for_blocks(cls, blocks: frozenset[int]):
+    from .program import for_books
+
+    return for_books(blocks)
+
+  @classmethod
   def api_dependencies(cls):
     from fastapi import Depends
 
