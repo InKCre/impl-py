@@ -118,7 +118,10 @@ saved
 
 Python 使用 `propagate(options, seeds, strategy=SemanticPropagation(query, profile=profile))`，按关系与查询的语义相似度调整强度。需要比较关系时才嵌入查询。使用指定或默认 Profile 读取当前关系投影，因子为 `(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）或不可用时使用因子 1，每次经过这种边会累加 `similarity_missing`。纯结构传导省略 `strategy`。
 
-需要模型时，在检索脚本里选择候选再调用 `judge`。部署键 `retrieval` 使用 `core.retrieval.v1`，`decision_model` 为模型 ID 的十进制字符串。一次判断按输入顺序处理这批候选，每项从 `offset`（默认 0）起读至多 4,000 个字符，文字会发送给配置的模型。返回值必须逐项属于给出的选项。没有配置模型、调用失败或输出无效都会使本轮报错。模型调用受总时限约束。
+判断模型在部署配置 `retrieval` 的 `decision_model` 指定，值为模型 ID 的十进制字符串，配置类型 `core.retrieval.v1`。两种入口共用逐项选择。模型须按输入顺序为每项返回一个允许的选项。
+
+- 基础图检索不依赖脚本。`await SemanticPropagation.create(query, similarity=True, profile=None, use_model=True)` 会对每个有可用边的扩展节点，提交查询、该节点和邻居的 ID 与标签，以及关系、方向和内容。模型按边选择 `skip`、`weak`、`follow`，传导因子分别为 0、0.5、1。全部跳过会停止该节点，部分跳过不改变分母。启用相似度时两种因子相乘。没有模型或判断失败时按规则继续，`decision` 为 `rules_fallback`。没有启用判断时为 `rules`，启用且未降级时为 `model`。采纳过模型回答的查询会将 `deterministic` 置为 false。
+- 脚本的 `judge` 对明确给出的一组候选调用一次，按自定义选项提问。每项从 `offset`（默认 0）起读至多 4,000 个字符，文字会发送给配置的模型。缺少模型、调用失败或输出无效会使本轮报错。模型调用受脚本总时限约束。
 
 例如，先找迁移记录，再让模型判断第一条记录的引用是否值得追读。没有候选时不会发起模型调用。
 
@@ -133,8 +136,6 @@ def allow(edge):
 
 hits(origin).propagate(depth=1, decay=0.5, via=Relation.content == "cites", conduct=allow)
 ```
-
-旧版 Python 的 `await SemanticPropagation.create(..., use_model=True)` 会按节点向模型提交标签和出边，可独立决定何时停止。当前版本不再执行这套流程。`judge` 读候选正文，`conduct` 决定边的权重。两者能表达上面的一跳选择，不能重现原先逐节点的停点、自动降级或模型调用顺序。脚本迁移时应明确选择候选和停止条件。向量相似度、特征召回和图导航不需要配置判断模型。
 
 ## 执行生命周期
 

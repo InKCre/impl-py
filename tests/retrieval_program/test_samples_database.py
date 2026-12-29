@@ -22,6 +22,7 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.graph_retrieval import (
   GraphNavigationRetrievalManager,
+  SemanticPropagation,
   expand,
   propagate,
 )
@@ -512,6 +513,33 @@ async def program_independent_journey(graph_fixture, models, monkeypatch):
   assert structural.items[0].model_dump()["reasons"][0]["relations"] == (
     f"relation:{relation}",
   )
+
+  async def configured():
+    return models
+
+  async def chat(model, messages, tools, tool_choice):
+    payload = json.loads(messages[1].content[0].text)
+    outcomes = [
+      verdict if ref == f"relation:{relation}" else "skip"
+      for ref, _ in payload["candidates"]
+    ]
+    call = ToolCall(id="edge", tool=tool_choice.tool, arguments={"choices": outcomes})
+    return AssistantMessage(tool_calls=(call,))
+
+  monkeypatch.setattr(
+    "inkcre_core.business.graph_retrieval.semantic.configured_decision_model", configured
+  )
+  monkeypatch.setattr(AIManager, "chat", chat)
+  # Parallel edges count in the denominator even when one is rejected.
+  both = PropagationOptions(direction="out", depth=1)
+  for verdict, scores in (("weak", [0.125]), ("skip", []), ("unknown", [0.5])):
+    strategy = await SemanticPropagation.create(
+      "升级依据", similarity=False, profile=None, use_model=True
+    )
+    judged = await propagate(both, {source: 1.0}, strategy=strategy)
+    assert [item.score for item in judged.items] == scores
+    assert strategy.deterministic == (verdict == "unknown")
+    assert strategy.decision == ("rules_fallback" if verdict == "unknown" else "model")
   neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(source)
   assert neighborhood is not None
   assert relation in {edge.id for edge in neighborhood.graph.relations}
