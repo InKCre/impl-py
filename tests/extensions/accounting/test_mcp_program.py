@@ -139,6 +139,13 @@ async def exercise(mcp):
   assert (await query(f"accounting_report({report!r})"))["definition"][
     "kind"
   ] == "balance-sheet"
+  report["period"] = "2026Q4"
+  quarter = await query(f"accounting_report({report!r})")
+  assert (quarter["period"], quarter["start"], quarter["end"]) == (
+    "2026-Q4",
+    "2026-10-01",
+    "2026-12-31",
+  )
   xlsx = f"accounting_export({{**{report!r}, 'format': 'xlsx'}})"
   link = (await query(xlsx))["url"]
   file = await mcp.browser.get(link)
@@ -146,6 +153,7 @@ async def exercise(mcp):
   assert file.headers["content-disposition"].endswith("accounting-report.xlsx")
   workbook = load_workbook(BytesIO(file.content), read_only=True)
   assert "精度说明" in workbook.sheetnames
+  assert workbook["报表"]["B2"].value == "2026-Q4"
   workbook.close()
   csv = (await query(f"accounting_export({{**{report!r}, 'format': 'csv'}})"))["url"]
   assert (await mcp.browser.get(csv)).headers["content-type"].startswith("text/csv")

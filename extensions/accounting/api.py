@@ -575,7 +575,7 @@ async def issue(book: ID, definition: ID, period: str, key: Key = None):
   return await change(
     lambda graph: reports.issue_report(graph, book, definition, period),
     book,
-    f"reports/{definition}/{period}/issue",
+    f"reports/{definition}/{reports.canonical_period(period)}/issue",
     key,
   )
 

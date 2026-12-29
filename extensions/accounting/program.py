@@ -243,18 +243,14 @@ async def report_definitions(call: AccountingCall, args: BookKey):
   return await catalog.definitions(call.graph, args.book)
 
 
-@expose(ReportQuery, Report, "Period: YYYY-MM or YYYY.")
+@expose(ReportQuery, Report, "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY.")
 async def report(call: AccountingCall, args: ReportQuery):
   return await reports.preview(
     call.graph, args.book, args.definition, args.period, trace=args.trace
   )
 
 
-@expose(
-  PeriodKey,
-  PeriodStatus,
-  "Period: YYYY-MM. Closing a month also stops postings to earlier months.",
-)
+@expose(PeriodKey, PeriodStatus, "YYYY-MM. Closing also locks prior months.")
 async def period_status(call: AccountingCall, args: PeriodKey):
   return await journal.period_status(call.graph, args.book, args.period)
 
@@ -266,7 +262,7 @@ async def open_items(call: AccountingCall, args: PendingQuery):
   )
 
 
-@expose(ExportQuery, Download, "Link valid for 15 minutes.")
+@expose(ExportQuery, Download, "Report period. 15-minute link.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
   file = await asyncio.to_thread(export_report, report, args.format)

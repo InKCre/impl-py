@@ -3,9 +3,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
+import re
 
 from .catalog import BookContext, load_book
 from .domain import (
+  PERIOD,
   Problem,
   definition_issues,
   exact,
@@ -27,15 +29,32 @@ from .ledger import (
 from .monthly import SUMMARY, DateRange, cash_legs, period_coverage
 
 
-def window(book: Data, key: str) -> tuple[str, str]:
-  if len(key) == 4 and key.isascii() and key.isdigit() and 0 < int(key) < 9999:
-    year, month = int(key), book["fiscal_start_month"]
-    start = date(year, month, 1)
-    last_month = 12 if month == 1 else month - 1
-    last_year = year if month == 1 else year + 1
-    _, end = period_bounds(f"{last_year:04d}-{last_month:02d}")
-  else:
+def canonical_period(key: str) -> str:
+  """Use one key for report snapshots and idempotent retries."""
+  return re.sub(r"\A([0-9]{4})(Q[1-4])\Z", r"\1-\2", key)
+
+
+def window(book: Data, key: str) -> DateRange:
+  if PERIOD.fullmatch(key):
     start, end = period_bounds(key)
+    return start.isoformat(), end.isoformat()
+
+  match = re.fullmatch(r"([0-9]{4})(?:-Q([1-4]))?", key)
+  if not match or not 0 < int(match[1]) < 9999:
+    fail("period", "use YYYY-MM, YYYY-Q1 through YYYY-Q4, or YYYY")
+  year = int(match[1])
+  first = book["fiscal_start_month"] - 1
+  months = 12
+  if quarter := match[2]:
+    first += (int(quarter) - 1) * 3
+    months = 3
+
+  def month_start(offset: int) -> date:
+    years, month = divmod(offset, 12)
+    return date(year + years, month + 1, 1)
+
+  start = month_start(first)
+  end = month_start(first + months) - timedelta(days=1)
   return start.isoformat(), end.isoformat()
 
 
@@ -545,6 +564,7 @@ async def preview(
   definition = view(require_node(context.nodes, identity, "report_definition", book).block)
   if problems := definition_issues(definition["kind"], definition["rows"]):
     raise Problem(422, *problems)
+  period = canonical_period(period)
   span = window(context.settings, period)
   mode = definition.get("comparison")
   annual = len(period) == 4
@@ -567,9 +587,12 @@ async def preview(
     report["can_issue"] = False
   if not mode:
     return report
-  report["value_label"] = (
-    "期末余额" if mode == "fiscal-opening" else "本年累计金额" if annual else "本月金额"
-  )
+  if mode == "fiscal-opening":
+    report["value_label"] = "期末余额"
+  elif annual:
+    report["value_label"] = "本年累计金额"
+  else:
+    report["value_label"] = "本季金额" if "-Q" in period else "本月金额"
   if compared is None:
     return report
   label, first, last = compared
