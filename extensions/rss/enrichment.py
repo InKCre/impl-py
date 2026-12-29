@@ -41,7 +41,7 @@ class MaterializationResult:
 class FullTextResult:
   item_block_id: int
   content_block_id: int | None
-  status: Literal["created", "existing", "updated", "unavailable"]
+  status: Literal["created", "existing", "unavailable"]
 
 
 async def _outgoing_block(
@@ -111,106 +111,53 @@ def _extract_main_text(body: bytes, url: str) -> str | None:
   return normalized or None
 
 
-@dataclasses.dataclass
-class FullTextEnrichmentService:
-  """Read through a predicted miss, and never reuse a page after a fetch."""
+async def materialize_full_text(
+  item_block_id: int, *, require_enabled: bool = False
+) -> FullTextResult:
+  """Fill a missing page for the current URL. Never edit an archived original."""
+  invalid = f"full_text relation from item {item_block_id} targets invalid content"
 
-  items: list[tuple[int, bool]] = dataclasses.field(default_factory=list)
-  _gaps: set[int] | None = dataclasses.field(default=None, init=False)
-  _rows: dict[int, tuple[str, str, tuple[int | None, ...]]] = dataclasses.field(
-    default_factory=dict, init=False
+  async def existing(uow: SourceUnitOfWork) -> FullTextResult | None:
+    target = await _outgoing_block(item_block_id, FULL_TEXT_RELATION, uow, missing=invalid)
+    if target is None:
+      return None
+    if target.resolver != "core.text.v1":
+      raise FeedGraphIntegrityError(invalid)
+    return FullTextResult(item_block_id, persisted_id(target), "existing")
+
+  async with source_uow() as uow:
+    block = await uow.graph.blocks.get(item_block_id)
+    if block is None or block.resolver != FEED_ITEM_RESOLVER_ID:
+      raise LookupError(f"feed item block {item_block_id} not found")
+    if current := await existing(uow):
+      return current
+    item = CanonicalFeedItem.model_validate_json(block.content)
+    config = await _source_config_for_item(item_block_id, uow)
+
+  url = item.alternate_url
+  if url is None or (require_enabled and not config.fetch_full_text):
+    return FullTextResult(item_block_id, None, "unavailable")
+  response = await fetch_http_bytes(
+    url, options=HTTPFetchOptions.for_source(config, config.max_article_bytes)
   )
+  text = await asyncio.to_thread(_extract_main_text, response.body, url)
+  if text is None:
+    return FullTextResult(item_block_id, None, "unavailable")
 
-  async def _read(
-    self, index: int, uow: SourceUnitOfWork
-  ) -> tuple[str, str, tuple[int | None, ...]] | None:
-    blocks = uow.graph.blocks
-    item_id, _ = self.items[index]
-    if item_id not in self._rows:
-      if self._gaps is None:
-        ids = [key for key, refresh in self.items if not refresh]
-        self._gaps = (
-          await blocks.without_outgoing_ids(ids, FULL_TEXT_RELATION)
-          if len(ids) > 1
-          else set()
-        )
-      page: list[int] = []
-      for key, refresh in self.items[index : index + 128]:
-        page.append(key)
-        if refresh or key in self._gaps:
-          break
-      self._rows = await blocks.content_with_outgoing_ids(page, FULL_TEXT_RELATION)
-    return self._rows.pop(item_id, None)
-
-  @classmethod
-  async def materialize(
-    cls,
-    item_block_id: int,
-    *,
-    refresh: bool = False,
-    require_enabled: bool = False,
-  ) -> FullTextResult:
-    return await cls([(item_block_id, refresh)]).materialize_item(
-      0, require_enabled=require_enabled
-    )
-
-  async def materialize_item(
-    self, index: int, *, require_enabled: bool = False
-  ) -> FullTextResult:
-    item_block_id, refresh = self.items[index]
-    async with source_uow() as uow:
-      row = await self._read(index, uow)
-      if row is None or row[0] != FEED_ITEM_RESOLVER_ID:
-        raise LookupError(f"feed item block {item_block_id} not found")
-      _, content, links = row
-      item = CanonicalFeedItem.model_validate_json(content)
-      if len(links) > 1:
-        raise FeedGraphIntegrityError(
-          f"block {item_block_id} has more than one {FULL_TEXT_RELATION!r} relation"
-        )
-      if links and not refresh:
-        return FullTextResult(item_block_id, links[0], "existing")
-      # A link can disappear since the gap scan. Recheck later articles after I/O.
-      self._rows.clear()
-      source_config = await _source_config_for_item(item_block_id, uow)
-
-    if require_enabled and not source_config.fetch_full_text:
-      return FullTextResult(item_block_id, None, "unavailable")
-    if item.alternate_url is None:
-      return FullTextResult(item_block_id, None, "unavailable")
-    response = await fetch_http_bytes(
-      item.alternate_url,
-      options=HTTPFetchOptions.for_source(source_config, source_config.max_article_bytes),
-    )
-    text = await asyncio.to_thread(_extract_main_text, response.body, item.alternate_url)
-    if text is None:
-      return FullTextResult(item_block_id, None, "unavailable")
-
-    async with source_uow() as uow:
-      await lock_root(uow.graph, item_block_id, FEED_ITEM_RESOLVER_ID)
-      invalid_text = f"full_text relation from item {item_block_id} targets invalid content"
-      content_block = await _outgoing_block(
-        item_block_id, FULL_TEXT_RELATION, uow, missing=invalid_text
-      )
-      if content_block is not None:
-        if content_block.resolver != "core.text.v1":
-          raise FeedGraphIntegrityError(invalid_text)
-        if refresh and content_block.content != text:
-          content_block.content = text
-          status = "updated"
-        else:
-          status = "existing"
-      else:
-        content_block = await uow.graph.blocks.create(
-          BlockForm(resolver="core.text.v1", content=text),
-        )
-        await uow.graph.relations.create(
-          item_block_id,
-          persisted_id(content_block),
-          FULL_TEXT_RELATION,
-        )
-        status = "created"
-      return FullTextResult(item_block_id, persisted_id(content_block), status)
+  async with source_uow() as uow:
+    block = await uow.graph.blocks.get(item_block_id, lock=True)
+    if (
+      block is None
+      or block.resolver != FEED_ITEM_RESOLVER_ID
+      or CanonicalFeedItem.model_validate_json(block.content).alternate_url != url
+    ):
+      raise FeedGraphIntegrityError(f"feed item {item_block_id} changed during fetch")
+    if current := await existing(uow):
+      return current
+    target = await uow.graph.blocks.create(BlockForm(resolver="core.text.v1", content=text))
+    target_id = persisted_id(target)
+    await uow.graph.relations.create(item_block_id, target_id, FULL_TEXT_RELATION)
+    return FullTextResult(item_block_id, target_id, "created")
 
 
 def select_enclosure_resolver(
@@ -314,7 +261,7 @@ class EnclosureMaterializationService:
 
 __all__ = [
   "EnclosureMaterializationService",
-  "FullTextEnrichmentService",
+  "materialize_full_text",
   "FullTextResult",
   "MaterializationResult",
   "select_enclosure_resolver",

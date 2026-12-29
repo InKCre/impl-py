@@ -617,7 +617,7 @@ async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtim
 def replay_feed(server):
   from extensions.rss.http import HTTPBytesResponse
 
-  url = f"{server.base_url}/feed"
+  url = server.base_url
   source_id = _create_source(
     "extensions.rss.rss.Source", FeedSourceConfig(feed_url=url, fetch_full_text=False)
   )
@@ -631,7 +631,7 @@ def replay_feed(server):
   ) -> JobModel:
     items = "".join(
       f'<item><guid isPermaLink="false">{i}</guid><title>Item {i}</title>'
-      + f"<link>{url}/article/{i}{'-edited' if i == changed else ''}</link>"
+      + f"<link>{url}/articles/{i}{'-edited' if i == changed else ''}</link>"
       + (
         f'<enclosure url="{url}/{i}" type="image/png" length="42"/>'
         if i in attached
@@ -682,7 +682,7 @@ async def test_enclosures_moved_during_download_are_rechecked(replay_feed):
   assert job.state["enrichment"]["results"]["failed"] == 3
 
 
-async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed):
+async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_feed, server):
   url, collect = replay_feed
   ids = (await collect(False)).state["primary_item_block_ids"]
   with TestSession.begin() as db:
@@ -708,18 +708,29 @@ async def test_full_text_rechecks_unexpected_gaps_after_external_reads(replay_fe
 
   with mock.patch("extensions.rss.enrichment.fetch_http_bytes", fetch):
     job = await collect(False, text=True, changed=1)
-  assert requested == [f"{url}/article/{key}" for key in ("1-edited", "3", "5")]
+  assert requested == [f"{url}/articles/{key}" for key in ("1-edited", "3", "5")]
   assert [d["item_index"] for d in job.state["diagnostics"]] == [1, 3, 5]
   assert job.state["enrichment"]["results"]["full_text_existing"] == 5
+  item = read_block(ids[1])
+  assert item is not None
+  assert await ResolverManager.get(item).get_text() == "Item 1"
+  (previous,) = read_relations(ids[1], content="previous_full_text")
+  assert previous.to_block_id == child
 
   with TestSession.begin() as db:
     seed_relation(ids[0], child, FULL_TEXT_RELATION, db)
     seed_incomplete_relation(ids[3], None, FULL_TEXT_RELATION, db)
     seed_relation(ids[5], child, FULL_TEXT_RELATION, db)
   duplicate = await collect(False, text=True, changed=1)
-  (error,) = duplicate.state["diagnostics"]
+  error, incomplete = duplicate.state["diagnostics"]
   assert error["item_index"] == 0 and "more than one" in error["message"]
-  assert duplicate.state["enrichment"]["results"]["full_text_existing"] == 7
+  assert incomplete["item_index"] == 3 and "invalid content" in incomplete["message"]
+  results = duplicate.state["enrichment"]["results"]
+  assert results["full_text_existing"] == 5 and results["full_text_created"] == 1
+  assert server.article_requests == 1
+  assert "1-edited" in (await ResolverManager.get(item).get_text() or "")
+  original = read_block(child)
+  assert original is not None and original.content == "cached"
 
 
 async def test_repeated_enclosure_urls_keep_distinct_metadata_on_replay():

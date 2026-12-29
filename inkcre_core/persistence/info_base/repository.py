@@ -534,35 +534,6 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     statement = sqlmodel.select(BLOCK_ID).where(in_ids(BLOCK_ID, block_ids))
     return {value for value in await self._session.scalars(statement) if value is not None}
 
-  async def without_outgoing_ids(
-    self, block_ids: list[BlockID], content: str
-  ) -> set[BlockID]:
-    """Find requested sources without the given kind of edge."""
-    statement = sa.select(BLOCK_ID).where(
-      in_ids(BLOCK_ID, block_ids), ~_has_outgoing(content)
-    )
-    return {value for value in await self._session.scalars(statement) if value is not None}
-
-  async def content_with_outgoing_ids(
-    self, block_ids: list[BlockID], content: str
-  ) -> dict[BlockID, tuple[ResolverType, str, tuple[BlockID | None, ...]]]:
-    """Project the edges beside each source, preserving duplicate and null targets."""
-    links = (
-      sa.select(sa.func.array_agg(TO_BLOCK))
-      .where(
-        FROM_BLOCK == BlockModel.id,
-        RELATION_CONTENT == content,
-      )
-      .scalar_subquery()
-    )
-    statement = sqlmodel.select(BLOCK_ID, BLOCK_RESOLVER, BlockModel.content, links).where(
-      in_ids(BLOCK_ID, block_ids)
-    )
-    return {
-      source: (resolver, raw, tuple(targets or ()))
-      for source, resolver, raw, targets in await self._session.execute(statement)
-    }
-
   async def query_blocks(
     self,
     filters: BlockQueryFilters,

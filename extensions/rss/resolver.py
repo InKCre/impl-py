@@ -15,7 +15,11 @@ from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
-from .enrichment import EnclosureMaterializationService, MaterializationResult
+from .enrichment import (
+  EnclosureMaterializationService,
+  MaterializationResult,
+  materialize_full_text,
+)
 from .reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
@@ -109,12 +113,7 @@ class FeedItemResolver(
       )
     full_text_block_id = full_text_ids[0] if full_text_ids else None
     if full_text_block_id is None and materialize_missing:
-      from .enrichment import FullTextEnrichmentService
-
-      materialized = await FullTextEnrichmentService.materialize(
-        self.block_id,
-        require_enabled=True,
-      )
+      materialized = await materialize_full_text(self.block_id, require_enabled=True)
       full_text_block_id = materialized.content_block_id
     return SolvedFeedItem(
       root=root,

@@ -1,29 +1,30 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 from collections.abc import AsyncIterator
 import dataclasses
 from typing import Literal
 
 import pydantic
 
-from app.business.info_base.resolver import ResolverManager
 from app.persistence.info_base.uow import graph_uow
-from app.schemas.info_base.relation import RelationModel
 from app.schemas.job import JobModel
 from utils.datetime_ import get_datetimez
 
 from .adapter import FeedParserContext, parse_feed_snapshot
 from .http import HTTPFetchOptions, fetch_http_bytes
-from .reconcile import FeedGraphReconciler, ItemMetadata, ReconcileResult
+from .reconcile import (
+  FULL_TEXT_RELATION,
+  ENCLOSURE_RELATION,
+  FeedGraphReconciler,
+  ItemMetadata,
+)
 from .schema import (
   FeedCollectJobConfig,
   FeedFamily,
   FeedSourceConfig,
   FeedSourceState,
   ParsedFeedItem,
-  SolvedFeedItem,
 )
 
 
@@ -47,50 +48,29 @@ class EffectiveRunConfig:
     )
 
 
-async def _next_enclosures(page: list[int]) -> tuple[int, tuple[int, ...]]:
-  """Return the number of articles consumed and the last one's download targets."""
-  from .resolver import FeedItemResolver
+async def _item_links(
+  item_ids: list[int], page_ends: list[int], relation: str
+) -> AsyncIterator[tuple[int, list[int]]]:
+  """Batch graph reads only up to the next external request.
 
-  outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
-  async with graph_uow() as graph:
-    blocks = await graph.blocks.get_many_indexed(page)
-    for edge in await graph.relations.get_outgoing_many(page):
-      outgoing[edge.from_block_id].append(edge)
-
-  for count, item_id in enumerate(page, 1):
-    block = blocks.get(item_id)
-    if block is None:
-      continue
-    # Only the registered inline feed reader is known to need just outgoing edges.
-    inline = (
-      block.storage is None
-      and ResolverManager.RESOLVER_CLS.get(block.resolver) is FeedItemResolver
-    )
-    resolver = (
-      FeedItemResolver(block, tuple(outgoing[item_id]))
-      if inline
-      else ResolverManager.get(block)
-    )
-    solved = await resolver.get_solved_content(materialize_missing=False)
-    if not isinstance(solved, SolvedFeedItem):
-      raise TypeError("feed item resolver returned an unexpected solved value")
-    if solved.enclosure_block_ids or not inline:
-      return count, solved.enclosure_block_ids
-  return len(page), ()
-
-
-async def _enclosures(
-  item_ids: list[int], page_ends: list[int]
-) -> AsyncIterator[tuple[int, int]]:
-  # The feed only predicts batch boundaries. After any actual download the
-  # remaining articles must be read again, even if the feed predicted none.
+  A missing article or a present enclosure can incur network I/O. Even when
+  the feed did not predict it, reread later items after that request.
+  """
   start = 0
   for stop in (*page_ends, len(item_ids)):
     while start < stop:
-      consumed, targets = await _next_enclosures(item_ids[start : min(start + 128, stop)])
-      start += consumed
-      for target in targets:
-        yield start - 1, target
+      page = item_ids[start : min(start + 128, stop)]
+      async with graph_uow() as graph:
+        targets = await graph.relations.outgoing_targets(page, relation)
+      for item_id in page:
+        links = targets[relation].get(item_id, [])
+        yield start, links
+        start += 1
+        if relation == FULL_TEXT_RELATION and len(links) == 1:
+          continue
+        if relation == ENCLOSURE_RELATION and not links:
+          continue
+        break
 
 
 class FeedCollectionService:
@@ -183,8 +163,9 @@ class FeedCollectionService:
       "feed": dataclasses.asdict(feed_result),
       "items": counts,
     }
-    reconciled_items: list[ReconcileResult] = []
-    page_ends: list[int] = []
+    item_ids: list[int] = []
+    article_stops: list[int] = []
+    enclosure_stops: list[int] = []
     by_digest: dict[str, ItemMetadata] = {}
     for index, parsed_item in enumerate(snapshot.items):
       if reason := self._skip_reason(parsed_item, source_config, admission_state):
@@ -203,9 +184,11 @@ class FeedCollectionService:
         job.state.update(summary)
         raise
       counts[result.action] += 1
-      reconciled_items.append(result)
+      item_ids.append(result.block_id)
+      if effective.fetch_full_text and result.action != "unchanged":
+        article_stops.append(len(item_ids))
       if effective.download_enclosures and parsed_item.enclosures:
-        page_ends.append(len(reconciled_items))
+        enclosure_stops.append(len(item_ids))
 
     del by_digest, snapshot
     enrichment_counts = {
@@ -219,39 +202,39 @@ class FeedCollectionService:
     }
 
     if effective.fetch_full_text:
-      from .enrichment import FullTextEnrichmentService
+      from .enrichment import materialize_full_text
 
-      full_text = FullTextEnrichmentService(
-        [(item.block_id, item.alternate_url_changed) for item in reconciled_items]
-      )
-      for index in range(len(reconciled_items)):
+      async for index, links in _item_links(item_ids, article_stops, FULL_TEXT_RELATION):
         try:
-          enriched = await full_text.materialize_item(index)
-          enrichment_counts[f"full_text_{enriched.status}"] += 1
+          if len(links) == 1:
+            enrichment_counts["full_text_existing"] += 1
+          else:
+            article = await materialize_full_text(item_ids[index])
+            enrichment_counts[f"full_text_{article.status}"] += 1
         except Exception as error:
           enrichment_counts["failed"] += 1
           diagnose("full_text", "enrichment_failed", index, message=str(error))
 
-    item_ids = [item.block_id for item in reconciled_items]
     if effective.download_enclosures:
       from .resolver import load_enclosure, materialize_loaded
 
-      async for index, enclosure_block_id in _enclosures(item_ids, page_ends):
-        resolver = await load_enclosure(enclosure_block_id)
-        if resolver is None:
-          continue
-        try:
-          materialized = await materialize_loaded(resolver, effective.target_storage_id)
-          enrichment_counts[f"enclosure_{materialized.status}"] += 1
-        except Exception as error:
-          enrichment_counts["failed"] += 1
-          diagnose(
-            "enclosure",
-            "materialization_failed",
-            index,
-            enclosure_block_id=enclosure_block_id,
-            message=str(error),
-          )
+      async for index, links in _item_links(item_ids, enclosure_stops, ENCLOSURE_RELATION):
+        for enclosure_block_id in links:
+          try:
+            resolver = await load_enclosure(enclosure_block_id)
+            if resolver is None:
+              continue
+            materialized = await materialize_loaded(resolver, effective.target_storage_id)
+            enrichment_counts[f"enclosure_{materialized.status}"] += 1
+          except Exception as error:
+            enrichment_counts["failed"] += 1
+            diagnose(
+              "enclosure",
+              "materialization_failed",
+              index,
+              enclosure_block_id=enclosure_block_id,
+              message=str(error),
+            )
 
     job.state.update(
       summary,

@@ -30,7 +30,6 @@ class FeedGraphIntegrityError(RuntimeError):
 class ReconcileResult:
   block_id: int
   action: Literal["created", "updated", "unchanged"]
-  alternate_url_changed: bool = False
 
 
 async def lock_root(uow: GraphUnitOfWork, block_id: int, expected: str) -> None:
@@ -196,13 +195,18 @@ class FeedGraphReconciler:
         await uow.relations.create(item_id, feed_block_id, FEED_RELATION)
         existing = ()
         action = "created"
-        alternate_url_changed = True
       else:
         item, previous = match
         item_id = persisted_id(item)
+        if previous.alternate_url != canonical.alternate_url:
+          # A new address does not own the old page, even when the fetch fails.
+          await lock_root(uow, item_id, FEED_ITEM_RESOLVER_ID)
+          for link in await uow.relations.get_outgoing_many(
+            [item_id], content=FULL_TEXT_RELATION, lock=True
+          ):
+            link.content = "previous_full_text"
         action = _replace_content(item, content)
         existing = await uow.relations.related_blocks(item_id, ENCLOSURE_RELATION)
-        alternate_url_changed = previous.alternate_url != canonical.alternate_url
 
       if by_digest is not None and action != "unchanged":
         by_digest[uow.relations.content_revision(content)] = ItemMetadata(
@@ -210,7 +214,7 @@ class FeedGraphReconciler:
         )
       if enclosures or existing:
         await cls._reconcile_enclosures(item_id, existing, enclosures, uow)
-      return ReconcileResult(item_id, action, alternate_url_changed)
+      return ReconcileResult(item_id, action)
 
 
 __all__ = [
