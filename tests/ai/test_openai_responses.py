@@ -1,9 +1,6 @@
-import json
-
 import httpx
 import pydantic
 import pytest
-from openai import AsyncOpenAI
 from openai.types.responses.response_usage import ResponseUsage
 
 from inkcre_core.business.ai.contracts import AIInputUnavailableError, AIOutputContractError
@@ -77,46 +74,44 @@ def _function_call(call_id, arguments):
   }
 
 
-def _wire_dialect(*outputs, status="completed", incomplete_details=None):
-  requests = []
-  clients = []
+@pytest.fixture
+def reports(monkeypatch):
+  calls = []
+  monkeypatch.setattr(
+    openai_compatible, "record_response_usage", lambda *args: calls.append(args)
+  )
+  return calls
 
-  def handle(request: httpx.Request) -> httpx.Response:
-    assert request.method == "POST"
-    assert request.url.path == "/v1/responses"
-    output = outputs[len(requests)]
-    requests.append(json.loads(request.content))
-    return httpx.Response(
-      200,
-      json={
-        "id": "resp_mock",
-        "object": "response",
-        "created_at": 0,
-        "model": _MODEL,
-        "output": output,
-        "status": status,
-        "incomplete_details": incomplete_details,
-        "usage": _USAGE,
-      },
+
+def _responses(wire, *outputs, status="completed", incomplete_details=None):
+  for output in outputs:
+    wire.respond(
+      httpx.Response(
+        200,
+        json={
+          "id": "resp_mock",
+          "object": "response",
+          "created_at": 0,
+          "model": _MODEL,
+          "output": output,
+          "status": status,
+          "incomplete_details": incomplete_details,
+          "usage": _USAGE,
+        },
+      )
     )
+  return OpenAIResponsesDialect()
 
-  def factory(config: OpenAIResponsesConfig) -> AsyncOpenAI:
-    client = AsyncOpenAI(
-      api_key=config.api_key.get_secret_value(),
-      base_url="https://responses.invalid/v1",
-      http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
-    )
-    clients.append(client)
-    return client
 
-  return OpenAIResponsesDialect(factory), requests, clients
+def _result(call_id, output):
+  return {"type": "function_call_output", "call_id": call_id, "output": output}
 
 
 def _config(**fields):
   return OpenAIResponsesConfig(api_key=pydantic.SecretStr("test-only"), **fields)
 
 
-async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(monkeypatch):
+async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(wire, reports):
   first_output = [
     _reasoning_item(),
     _output_message("Checking two items", phase="commentary"),
@@ -127,13 +122,7 @@ async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(mon
     _reasoning_item(id="rs_2", encrypted_content="encrypted-next-state"),
     _function_call("call_c", '{"item": "three"}'),
   ]
-  dialect, requests, clients = _wire_dialect(
-    first_output, second_output, [_output_message("Done")]
-  )
-  recorded_usage = []
-  monkeypatch.setattr(
-    openai_compatible, "record_response_usage", lambda *args: recorded_usage.append(args)
-  )
+  dialect = _responses(wire, first_output, second_output, [_output_message("Done")])
   initial = (
     SystemMessage(content="Use the lookup tool"),
     UserMessage(
@@ -183,7 +172,7 @@ async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(mon
   assert third.content == "Done"
   assert third.tool_calls == ()
 
-  assert all(client.is_closed() for client in clients)
+  requests = wire.bodies("responses")
   assert all(request["reasoning"] == {"effort": "high"} for request in requests)
   assert all(request["store"] is False for request in requests)
   assert all(request["stream"] is False for request in requests)
@@ -214,26 +203,14 @@ async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(mon
     },
   ]
   assert requests[1]["input"] == requests[0]["input"] + first_output + [
-    {
-      "type": "function_call_output",
-      "call_id": "call_a",
-      "output": '{"content":{"found":1},"is_error":false}',
-    },
-    {
-      "type": "function_call_output",
-      "call_id": "call_b",
-      "output": '{"content":"missing","is_error":true}',
-    },
+    _result("call_a", '{"content":{"found":1},"is_error":false}'),
+    _result("call_b", '{"content":"missing","is_error":true}'),
   ]
   assert requests[2]["input"] == requests[1]["input"] + second_output + [
-    {
-      "type": "function_call_output",
-      "call_id": "call_c",
-      "output": '{"content":3,"is_error":false}',
-    }
+    _result("call_c", '{"content":3,"is_error":false}')
   ]
   usage = ResponseUsage.model_validate(_USAGE)
-  assert recorded_usage == [
+  assert reports == [
     ("chat", usage, ("tool_calls",)),
     ("chat", usage, ("tool_calls",)),
     ("chat", usage, ("stop",)),
@@ -241,10 +218,10 @@ async def test_stateless_reasoning_and_tool_calls_survive_serialized_history(mon
 
 
 @pytest.mark.parametrize("choice", [None, "none", "auto", "required"])
-async def test_tool_choice_and_optional_reasoning(choice):
-  dialect, requests, _ = _wire_dialect([_output_message("Done")])
+async def test_tool_choice_and_optional_reasoning(wire, choice):
+  dialect = _responses(wire, [_output_message("Done")])
   await dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,) if choice else (), choice)
-  request = requests[0]
+  request = wire.bodies("responses")[0]
   assert "reasoning" not in request
   if choice is None:
     assert "tools" not in request
@@ -253,13 +230,9 @@ async def test_tool_choice_and_optional_reasoning(choice):
     assert request["tool_choice"] == choice
 
 
-async def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
-  dialect, requests, clients = _wire_dialect(
-    [_reasoning_item(), _output_message(" FIRST LINE\nSECOND LINE ")]
-  )
-  usage = []
-  monkeypatch.setattr(
-    openai_compatible, "record_response_usage", lambda *args: usage.append(args)
+async def test_responses_ocr_sends_image_with_provider_reasoning(wire, reports):
+  dialect = _responses(
+    wire, [_reasoning_item(), _output_message(" FIRST LINE\nSECOND LINE ")]
   )
 
   result = await dialect.ocr(
@@ -269,7 +242,7 @@ async def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
   )
 
   assert result.text == "FIRST LINE\nSECOND LINE"
-  (request,) = requests
+  (request,) = wire.bodies("responses")
   assert request["model"] == _MODEL
   assert request["reasoning"] == {"effort": "high"}
   assert request["input"][0]["role"] == "system"
@@ -282,25 +255,24 @@ async def test_responses_ocr_sends_image_with_provider_reasoning(monkeypatch):
     }
   ]
   assert request["store"] is False and "tools" not in request
-  assert clients[0].is_closed()
-  assert usage[0][0] == "ocr"
+  assert reports[0][0] == "ocr"
 
 
-async def test_responses_reasoning_config_is_separate_from_chat_completions():
+async def test_responses_reasoning_config_is_separate_from_chat_completions(wire):
   config = {"api_key": "test-only", "reasoning_effort": "xhigh"}
-  dialect, requests, _ = _wire_dialect([_output_message("Done")])
+  dialect = _responses(wire, [_output_message("Done")])
   await dialect.chat(
     OpenAIResponsesConfig.model_validate(config), _MODEL, (_USER,), (), None
   )
-  assert requests[0]["reasoning"] == {"effort": "xhigh"}
+  assert wire.bodies("responses")[0]["reasoning"] == {"effort": "xhigh"}
   with pytest.raises(pydantic.ValidationError, match="reasoning_effort"):
     OpenAICompatibleConfig.model_validate(config)
   with pytest.raises(pydantic.ValidationError, match="reasoning_effort"):
     OpenAIResponsesConfig.model_validate({**config, "reasoning_effort": "unknown"})
 
 
-async def test_responses_accepts_canonical_history_without_continuation():
-  dialect, requests, _ = _wire_dialect([_output_message("Done")])
+async def test_responses_accepts_canonical_history_without_continuation(wire):
+  dialect = _responses(wire, [_output_message("Done")])
   assistant = AssistantMessage(
     content="Checking the item",
     tool_calls=(ToolCall(id="call_old", tool="lookup", arguments={"item": "one"}),),
@@ -308,7 +280,7 @@ async def test_responses_accepts_canonical_history_without_continuation():
   assert "continuation" not in assistant.model_dump()
   results = ToolResultMessage(results=(ToolResult(tool_call_id="call_old", content=1),))
   await dialect.chat(_config(), _MODEL, (_USER, assistant, results), (_TOOL,), None)
-  assert requests[0]["input"][1:] == [
+  assert wire.bodies("responses")[0]["input"][1:] == [
     {"role": "assistant", "content": "Checking the item"},
     {
       "type": "function_call",
@@ -316,11 +288,7 @@ async def test_responses_accepts_canonical_history_without_continuation():
       "name": "lookup",
       "arguments": '{"item":"one"}',
     },
-    {
-      "type": "function_call_output",
-      "call_id": "call_old",
-      "output": '{"content":1,"is_error":false}',
-    },
+    _result("call_old", '{"content":1,"is_error":false}'),
   ]
 
 
@@ -332,36 +300,35 @@ async def test_responses_accepts_canonical_history_without_continuation():
     ([], "returned no output items"),
   ],
 )
-async def test_invalid_output_is_rejected_and_client_is_closed(output, error):
-  dialect, _, clients = _wire_dialect(output)
+async def test_invalid_output_is_rejected_and_client_is_closed(wire, output, error):
+  dialect = _responses(wire, output)
   with pytest.raises(AIOutputContractError, match=error):
     await dialect.chat(_config(), _MODEL, (_USER,), (), None)
-  assert clients[0].is_closed()
 
 
 async def test_incomplete_response_records_usage_without_returning_partial_tool_calls(
-  monkeypatch,
+  wire,
+  reports,
 ):
-  dialect, _, _ = _wire_dialect(
+  dialect = _responses(
+    wire,
     [_function_call("call_1", '{"item":"partial"}')],
     status="incomplete",
     incomplete_details={"reason": "max_output_tokens"},
   )
-  records = []
-  monkeypatch.setattr(
-    openai_compatible, "record_response_usage", lambda *args: records.append(args)
-  )
   with pytest.raises(AIOutputContractError, match="did not complete"):
     await dialect.chat(_config(), _MODEL, (_USER,), (_TOOL,), None)
-  assert records == [("chat", ResponseUsage.model_validate(_USAGE), ("length",))]
+  assert reports == [("chat", ResponseUsage.model_validate(_USAGE), ("length",))]
 
 
-async def test_responses_rejects_unsupported_input_before_creating_client():
-  dialect, _, clients = _wire_dialect()
+async def test_responses_rejects_unsupported_input_before_creating_client(wire):
+  dialect = _responses(
+    wire,
+  )
   user = UserMessage(content=(AudioContentPart(data=b"audio", mime_type="audio/mpeg"),))
   with pytest.raises(AIInputUnavailableError, match="audio"):
     await dialect.chat(_config(), _MODEL, (user,), (), None)
-  assert clients == []
+  assert not wire.clients
 
 
 def test_response_usage_reports_cache_reasoning_and_totals(monkeypatch):
