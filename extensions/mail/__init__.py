@@ -39,6 +39,12 @@ class Extension(
   search_sessions: SearchSessions | None = None
 
   @classmethod
+  def python_program(cls):
+    from .correspondence import PROGRAM
+
+    return PROGRAM
+
+  @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver as resolver_module  # noqa: F401
 
