@@ -17,6 +17,19 @@
 
 行为说明块和接到它们的关系不参与上述自动取样。近期材料和候选仍可能在后续任务中再次入选。这是起点选择，不能限制 Agent 随后使用获授权的检索工具。若两份无关连的旧资料需要比较，配置了 `record_organization_candidate` 工具的 Agent 可以标记其中一份，标记后再安排对应任务。升级不会给任何 Agent 自动授权。需要保留主动重访旧资料的机会时，使用反刍。
 
+### 想减少模型调用时
+
+`max_seeds` 默认 10，可设为 3 至 100。它限制起始材料数。一份材料可以引出多轮调用，和上次材料一致也可能再次调用。若要重看一条指定资料，使用 `inkcre-cli organization ruminate <块编号>`。若只想看是否有新线索，先用检索工具。无需周期性回看时，停用对应的 Cron，保留已写入的信息。
+
+手动发起一次小批量细化时，命令使用本机当前连接的资料和 Agent，可能产生模型费用。调整已有细化计划前，核对计划类型和连接。第二条命令只更换后续任务的参数，保留调度时间和启用状态。
+
+```sh
+inkcre-cli job create --type core.organization.refinement.automatic.v1 --input-json '{"parameters":{"max_seeds":3}}'
+inkcre-cli cron update "${CRON_ID:?请先设置已核对的细化计划编号}" --input-json '{"job_parameters":{"max_seeds":3}}'
+```
+
+### 核对实际处理范围
+
 在 `organization.seeds.selected` 中按 `candidate_count`、`signal_count` 和 `seed_block_ids` 查看候选数、各行为起点数与最终选择。每份材料开始处理前会重新读取当前行为的 Agent 配置。反刍读取全部直接关系，其余六项从最近 20 条直接关系开始。
 
 排查 `organization.seed.considered` 时查看 `reason`。`agent_completed` 表示 Agent 完成了这一轮，未必写入新事实。`text_unavailable` 表示没有可用正文，未调用 Agent。遇到 `seed_missing` 或 `model_call_limit` 会继续下一项。任务取消和配置失效会中止本轮处理。
