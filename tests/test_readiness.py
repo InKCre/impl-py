@@ -9,7 +9,10 @@ import httpx
 import pytest
 from sqlalchemy.engine import make_url
 
+from app.database_contract.catalog import reconcile_builtins, seed_development
 from app.database_contract.connection import database_connection
+from app.database_contract.constants import DEVELOPMENT_PEER_ID
+from app.database_contract.readiness import check_database_contract
 from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import RuntimePhase, RuntimeStatus
 
@@ -48,50 +51,43 @@ def test_readyz_detects_committed_database_contract_drift(readyz_app):
       owner.execute("GRANT INSERT ON inkcre_internal.publication_snapshots TO inkcre_core")
       owner.commit()
 
-    assert client.get("/readyz").status_code == 200
-    original = owner.execute(
-      "SELECT nickname FROM inkcre.storages WHERE id = -4"
-    ).fetchone()
-    assert original is not None
-    owner.execute("UPDATE inkcre.storages SET nickname = '*drift*' WHERE id = -4")
-    owner.commit()
-    try:
-      response = client.get("/readyz")
-      assert response.status_code == 503
-      assert response.json()["database"]["catalog"]["problems"] == ["storage:-4"]
-    finally:
-      owner.execute(
-        "UPDATE inkcre.storages SET nickname = %s WHERE id = -4",
-        original,
-      )
-      owner.commit()
-
   assert client.get("/readyz").status_code == 200
 
 
 @pytest.mark.database
-def test_readyz_detects_missing_builtin_storage(readyz_app, monkeypatch, empty_graph):
+def test_catalog_and_development_seed_repair(readyz_app, monkeypatch, empty_graph):
   client = TestClient(readyz_app)
   assert client.get("/readyz").status_code == 200
 
   with (
-    database_connection(os.environ["INKCRE_TEST_DATABASE_URL"]) as connection,
+    database_connection(os.environ["MIGRATION_DATABASE_URL"]) as connection,
     connection.transaction(force_rollback=True),
-    monkeypatch.context() as patch,
+    connection.cursor() as cursor,
   ):
-    deletion = connection.execute("DELETE FROM inkcre.storages WHERE id = -4")
-    assert deletion.rowcount == 1
-    # Use the same transaction so the deletion and any FK effects can be rolled back.
-    patch.setattr(
-      readyz_app.state.database_readiness_probe,
-      "_connect",
-      lambda *args, **kw: nullcontext(connection),
+    # Expose uncommitted drift to the probe and roll back the entire exercise.
+    def borrow(*args, **kwargs):
+      return nullcontext(connection)
+
+    monkeypatch.setattr(readyz_app.state.database_readiness_probe, "_connect", borrow)
+    cursor.execute("DELETE FROM inkcre.storages WHERE id = -4")
+    cursor.execute("UPDATE inkcre.storages SET nickname = '*drift*' WHERE id = -1")
+    cursor.execute(
+      "UPDATE inkcre.peers SET application_version = 'old' WHERE id = %s",
+      (DEVELOPMENT_PEER_ID,),
     )
+    assert cursor.rowcount == 1
     response = client.get("/readyz")
     assert response.status_code == 503
-    assert response.json()["database"]["catalog"]["problems"] == ["storage:-4"]
-
-  assert client.get("/readyz").status_code == 200
+    assert response.json()["database"]["catalog"]["problems"] == [
+      "storage:-1",
+      "storage:-4",
+    ]
+    reconcile_builtins(cursor)
+    assert client.get("/readyz").status_code == 200
+    development = partial(check_database_contract, "development", open_connection=borrow)
+    assert development().reason == "seed_mismatch"
+    seed_development(cursor)
+    assert development().ready
 
 
 @pytest.mark.database

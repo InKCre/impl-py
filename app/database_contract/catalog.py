@@ -1,9 +1,9 @@
-from dataclasses import fields
+from dataclasses import asdict
 import datetime
 from hashlib import sha256
 import json
 
-from psycopg import sql
+from psycopg import Cursor, sql
 from psycopg.types.json import Jsonb
 
 from .connection import DatabaseTarget, database_cursor
@@ -16,46 +16,63 @@ from .constants import (
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
 )
-from .profile import (
-  BUILTIN_JOB_TYPES,
-  BUILTIN_STORAGES,
-  BUILTIN_STORAGE_TYPES,
-  JobTypeProfile,
-  StorageProfile,
-  StorageTypeProfile,
-)
+from .profile import BUILTIN_JOB_TYPES, BUILTIN_STORAGES, BUILTIN_STORAGE_TYPES
 
 
 class BuiltinCatalog:
   """Profile fields are the columns owned by the artifact, in fingerprint order."""
 
-  def __init__(
-    self,
-    table: str,
-    profiles: tuple[StorageTypeProfile | JobTypeProfile | StorageProfile, ...],
-  ):
+  def __init__(self, table: str, *profiles: dict[str, object]):
     self.table = table
-    columns = [field.name for field in fields(profiles[0]) if field.name != "id"]
-    self.rows = {item.id: tuple(getattr(item, key) for key in columns) for item in profiles}
+    columns = [key for key in profiles[0] if key != "id"]
+    self.rows = {p["id"]: tuple(p[k] for k in columns) for p in profiles}
+    # The Peer labels are a PostgreSQL array. Its capabilities are a JSON array.
+    self.arguments = [
+      {
+        k: Jsonb(v) if isinstance(v, dict) or k == "capabilities" else v
+        for k, v in row.items()
+      }
+      for row in profiles
+    ]
     name = sql.Identifier(PROTOCOL_SCHEMA, table)
     projection = sql.SQL(", ").join(map(sql.Identifier, ["id", *columns]))
     self.select = sql.SQL("SELECT {} FROM {}").format(projection, name)
+    self.by_id = self.select + sql.SQL(" WHERE id = ANY(%s)")
+    if table == "peers":
+      self.by_id += sql.SQL(" AND updated_at IS NOT NULL")
     self.upsert = sql.SQL(
       "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT (id) DO UPDATE SET {}"
     ).format(
       name,
       projection,
-      sql.SQL(", ").join(sql.Placeholder() for _ in range(len(columns) + 1)),
+      sql.SQL(", ").join(map(sql.Placeholder, ["id", *columns])),
       sql.SQL(", ").join(
         sql.SQL("{0} = EXCLUDED.{0}").format(sql.Identifier(key)) for key in columns
       ),
     )
 
+  def reconcile(self, cursor: Cursor) -> None:
+    cursor.executemany(self.upsert, self.arguments)
+
 
 BUILTIN_CATALOGS = (
-  BuiltinCatalog("storage_types", BUILTIN_STORAGE_TYPES),
-  BuiltinCatalog("job_types", BUILTIN_JOB_TYPES),
-  BuiltinCatalog("storages", BUILTIN_STORAGES),
+  BuiltinCatalog("storage_types", *map(asdict, BUILTIN_STORAGE_TYPES)),
+  BuiltinCatalog("job_types", *map(asdict, BUILTIN_JOB_TYPES)),
+  BuiltinCatalog("storages", *map(asdict, BUILTIN_STORAGES)),
+)
+DEVELOPMENT_PEER = BuiltinCatalog(
+  "peers",
+  {
+    "id": DEVELOPMENT_PEER_ID,
+    "name": DEVELOPMENT_PEER_NAME,
+    "application_version": None,
+    "labels": ["development", "canonical-seed"],
+    "config": {},
+    "config_schema": {},
+    "capabilities": [],
+    "lease_expires_at": None,
+    "created_at": datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC),
+  },
 )
 
 
@@ -96,13 +113,7 @@ def reconcile_builtins(database_url: DatabaseTarget = None) -> None:
   """Upsert artifact-owned catalogs without starting any runtime service."""
   with database_cursor(database_url) as cursor:
     for catalog in BUILTIN_CATALOGS:
-      cursor.executemany(
-        catalog.upsert,
-        (
-          (identity, *(Jsonb(v) if isinstance(v, dict) else v for v in row))
-          for identity, row in catalog.rows.items()
-        ),
-      )
+      catalog.reconcile(cursor)
 
 
 def _require_development(cursor) -> None:
@@ -116,38 +127,11 @@ def _require_development(cursor) -> None:
     raise ValueError("operation requires a development database identity")
 
 
-DEVELOPMENT_PEER_LABELS = ["development", "canonical-seed"]
-DEVELOPMENT_PEER_CREATED = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
-
-
 def seed_development(database_url: DatabaseTarget = None) -> None:
-  """Upsert the minimum stable development/E2E Peer baseline."""
+  """Restore the same development Peer that the readiness check expects."""
   with database_cursor(database_url) as cursor:
     _require_development(cursor)
-    cursor.execute(
-      sql.SQL(
-        """
-        INSERT INTO {}.peers (
-          id, name, labels, config, config_schema,
-          capabilities, lease_expires_at, created_at
-        ) VALUES (
-          %s, %s, %s, jsonb_build_object(), jsonb_build_object(), '[]'::jsonb, NULL, %s
-        )
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name, labels = EXCLUDED.labels,
-          config = EXCLUDED.config, config_schema = EXCLUDED.config_schema,
-          capabilities = EXCLUDED.capabilities,
-          lease_expires_at = EXCLUDED.lease_expires_at,
-          created_at = EXCLUDED.created_at
-        """
-      ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-      (
-        DEVELOPMENT_PEER_ID,
-        DEVELOPMENT_PEER_NAME,
-        DEVELOPMENT_PEER_LABELS,
-        DEVELOPMENT_PEER_CREATED,
-      ),
-    )
+    DEVELOPMENT_PEER.reconcile(cursor)
 
 
 def truncate_development(database_url: DatabaseTarget = None) -> None:

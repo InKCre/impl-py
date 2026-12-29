@@ -14,7 +14,7 @@ from psycopg.pq import TransactionStatus
 
 from inkcre_core.libs.obsrv.database_traffic import observe_direct_connection
 
-from .catalog import BUILTIN_CATALOGS, DEVELOPMENT_PEER_CREATED, DEVELOPMENT_PEER_LABELS
+from .catalog import BUILTIN_CATALOGS, DEVELOPMENT_PEER, BuiltinCatalog
 from .roles import CORE_TABLE_PRIVILEGES, INTERNAL_FUNCTIONS, ROLES, query_roles, read_roles
 from .connection import database_connection, psycopg_database_url
 from .constants import (
@@ -25,8 +25,6 @@ from .constants import (
   CONTRACT_FORMAT,
   CONTRACT_REVISION,
   CORE_RUNTIME_ROLE,
-  DEVELOPMENT_PEER_ID,
-  DEVELOPMENT_PEER_NAME,
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
 )
@@ -215,12 +213,17 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
       (kind, name, role): set(rights) for kind, name, role, rights in access.fetchall()
     }
 
-    def check(kind: str, name: str, expected: set[str]) -> None:
-      if grants.get((kind, name, AUTHENTICATED_ROLE)) != expected:
-        problems.append(f"{kind}_acl:{name}")
-      for denied in ("PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
+    def check(
+      kind: str, name: str, expected: set[str], *, role: str = AUTHENTICATED_ROLE
+    ) -> None:
+      label = f"{kind}_acl:{name}"
+      if grants.get((kind, name, role)) != expected:
+        problems.append(label if role == AUTHENTICATED_ROLE else f"{label}:{role}")
+      for denied in {"PUBLIC", ANONYMOUS_ROLE, AUTHENTICATOR_ROLE, AUTHENTICATED_ROLE} - {
+        role
+      }:
         if grants.get((kind, name, denied)):
-          problems.append(f"{kind}_acl:{name}:{denied}")
+          problems.append(f"{label}:{denied}")
 
     if [row[0] for row in table_rows.fetchall()] != sorted(APPLICATION_TABLES):
       problems.append("protocol_tables")
@@ -257,11 +260,7 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
       check("internal_function", signature.partition("(")[0], {"EXECUTE"})
 
     for table, privileges in CORE_TABLE_PRIVILEGES.items():
-      if grants.get(("internal_table", table, CORE_RUNTIME_ROLE)) != set(privileges):
-        problems.append(f"internal_table_acl:{table}:{CORE_RUNTIME_ROLE}")
-      for denied in ("PUBLIC", AUTHENTICATED_ROLE, ANONYMOUS_ROLE, AUTHENTICATOR_ROLE):
-        if grants.get(("internal_table", table, denied)):
-          problems.append(f"internal_table_acl:{table}:{denied}")
+      check("internal_table", table, set(privileges), role=CORE_RUNTIME_ROLE)
 
     if schema_privileges.fetchone() != (True,):
       problems.append("schema_acl")
@@ -273,61 +272,26 @@ def _queue_privilege_check(connection: Connection) -> Callable[[], dict[str, Any
   return evaluate
 
 
-def _queue_catalog_check(connection: Connection) -> Callable[[], dict[str, Any]]:
-  results = [
-    (
-      catalog,
-      connection.execute(
-        catalog.select + sql.SQL(" WHERE id = ANY(%s)"), (list(catalog.rows),)
-      ),
-    )
-    for catalog in BUILTIN_CATALOGS
-  ]
+def _queue_catalog_check(
+  connection: Connection, catalogs: tuple[BuiltinCatalog, ...]
+) -> Callable[[], dict[str, object]]:
+  pending = [(c, connection.execute(c.by_id, (list(c.rows),))) for c in catalogs]
 
-  def evaluate() -> dict[str, Any]:
+  def evaluate() -> dict[str, object]:
+    if not pending:
+      return {"status": "not_required"}
     problems = []
-    for catalog, cursor in results:
+    for catalog, cursor in pending:
       actual = {row[0]: row[1:] for row in cursor.fetchall()}
       label = "storage" if catalog.table == "storages" else catalog.table
       problems.extend(
-        f"{label}:{identity}"
+        "development_peer" if catalog is DEVELOPMENT_PEER else f"{label}:{identity}"
         for identity, row in catalog.rows.items()
         if actual.get(identity) != row
       )
     return _component(problems)
 
   return evaluate
-
-
-def _queue_seed_check(connection: Connection, profile: str):
-  if profile != "development":
-    return None
-  return connection.execute(
-    sql.SQL(
-      "SELECT name, application_version, labels, config, config_schema, capabilities, "
-      "lease_expires_at, created_at, updated_at "
-      "FROM {}.peers WHERE id = %s"
-    ).format(sql.Identifier(PROTOCOL_SCHEMA)),
-    (DEVELOPMENT_PEER_ID,),
-  )
-
-
-def _seed_component(cursor) -> dict[str, Any]:
-  if cursor is None:
-    return {"status": "not_required"}
-  row = cursor.fetchone()
-  expected = (
-    DEVELOPMENT_PEER_NAME,
-    None,
-    DEVELOPMENT_PEER_LABELS,
-    {},
-    {},
-    [],
-    None,
-    DEVELOPMENT_PEER_CREATED,
-  )
-  valid = row is not None and row[:-1] == expected and row[-1] is not None
-  return _component([] if valid else ["development_peer"])
 
 
 def check_database_contract(
@@ -381,8 +345,10 @@ def check_database_contract(
         )
         roles = _queue_role_check(connection)
         privileges = _queue_privilege_check(connection)
-        catalog = _queue_catalog_check(connection)
-        seed = _queue_seed_check(connection, profile)
+        catalog = _queue_catalog_check(connection, BUILTIN_CATALOGS)
+        seed = _queue_catalog_check(
+          connection, (DEVELOPMENT_PEER,) if profile == "development" else ()
+        )
         if own_transaction:
           connection.execute("COMMIT")
 
@@ -407,7 +373,7 @@ def check_database_contract(
       components["roles"] = roles()
       components["privileges"] = privileges()
       components["catalog"] = catalog()
-      components["seed"] = _seed_component(seed)
+      components["seed"] = seed()
   except Exception as error:
     components["database"] = {
       "status": "error",
