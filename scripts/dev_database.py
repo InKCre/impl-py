@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 import argparse
 import json
 import re
@@ -321,48 +321,39 @@ def _configure_peer_advertisement(
   credentials: Mapping[str, Any],
   timeout: int = 40,
 ) -> None:
-  authorization = _peer_authorization(credentials)
-  headers = {
-    "Authorization": authorization,
-    "Content-Profile": "inkcre",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-  }
-  peer_url = f"{state['urls']['postgrest']}peers?id=eq.{DEVELOPMENT_PEER_ID}"
-  request = Request(
-    peer_url,
-    method="PATCH",
-    headers=headers,
-    data=json.dumps(
-      {
-        "config": {
-          "http_public_base_url": str(state["urls"]["core"]).rstrip("/"),
-        }
-      }
-    ).encode(),
-  )
-  with urlopen(request, timeout=5) as response:
-    updated = json.load(response)
-  if not isinstance(updated, list) or len(updated) != 1:
-    raise RuntimeError("core Peer registration was not available for runtime configuration")
+  import httpx
 
-  query_url = (
-    f"{state['urls']['postgrest']}peers?select=capabilities,lease_expires_at"
-    f"&id=eq.{DEVELOPMENT_PEER_ID}"
-  )
+  core_url = str(state["urls"]["core"])
+  base_url = core_url.rstrip("/")
+  peer = {"id": f"eq.{DEVELOPMENT_PEER_ID}"}
+  fields = "config,updated_at,capabilities,lease_expires_at"
   deadline = time.monotonic() + timeout
-  query_headers = {"Authorization": authorization}
-  while time.monotonic() < deadline:
-    with urlopen(Request(query_url, headers=query_headers), timeout=5) as response:
-      peers = json.load(response)
-    if (
-      isinstance(peers, list)
-      and len(peers) == 1
-      and isinstance(peers[0], dict)
-      and _peer_snapshot_ready(peers[0], str(state["urls"]["core"]))
-    ):
-      return
-    time.sleep(0.25)
+  with httpx.Client(
+    base_url=state["urls"]["postgrest"],
+    headers={"Authorization": _peer_authorization(credentials)},
+    trust_env=False,
+    timeout=5,
+  ) as client:
+    while time.monotonic() < deadline:
+      response = client.get("peers", params={**peer, "select": fields})
+      rows = response.raise_for_status().json()
+      if len(rows) != 1:
+        raise RuntimeError("core Peer registration is missing")
+      row = rows[0]
+      config = row["config"]
+      if not isinstance(config, dict):
+        raise RuntimeError("core Peer config must be a JSON object")
+      if config.get("http_public_base_url") != base_url:
+        # Re-read after a concurrent edit or lease renewal instead of replacing it.
+        client.patch(
+          "peers",
+          params={**peer, "updated_at": f"eq.{row['updated_at']}"},
+          headers={"Content-Profile": "inkcre"},
+          json={"config": {**config, "http_public_base_url": base_url}},
+        ).raise_for_status()
+      elif _peer_snapshot_ready(row, core_url):
+        return
+      time.sleep(0.25)
   raise TimeoutError("core Peer did not publish the expected development capabilities")
 
 

@@ -37,6 +37,8 @@ pdm run dev:database status
 
 初次启动会构建镜像，需能访问基础镜像和依赖源。后续只改 `inkcre_core/` 源码时复用第三方依赖层。扩展独立分发，单改 `extensions/` 不会重建 Core。SSH 目标需要 Docker Compose、tar 和 gzip。
 
+`pdm run dev:database ensure` 仅在地址变化时更新开发 Peer 的 `http_public_base_url`，保留 `extension_registry_url` 等其他设置。更新期间有其他写入时会重新读取配置。
+
 确认能否使用当前源码时，查看 `status` 是否为 `ok`。`ready` 只表示端点可达，更新时旧服务可能仍在响应。
 
 | 状态报告 | 下一步 |
