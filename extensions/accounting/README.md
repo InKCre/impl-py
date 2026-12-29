@@ -16,7 +16,17 @@
 
 在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 
-授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+
+### 月结和报表定稿
+
+通过 `query_extensions` 核对期间、凭证和报表。生成结转草稿、记账、月结和定稿都需要 Sink 写权限，通过 `run_extension_action` 执行。每次写入的 `summary` 应说明账簿、期间和具体操作。
+
+1. 用 `accounting_period_status` 确认该月可以记账，用 `accounting_vouchers` 和 `accounting_balances` 检查截至月末的草稿和余额。调用 `accounting_profit_transfer({"book": book, "period": "2026-02", "body": {"account_id": equity, "actor": "制单人"}})`，其中 `equity` 是该账簿可记账的权益科目 ID。系统按截至月末的累计损益余额生成结转草稿，无余额时返回 `None`。同月已有结转草稿时，错误会给出 `transaction_id`，用 `accounting_voucher` 取回。
+2. 展示借贷分录并复核后，调用 `accounting_post` 记账。原始账务变动导致草稿过期时，核对后用 `accounting_delete_draft` 删除旧草稿，再重新生成。确认月结时调用 `accounting_close_period({"book": book, "period": "2026-02", "body": {"reason": "二月复核完成", "actor": "复核人"}})`。这会锁定该月及以前的记账日期。可用 `accounting_period_status` 回查 `closed`、`accepts_postings` 和操作记录 `history`。
+3. 从 `accounting_report_definitions` 选择本账簿的报表定义。用 `accounting_report` 预览并核对检查项，确认后调用 `accounting_issue_report({"book": book, "definition": definition, "period": period})`。检查通过后返回定稿 ID、时间、期间和定义版本。定稿和月结是独立操作。
+4. 结果不确定时，用 `accounting_issued_reports({"book": book, "period": period})` 查阅从新到旧的定稿回执。只有明确需要另行定稿时，才在定稿请求中将 `previous` 设为同期间、同定义的最新定稿 ID。旧版仍然可读。
+5. 用 `accounting_issued_report({"book": book, "report": report_id})` 读取快照。按需传 `trace=True` 追踪主列及比较列的凭证和分录。用 `accounting_export_issued_report({"book": book, "report": report_id, "format": "xlsx"})` 导出已保存的数字，格式也可为 `csv`，下载链接有效期为 15 分钟。`accounting_report` 和 `accounting_export` 始终按当前账务重新计算。
 
 ## 个人账单导入
 

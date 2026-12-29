@@ -582,10 +582,7 @@ async def issue(book: ID, definition: ID, period: str, key: Key = None):
 
 @api.get("/books/{book}/issued-reports/{identity}")
 async def issued(book: ID, identity: ID, format: Format = "json"):
-  async def fetch(graph):
-    return view(await graph.block(identity, "report", book))
-
-  result = await read(fetch, book=book)
+  result = await read(lambda graph: reports.issued_report(graph, book, identity), book=book)
   return rendered(result, format)
 
 

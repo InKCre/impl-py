@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 import re
+from typing import Literal
+
 
 from .catalog import BookContext, load_book
 from .domain import (
@@ -16,7 +18,7 @@ from .domain import (
   period_bounds,
   signed,
 )
-from .graph import Data, Graph, require_node, row_id, view
+from .graph import Data, Graph, edge, require_node, resolver, row_id, view
 from .ledger import (
   Balance,
   Entry,
@@ -622,17 +624,50 @@ async def preview(
   return report
 
 
-async def issue_report(graph: Graph, book: int, identity: int, period: str) -> Data:
+async def issued_report(graph: Graph, book: int, identity: int) -> Data:
+  return view(await graph.block(identity, "report", book))
+
+
+def issue_receipt(report: Data) -> Data:
+  return {key: report[key] for key in ("id", "issued_at", "period", "definition")}
+
+
+async def issued_reports(graph: Graph, book: int, period: str) -> list[Data]:
+  """Return receipts newest first, without copying the saved voucher traces."""
+  period = canonical_period(period)
+  window(view(await graph.block(book, "book")), period)
+  rows = await graph.uow.blocks.get_incoming_blocks(
+    book,
+    edge("book"),
+    resolvers=(resolver("report"),),
+    json_ranges=("period", ((period, period),)),
+  )
+  return [issue_receipt(view(row)) for row in reversed(rows)]
+
+
+async def issue_report(
+  graph: Graph,
+  book: int,
+  identity: int,
+  period: str,
+  *,
+  previous: int | None | Literal["any"] = "any",
+) -> Data:
   report = await preview(graph, book, identity, period, trace=True)
   if not report["can_issue"]:
     fail("report", "report checks must pass before issuing", 409, checks=report["checks"])
-  record = await graph.add(
-    "report",
-    {
-      **report,
-      "issued_at": datetime.now(UTC).isoformat(),
-    },
-  )
+  # REST can replay by Idempotency-Key. Programs instead name the issue they reviewed.
+  if previous != "any":
+    receipts = await issued_reports(graph, book, report["period"])
+    latest = next(
+      (item["id"] for item in receipts if item["definition"]["id"] == identity), None
+    )
+    if previous != latest:
+      fail(
+        "previous", "check the latest issued report before reissuing", 409, latest=latest
+      )
+  report["issued_at"] = datetime.now(UTC).isoformat()
+  record = await graph.add("report", report)
   await graph.links(
     [(row_id(record), book, "book"), (row_id(record), identity, "report_definition")]
   )

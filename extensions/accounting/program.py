@@ -28,6 +28,7 @@ from .domain import (
   Problem,
   Reverse,
   Settlement,
+  Transfer,
   Voucher,
 )
 from .export import export_report
@@ -38,6 +39,8 @@ from .records import (
   DeletedDraft,
   DetailPage,
   Download,
+  IssuedReport,
+  IssueReceipt,
   NamedRecord,
   PendingPage,
   PeriodStatus,
@@ -99,8 +102,35 @@ class ReportQuery(ReportKey):
   trace: bool = False
 
 
+class IssueReport(ReportKey):
+  previous: ID | None = None
+
+
+class IssuedKey(BookKey):
+  report: ID
+
+
+class IssuedQuery(IssuedKey):
+  trace: bool = False
+
+
+ExportFormat = Literal["xlsx", "csv"]
+
+
 class ExportQuery(ReportKey):
-  format: Literal["xlsx", "csv"]
+  format: ExportFormat
+
+
+class IssuedExport(IssuedKey):
+  format: ExportFormat
+
+
+class ProfitTransfer(PeriodKey):
+  body: Transfer
+
+
+class ClosePeriod(PeriodKey):
+  body: Action
 
 
 class NewParty(BookKey):
@@ -265,8 +295,72 @@ async def open_items(call: AccountingCall, args: PendingQuery):
 @expose(ExportQuery, Download, "Report period. 15-minute link.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
-  file = await asyncio.to_thread(export_report, report, args.format)
+  return await download(call, report, args.format)
+
+
+async def download(call: AccountingCall, report: Data, format_: ExportFormat):
+  file = await asyncio.to_thread(export_report, report, format_)
   return {"url": await call.context.publish_download(file.body, file.media_type, file.name)}
+
+
+@expose(PeriodKey, list[IssueReceipt], "Recover saved report IDs by period, newest first.")
+async def issued_reports(call: AccountingCall, args: PeriodKey):
+  return await reports.issued_reports(call.graph, args.book, args.period)
+
+
+@expose(IssuedQuery, IssuedReport, "Read a saved report by ID. Use trace=True for entries.")
+async def issued_report(call: AccountingCall, args: IssuedQuery):
+  report = await reports.issued_report(call.graph, args.book, args.report)
+  if not args.trace:
+    report.pop("trace", None)
+    report.pop("comparison_trace", None)
+  return report
+
+
+@expose(IssuedExport, Download, "Export the saved figures. Link valid for 15 minutes.")
+async def export_issued_report(call: AccountingCall, args: IssuedExport):
+  report = await reports.issued_report(call.graph, args.book, args.report)
+  return await download(call, report, args.format)
+
+
+@expose(
+  ProfitTransfer,
+  VoucherRecord | None,
+  "YYYY-MM and a postable equity account. Review the cumulative transfer draft before "
+  "accounting_post. None if no balance.",
+  writes=True,
+)
+async def profit_transfer(call: AccountingCall, args: ProfitTransfer):
+  draft = await journal.profit_transfer(
+    call.graph, args.book, args.period, args.body, reject_pending=True
+  )
+  return draft if draft["lines"] else None
+
+
+@expose(
+  ClosePeriod,
+  PeriodStatus,
+  "After approval, close through YYYY-MM. Check accounting_period_status before retrying.",
+  writes=True,
+)
+async def close_period(call: AccountingCall, args: ClosePeriod):
+  return await journal.change_period(
+    call.graph, args.book, args.period, args.body, close=True
+  )
+
+
+@expose(
+  IssueReport,
+  IssueReceipt,
+  "Check accounting_report first. Only for deliberate reissue set previous to the latest "
+  "saved ID for this definition and period.",
+  writes=True,
+)
+async def issue_report(call: AccountingCall, args: IssueReport):
+  report = await reports.issue_report(
+    call.graph, args.book, args.definition, args.period, previous=args.previous
+  )
+  return reports.issue_receipt(report)
 
 
 @expose(
@@ -394,7 +488,7 @@ PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
   "and YYYY-MM-DD for dates. Use REST for general book setup, account or report "
-  "definition changes, period closing and GnuCash import.\n\n"
+  "definition changes, reopening periods and GnuCash import.\n\n"
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
   "reversals. New vouchers reach the search index later.\n\n"

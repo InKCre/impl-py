@@ -673,7 +673,9 @@ async def transfer_lines(
   return amounts
 
 
-async def profit_transfer(graph: Graph, book: int, key: str, body: Transfer) -> Data:
+async def profit_transfer(
+  graph: Graph, book: int, key: str, body: Transfer, *, reject_pending: bool = False
+) -> Data:
   _, last = period_bounds(key)
   context = await load_book(graph, book, ids=(body.account_id,))
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
@@ -681,6 +683,18 @@ async def profit_transfer(graph: Graph, book: int, key: str, body: Transfer) -> 
     fail("account_id", "profit transfer requires an active postable equity account")
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
+  if reject_pending:
+    from .ledger import headers
+
+    day = last.isoformat()
+    for doc in await headers(graph, book, state="draft", ranges=((day, day),)):
+      if doc["kind"] == "profit_transfer":
+        fail(
+          "period",
+          "review the existing profit transfer draft before regenerating",
+          409,
+          transaction_id=doc["id"],
+        )
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
     return {"period": key, "lines": []}
