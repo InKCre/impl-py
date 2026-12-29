@@ -64,7 +64,7 @@ hits(found) | hits(found).expand(direction="in")
 
 ## 启用和停用
 
-先迁移到 `e843bc076d12` 或之后的版本，按现有部署流程刷新运行角色权限。原有文本 Profile 的 `media` 默认关闭。媒体 Profile 与分段文本 Profile 独立，不能同时开启两种模式，也无需更改默认文本空间。
+先迁移到 `f22c147a6702` 或之后的版本，按现有部署流程刷新运行角色权限。原有文本 Profile 的 `media` 默认关闭。媒体 Profile 与分段文本 Profile 独立，不能同时开启两种模式，也无需更改默认文本空间。
 
 在负责执行的 Core 环境提供 `DASHSCOPE_API_KEY`，或通过对应 Provider 的 `api_key` 配置。示例创建一套人民币月限额为 2 元的空间。提交后即可触发后台处理，生产环境应使用实际批准的额度。没有批准额度时不要执行示例。
 
