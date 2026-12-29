@@ -5,6 +5,20 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.10.0 - 2026-12-29
+
+### Added
+
+- 通过只读 MCP 邮件往来程序，可从已确认邮件地址块反查地址，并按地址、角色和日期查询已收录邮件。返回每封邮件的参与者关系及地址块证据，支持分页。需要 Core Python SDK 0.3.23。 (#correspondence)
+- 支持在可信 InKCre 主机上预览和导入 EML、Maildir 与 mbox 邮件归档，无需连接邮箱。按资料来源及邮件内容识别重复导入，保留邮件正文、引用和已提供的附件；逐封报告失败。 (#local-archive-import)
+- 离线邮件归档保存按 SHA-256 去重的原始 EML 文件，支持按显式 Email 块导出独立 Maildir，校验原件完整性并保留可恢复的邮箱标记。 (#local-archive-original)
+- 支持通过明确选择的 Mail Source 起草新邮件和回复，审阅后显式保存到 IMAP 草稿箱，供标准邮件客户端继续编辑及发送。另提供交互式的独立单封 EML SMTP 提交脚本，确认收件人后提交，并阻止同一 Message-ID 的本机重复提交。 (#mail-draft-actions)
+
+### Changed
+
+- 新建 IMAP 来源的普通采集默认保留远端邮件的未读状态。已有来源明确保存的 `ordinary_mark_as_seen` 继续生效，缺少该字段时采用新默认值 `false`。可将其设为 `true` 恢复采集后标记已读的行为。历史回填的已读策略保持独立。 (#preserve-unread)
+
+
 ## 0.9.1 - 2026-12-27
 
 ### Fixed
