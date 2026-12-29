@@ -219,14 +219,12 @@ class MailGraphReconciler:
       if await self._conflicts(email, fact.root):
         raise ValueError("Mail identity changed for the same mailbox UID")
     else:
-      email = await self._locate_email(mailbox_id, fact)
+      email = await self._locate_email(mailbox_id, fact.root)
 
-    new_email = email is None
     if email is None:
-      email = await self.uow.graph.blocks.create(
-        BlockForm(resolver=EMAIL_RESOLVER, content=fact.root.model_dump_json())
-      )
+      email, new_email = await self._start_email(fact.root)
     else:
+      new_email = False
       await self._complete_email(email, fact.root)
 
     email_id = row_id(email)
@@ -274,7 +272,7 @@ class MailGraphReconciler:
         edge.content = compact_json(membership)
         return email, None
     else:
-      email = await self._archive_email(fact.root)
+      email, _ = await self._start_email(fact.root)
       _, parts = await self._reconcile_content(email, fact)
     membership = ArchiveContainsRelation(
       archive_sha256=fact.archive_sha256, flags=_flag_snapshot(fact.flags)
@@ -282,22 +280,30 @@ class MailGraphReconciler:
     await graph.relations.create(mailbox_id, row_id(email), compact_json(membership))
     return email, parts
 
-  async def _archive_email(self, root: CanonicalEmail) -> BlockModel:
-    """Only a unique placeholder is safe. Matching headers cannot prove equal bytes."""
+  async def _start_email(self, root: CanonicalEmail) -> tuple[BlockModel, bool]:
+    """Message-ID can complete an empty reference, never another delivery."""
     graph = self.uow.graph
     if root.message_id:
       matches = await graph.blocks.find_json_field(
         EMAIL_RESOLVER, "message_id", root.message_id, lock=True
       )
-      if len(matches) == 1 and _is_anchor(matches[0]):
-        email = matches[0]
-        incoming = await graph.relations.get(row_id(email), include_out=False)
-        if not any(_membership(edge) for edge in incoming):
-          await self._complete_email(email, root)
-          return email
-    return await graph.blocks.create(
+      anchors = {row_id(block): block for block in matches if _is_anchor(block)}
+
+      def exclude_delivered(edge: RelationModel) -> None:
+        # A message can lose its last mailbox and still own archived content.
+        anchors.pop(edge.from_block_id, None)
+        if edge.to_block_id in anchors and _membership(edge):
+          anchors.pop(edge.to_block_id)
+
+      await graph.relations.scan_for_endpoints(tuple(anchors), visit=exclude_delivered)
+      if len(anchors) == 1:
+        (email,) = anchors.values()
+        email.content = root.model_dump_json()
+        return email, False
+    email = await graph.blocks.create(
       BlockForm(resolver=EMAIL_RESOLVER, content=root.model_dump_json())
     )
+    return email, True
 
   async def _reconcile_content(
     self, email: BlockModel, fact: MessageContentFact
@@ -413,38 +419,25 @@ class MailGraphReconciler:
     for tag in await relations.get_outgoing_many(owned, to_ids=email_ids, content="tags"):
       await relations.remove(tag)
 
-  async def _locate_email(self, mailbox_id: int, fact: MessageFact) -> BlockModel | None:
-    """Only absence permits trying weaker evidence. Ambiguity ends the search."""
-    graph = self.uow.graph
-    for field, token in (
-      ("email_id", fact.root.email_id),
-      ("message_id", fact.root.message_id),
-    ):
-      if not token:
-        continue
-      rows = await graph.blocks.find_json_field_many((EMAIL_RESOLVER,), field, (token,))
-      if not rows:
-        continue
-      candidates = {row_id(row): row for row in rows}
-      owners, protected = await self._email_links(candidates)
-      # A second UID in this mailbox always needs its own flag snapshot.
-      eligible = {key for key in candidates if mailbox_id not in owners[key]}
-      if field == "email_id":
-        managed = await self._managed_mailboxes()
-        eligible = {key for key in eligible if owners[key] and owners[key] <= managed}
-      else:
-        eligible -= protected
-        if fact.mime_parts:
-          eligible = {
-            key for key in eligible if not owners[key] and _is_anchor(candidates[key])
-          }
-      if len(eligible) > 1:
-        return None
-      if eligible:
-        (key,) = eligible
-        selected = candidates[key]
-        return None if await self._conflicts(selected, fact.root, owners[key]) else selected
-    return None
+  async def _locate_email(self, mailbox_id: int, root: CanonicalEmail) -> BlockModel | None:
+    """Only a unique provider ID in this source can join two mailboxes."""
+    if not root.email_id:
+      return None
+    rows = await self.uow.graph.blocks.find_json_field(
+      EMAIL_RESOLVER, "email_id", root.email_id
+    )
+    if not rows:
+      return None
+    managed = await self._managed_mailboxes()
+    owners = await self._email_owners([row_id(row) for row in rows])
+    eligible = [
+      row
+      for row in rows
+      if (boxes := owners[row_id(row)]) and mailbox_id not in boxes and boxes <= managed
+    ]
+    if len(eligible) != 1 or await self._conflicts(eligible[0], root):
+      return None
+    return eligible[0]
 
   async def _managed_mailboxes(self) -> set[int]:
     managed = await self.uow.graph.relations.get(
@@ -452,38 +445,25 @@ class MailGraphReconciler:
     )
     return {edge.to_block_id for edge in managed}
 
-  async def _email_links(
-    self, ids: typing.Collection[int]
-  ) -> tuple[dict[int, set[int]], set[int]]:
-    """Archive originals and remote parts preclude reuse based on Message-ID alone."""
+  async def _email_owners(self, ids: typing.Collection[int]) -> dict[int, set[int]]:
     owners = {key: set[int]() for key in ids}
-    protected: set[int] = set()
 
     def visit(edge: RelationModel) -> None:
-      if edge.to_block_id in owners and (membership := _membership(edge)):
-        if "archive_sha256" in membership:
-          protected.add(edge.to_block_id)
+      if _membership(edge):
         owners[edge.to_block_id].add(edge.from_block_id)
-      elif edge.from_block_id in owners:
-        if (_json(edge.content) or {}).get("role") in ("attachment", "inline"):
-          protected.add(edge.from_block_id)
 
-    await self.uow.graph.relations.scan_for_endpoints(ids, visit=visit)
-    return owners, protected
+    await self.uow.graph.relations.scan_for_endpoints(ids, visit=visit, endpoint="to")
+    return owners
 
-  async def _conflicts(
-    self, block: BlockModel, root: CanonicalEmail, mailboxes: set[int] | None = None
-  ) -> bool:
+  async def _conflicts(self, block: BlockModel, root: CanonicalEmail) -> bool:
     current = CanonicalEmail.model_validate_json(block.content)
     if current.message_id and root.message_id and current.message_id != root.message_id:
       return True
     if not current.email_id or not root.email_id or current.email_id == root.email_id:
       return False
     # A shared Message-ID does not give different accounts a shared EMAILID namespace.
-    if mailboxes is None:
-      key = row_id(block)
-      owners, _ = await self._email_links((key,))
-      mailboxes = owners[key]
+    key = row_id(block)
+    mailboxes = (await self._email_owners((key,)))[key]
     return bool(mailboxes) and mailboxes <= await self._managed_mailboxes()
 
   async def _complete_email(self, block: BlockModel, root: CanonicalEmail) -> None:
@@ -491,10 +471,8 @@ class MailGraphReconciler:
     merged = CanonicalEmail(
       message_id=current.message_id or root.message_id,
       email_id=current.email_id or root.email_id,
-      subject=root.subject if root.subject is not None else current.subject,
-      authored_at=(
-        root.authored_at if root.authored_at is not None else current.authored_at
-      ),
+      subject=current.subject if current.subject is not None else root.subject,
+      authored_at=current.authored_at or root.authored_at,
     )
     content = merged.model_dump_json()
     if block.content != content:
@@ -552,100 +530,69 @@ class MailGraphReconciler:
       compatible = BODY_RESOLVERS[body.media_type]
       normal, newsletter = compatible
       resolver = newsletter if as_newsletter else normal
-      component = compact_json(
-        ComponentRelation(
+      block = previous(body.part_id)
+      if block is None:
+        edge = ComponentRelation(
           role="body", part_id=body.part_id, alternative_groups=body.alternative_groups
         )
-      )
-      block = previous(body.part_id)
-      if block is None or block.resolver not in compatible:
-        block = await attach(resolver, body.content, component)
-      elif (
-        block.content != body.content
-        or block.storage is not None
-        or (fact.mailing_list is not None and block.resolver != resolver)
-      ):
-        block.storage = None
-        block.content = body.content
+        block = await attach(resolver, body.content, compact_json(edge))
+      elif block.resolver not in compatible:
+        continue
+      elif fact.mailing_list is not None and block.resolver != resolver:
+        # A historical body can gain a list reader without replacing its bytes.
         block.resolver = resolver
         await graph.blocks.save(block)
-      edge = by_part_id.get(body.part_id)
-      if edge is not None and edge.content != component:
-        edge.content = component
-        await graph.relations.save(edge)
-      if body.media_type == "text/html":
-        html.append((row_id(block), body.content))
+      if body.media_type == "text/html" and block.storage is None:
+        html.append((row_id(block), block.content))
 
     parts: dict[str, BlockModel] = {}
     for part in fact.mime_parts:
       block = previous(part.part_id)
-      content = part.metadata.model_dump_json()
-      if block is None or block.resolver != MIME_PART_RESOLVER:
+      if block is None:
         relation = ComponentRelation(role=part.role, part_id=part.part_id)
-        block = await attach(MIME_PART_RESOLVER, content, compact_json(relation))
-      elif block.content != content:
-        block.content = content
-        await graph.blocks.save(block)
-      parts[part.part_id] = block
+        block = await attach(
+          MIME_PART_RESOLVER, part.metadata.model_dump_json(), compact_json(relation)
+        )
+      if block.resolver == MIME_PART_RESOLVER:
+        parts[part.part_id] = block
 
-    targets_by_part = ((row_id(parts[p.part_id]), p.metadata) for p in fact.mime_parts)
+    targets_by_part = (
+      (row_id(block), CanonicalMimePart.model_validate_json(block.content))
+      for block in parts.values()
+    )
     return parts, _embedded_links(html, targets_by_part)
 
   async def _reconcile_headers(
     self, email_id: int, fact: MessageContentFact, outgoing: tuple[RelationModel, ...]
   ) -> None:
-    graph = self.uow.graph
-    participants = {
-      (
-        compact_json(
-          ParticipantRelation(role=p.role, order=p.order, display_name=p.display_name)
-        ),
-        p.address,
-      ): None
-      for p in fact.participants
+    """Fill missing occurrences. A replay cannot withdraw or retarget a header."""
+    present = {edge.content for edge in outgoing}
+    slots = {
+      (value["role"], value["order"])
+      for content in present
+      if (value := _json(content))
+      and value.get("role") in PARTICIPANT_ROLES
+      and isinstance(value.get("order"), int)
     }
-    references = {
-      (f"{prefix}:{order}", message_id): None
-      for prefix, ids in (("parent", fact.in_reply_to), ("reference", fact.references))
-      for order, message_id in enumerate(ids)
-    }
-    # Only Mail-owned header edges can become stale. An exact existing
-    # occurrence is stronger evidence than a globally ambiguous identifier.
-    stale: set[int] = set()
-    linked: dict[str, dict[int, int]] = defaultdict(dict)
-    for edge in outgoing:
-      if edge.id is not None and (
-        edge.content.startswith(("parent:", "reference:"))
-        or (_json(edge.content) or {}).get("role") in PARTICIPANT_ROLES
-      ):
-        stale.add(edge.id)
-        linked[edge.content].setdefault(edge.to_block_id, edge.id)
+    participants: dict[str, list[str]] = defaultdict(list)
+    for p in fact.participants:
+      if (p.role, p.order) not in slots:
+        link = ParticipantRelation(role=p.role, order=p.order, display_name=p.display_name)
+        participants[p.address].append(compact_json(link))
+    references: dict[str, list[str]] = defaultdict(list)
+    for prefix, ids in (("parent", fact.in_reply_to), ("reference", fact.references)):
+      for order, message_id in enumerate(ids):
+        content = f"{prefix}:{order}"
+        if content not in present:
+          references[message_id].append(content)
 
-    target_ids = {target for ids in linked.values() for target in ids}
-    targets = await graph.blocks.get_many_indexed(target_ids)
-    additions: list[RelationCreateForm] = []
-    for resolver, field, desired in (
+    for resolver, field, pending in (
       (EMAIL_ADDRESS_RESOLVER, "address", participants),
       (EMAIL_RESOLVER, "message_id", references),
     ):
-      pending: dict[str, list[str]] = defaultdict(list)
-      for content, key in desired:
-        matches = [
-          edge_id
-          for target, edge_id in linked[content].items()
-          if (block := targets.get(target)) is not None
-          and block.resolver == resolver
-          and (_json(block.content) or {}).get(field) == key
-        ]
-        if len(matches) == 1:
-          stale.remove(matches[0])
-        else:
-          pending[key].append(content)
       if pending:
-        additions.extend(await self._new_links(email_id, resolver, field, pending))
-
-    await graph.relations.delete_many(stale)
-    await graph.relations.create_many(additions)
+        links = await self._new_links(email_id, resolver, field, pending)
+        await self.uow.graph.relations.create_many(links)
 
   async def _new_links(
     self, email_id: int, resolver: str, field: str, pending: dict[str, list[str]]

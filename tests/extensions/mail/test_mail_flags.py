@@ -37,7 +37,7 @@ async def test_mailbox_snapshots_replace_without_crossing_occurrences():
     message = MessageFact(
       uid_validity=4,
       uid=7,
-      root=CanonicalEmail(message_id="snapshot@example.org"),
+      root=CanonicalEmail(message_id="snapshot@example.org", email_id="provider-id"),
       flags=("\\recent", "\\SEEN", "Work", "work"),
     )
     email = await mail.reconcile_message(inbox, message)

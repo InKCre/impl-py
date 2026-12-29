@@ -11,6 +11,7 @@ from inkcre_core.schemas.info_base.relation import RelationCreateForm
 from extensions.mail.reconcile import EMAIL_RESOLVER, MailGraphReconciler
 from extensions.mail.resolver import EmailResolver
 from extensions.mail.schema import (
+  BodyFact,
   CanonicalEmail,
   CanonicalMimePart,
   ComponentRelation,
@@ -59,27 +60,33 @@ async def test_replay_retains_unchanged_edges_and_header_order():
     edited = message.model_copy(
       update={
         "participants": (renamed, *message.participants[1:]),
+        "bodies": (BodyFact(part_id="1", media_type="text/plain", content="Backfilled"),),
         "references": (refs[1], *refs[1:]),
         "in_reply_to": (),
       }
     )
     await mail.reconcile_message(inbox, edited)
     after = await uow.graph.relations.get(email.id, include_in=False)
-    retained = {r.id for r in after}
-    assert original["user link"] in retained
-    assert original["reference:1"] in retained
-    assert original["reference:0"] not in retained
+    assert original.items() <= {r.content: r.id for r in after}.items()
+    replay = edited.model_copy(
+      update={"bodies": (edited.bodies[0].model_copy(update={"content": "Changed"}),)}
+    )
+    await mail.reconcile_message(inbox, replay)
+    # Same Message-ID, no provider ID. A delivery to another folder is independent.
+    copy = await mail.reconcile_message(await mailbox(mail, "Sent"), replay)
+    assert copy.id != email.id
 
   solved = await EmailResolver(email).get_solved_content(materialize_missing=False)
   assert isinstance(solved, SolvedEmail)
-  assert not solved.parents
+  assert [b.solved_content for b in solved.bodies] == ["Backfilled"]
+  assert solved.parents[0].solved_content.message_id == refs[1]
   participants = [p["relation"] for p in solved.participants]
   assert [(p["role"], p["display_name"]) for p in participants] == [
-    ("to", "New"),
+    ("to", None),
     ("to", None),
     ("cc", None),
   ]
-  assert tuple(r.solved_content.message_id for r in solved.references) == edited.references
+  assert tuple(r.solved_content.message_id for r in solved.references) == message.references
 
 
 async def test_reply_links_follow_header_order_without_expanding_a_thread():
@@ -225,4 +232,4 @@ async def test_mime_reuse_checks_membership_beyond_first_page():
     # A later header-only observation cannot become a download source for this part.
     other, archive = await mail_graph(uow)
     plain = MessageFact(uid=1, uid_validity=4, root=root)
-    assert (await other.reconcile_message(archive, plain)).id == used.id
+    assert (await other.reconcile_message(archive, plain)).id not in {used.id, free.id}
