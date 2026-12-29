@@ -135,7 +135,9 @@ def mutate_book(
     book=book,
     scope=f"books/{book}/{scope}",
     key=key,
-    args=body.model_dump(mode="json", exclude_unset=True) if body is not None else None,
+    args=body.model_dump(mode="json", exclude_unset=True)
+    if body is not None and key is not None
+    else None,
   )
 
 
@@ -155,8 +157,17 @@ def change[T: Input, **P](
   )
 
 
-def scoped_bill[T: bills.BillBook](model: type[T], book: int, body: Input) -> T:
-  return model.model_validate({"book": book, **body.model_dump(mode="json")})
+def change_bill[T: bills.BillBook](
+  scope: str, key: str | None, request: T, operation: Callable[[Graph, T], Awaitable[Data]]
+):
+  # Bill receipts include the path book and all normalized defaults, even on nested rules.
+  return mutate(
+    lambda graph: operation(graph, request),
+    book=request.book,
+    scope=f"books/{request.book}/bills/{scope}",
+    key=key,
+    args=request.model_dump(mode="json") if key is not None else None,
+  )
 
 
 @api.get("/templates")
@@ -253,27 +264,19 @@ async def update_account(book: ID, account: ID, body: AccountPatch, key: Key = N
 
 @api.post("/books/{book}/bills/import", response_model=BillImportReceipt)
 async def import_bill_file(book: ID, body: bills.ImportBillBody, key: Key = None):
-  request = scoped_bill(bills.ImportBill, book, body)
-  return await mutate_book(
-    lambda graph: bills.import_bill(graph, request), book, "bills/import", key, request
-  )
+  request = bills.ImportBill(book=book, **dict(body))
+  return await change_bill("import", key, request, bills.import_bill)
 
 
 @api.patch("/books/{book}/bills/payment-methods", response_model=BillMethodMappings)
 async def save_bill_methods(book: ID, body: bills.PaymentMethodsBody, key: Key = None):
-  request = scoped_bill(bills.PaymentMethods, book, body)
-  return await mutate_book(
-    lambda graph: bills.save_methods(graph, request),
-    book,
-    "bills/payment-methods",
-    key,
-    request,
-  )
+  request = bills.PaymentMethods(book=book, **dict(body))
+  return await change_bill("payment-methods", key, request, bills.save_methods)
 
 
 @api.post("/books/{book}/bills/preview", response_model=BillPreviewResult)
 async def preview_bills(book: ID, body: bills.PreviewBody):
-  request = scoped_bill(bills.Preview, book, body)
+  request = bills.Preview(book=book, **dict(body))
   return await read(lambda graph: bills.preview(graph, request), book=book)
 
 
@@ -283,18 +286,14 @@ async def preview_bills(book: ID, body: bills.PreviewBody):
   response_model_exclude_unset=True,
 )
 async def generate_bills(book: ID, body: bills.GenerateBody, key: Key = None):
-  request = scoped_bill(bills.Generate, book, body)
-  return await mutate_book(
-    lambda graph: bills.generate(graph, request), book, "bills/generate", key, request
-  )
+  request = bills.Generate(book=book, **dict(body))
+  return await change_bill("generate", key, request, bills.generate)
 
 
 @api.post("/books/{book}/bills/post", response_model=BillPostResult)
 async def post_bill_drafts(book: ID, body: bills.PostBillsBody, key: Key = None):
-  request = scoped_bill(bills.PostBills, book, body)
-  return await mutate_book(
-    lambda graph: bills.post_bills(graph, request), book, "bills/post", key, request
-  )
+  request = bills.PostBills(book=book, **dict(body))
+  return await change_bill("post", key, request, bills.post_bills)
 
 
 @api.get("/books/{book}/transactions")

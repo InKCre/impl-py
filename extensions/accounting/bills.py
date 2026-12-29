@@ -944,7 +944,8 @@ async def _review(
       fail("matches", "指定流水的日期、金额、方向、账户或渠道不一致")
   if any(i not in by_id or by_id[i].row.source != "ccb" for i in body.transfer_accounts):
     fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
-  # Keep one set per day, amount and funding source, even if every row matches.
+  # Index only the dates and signed amounts that can prompt a duplicate review.
+  checking = independent | body.separate_from.keys()
   orders = {
     item.id
     for item in by_id.values()
@@ -952,17 +953,20 @@ async def _review(
     and item.row.method != "美团月付"
     and not ignored(item.row)
   }
-  checking = independent | body.separate_from.keys()
+  watched = {
+    (item.row.day, flow(item.row))
+    for i in orders | checking
+    if (item := by_id.get(i)) and not ignored(item.row)
+  }
   sides: defaultdict[tuple[str, Decimal, bool], set[int]] = defaultdict(set)
   opposite: defaultdict[int, set[int]] = defaultdict(set)
   by_fund: defaultdict[tuple[str, Decimal, str | int], set[int]] = defaultdict(set)
   funds: defaultdict[int, list[set[int]]] = defaultdict(list)
-  if checking or orders:
+  if watched:
     for identity, item in by_id.items():
       row = item.row
-      if ignored(row):
+      if ignored(row) or (amount := (row.day, flow(row))) not in watched:
         continue
-      amount = row.day, flow(row)
       if orders and (row.source != "meituan" or identity in orders):
         merchant = identity in orders
         sides[*amount, merchant].add(identity)
@@ -1034,9 +1038,11 @@ async def plan(graph: Graph, body: Preview, *, batch_size: int | None = None) ->
   context = await catalog.load_book(graph, body.book)
   review = await _review(graph, context, body, set(body.rows))
   existing = review.existing
-  checking = {
-    owner for claim in review.claims() if not claim.complete for owner in claim.owners
-  }
+  checking = (
+    {owner for claim in review.claims() if not claim.complete for owner in claim.owners}
+    if existing.owners
+    else set()
+  )
   postings = {
     owner: _net(existing.documents[owner][ACTUAL])
     for owner in checking
