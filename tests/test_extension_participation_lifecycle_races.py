@@ -13,7 +13,6 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.business.extension import main as extension_main
-from app.business.extension.distribution import PipDistributionConsumer
 from app.business.extension.errors import ExtensionStateConflictError
 from app.business.extension.main import ExtensionBase, ExtensionHost
 from app.business.extension.state import ExtensionParticipation, ExtensionStateService
@@ -28,15 +27,15 @@ from tests.extension_releases import ReleaseReader, install_release, release
 
 
 @pytest.mark.database
-async def test_failed_first_selection_does_not_publish_a_shared_extension(extension_site):
+async def test_failed_first_selection_does_not_publish_a_shared_extension(
+  monkeypatch, extension_site
+):
   missing_peer = uuid.uuid4()
   name, version = f"inkcre/missing-{missing_peer.hex}", "1.2.3"
   candidate = release(name, version)
   install_release(extension_site, candidate)
-  host = ExtensionHost(
-    release_client=ReleaseReader(candidate),
-    distribution_consumer=PipDistributionConsumer("https://registry.example"),
-  )
+  ReleaseReader(monkeypatch, candidate)
+  host = ExtensionHost()
   with pytest.raises(IntegrityError):
     await host.select(name, "python", version, peer_id=missing_peer)
   assert await host.store.get(name) is None
@@ -126,10 +125,8 @@ async def test_late_startup_candidate_is_discarded_after_intent_is_disabled(
   version = "1.2.3"
   candidate_release = release(name, version)
   acquired = install_release(extension_site, candidate_release)
-  host = ExtensionHost(
-    release_client=ReleaseReader(candidate_release),
-    distribution_consumer=PipDistributionConsumer("https://registry.example"),
-  )
+  ReleaseReader(monkeypatch, candidate_release)
+  host = ExtensionHost()
   store = ExtensionStateService()
   core = Core(settings.database_url, options=replace(current_core().options, peer_id=peer))
   app = fastapi.FastAPI()
@@ -307,14 +304,8 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
     for p in peers
   ]
   descriptor = release(name, version)
-  registry = ReleaseReader(descriptor)
-  hosts = [
-    ExtensionHost(
-      release_client=registry,
-      distribution_consumer=PipDistributionConsumer("https://registry.example"),
-    )
-    for _ in peers
-  ]
+  ReleaseReader(monkeypatch, descriptor)
+  hosts = [ExtensionHost() for _ in peers]
   install_release(extension_site, descriptor)
   modules = Mock(spec=extension_main.DistributionModules)
   modules.load.return_value = Extension

@@ -5,7 +5,7 @@ import contextlib
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
-from collections.abc import AsyncIterator, Generator, Iterable
+from collections.abc import AsyncIterator, Generator
 import importlib.metadata
 import importlib.util
 import json
@@ -51,7 +51,7 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .distribution import (
   AcquiredDistribution,
-  DistributionConsumer,
+  PipDistributionConsumer,
   DistributionModules,
   InstalledPackage,
   PeerPip,
@@ -82,7 +82,6 @@ from .release import (
   PythonReleaseDescriptor,
   RegistryReleaseClient,
   ReleaseState,
-  ReleaseResolver,
   require_python_association,
   validate_coordinate,
 )
@@ -316,7 +315,7 @@ class Installed:
 class Staged:
   release: ExtensionReleaseDescriptor
   association: PythonReleaseDescriptor
-  consumer: DistributionConsumer
+  consumer: PipDistributionConsumer
   wheel: Path
 
 
@@ -329,15 +328,41 @@ class Failure:
 type Operation = typing.Literal["downloading", "applying", "restarting"] | Failure
 
 
-type Registry = tuple[ReleaseResolver, DistributionConsumer]
-
-
 @dataclass
 class _Packages:
   """The local and remote sources for one read-only phase of an operation."""
 
-  registry: Registry | str | None = None
+  registry: RegistryReleaseClient | str | None = None
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+  async def resolve(
+    self, pin: ExtensionParticipation, *, restore: bool
+  ) -> tuple[ExtensionReleaseDescriptor, str]:
+    # One configuration snapshot for this operation. GitHub pins never need it.
+    with _startup_step("registry_config"):
+      async with self.lock:
+        if self.registry is None:
+          try:
+            self.registry = RegistryReleaseClient(
+              await resolve_extension_registry_origin(),
+              settings.extension_registry_timeout_seconds,
+            )
+          except Exception as error:
+            self.registry = (
+              f"Could not configure the Peer Extension Registry ({type(error).__name__})"
+            )
+        registry = self.registry
+      if isinstance(registry, str):
+        raise ExtensionRegistryError(registry)
+    with _startup_step("registry_release"):
+      release = await asyncio.to_thread(registry.get, pin.name, pin.version)
+    if release.state is ReleaseState.yanked and restore:
+      LOGGER.warning("Using yanked exact Release %s@%s", pin.name, pin.version)
+    elif release.state is not ReleaseState.published:
+      raise ExtensionCompatibilityError(
+        f"{pin.name}@{pin.version} is not available for this operation"
+      )
+    return release, registry.origin
 
   @cached_property
   def _installed(self) -> tuple[InstalledPackage, ...]:
@@ -349,7 +374,7 @@ class _Packages:
         pin.name, pin.version, CORE_VERSION, distributions=self._installed
       )
 
-    # Serialize filesystem lookups only. Downloads proceed independently.
+    # Serialize the local snapshot only. Remote lookups proceed independently.
     async with self.lock:
       with _startup_step("discover"):
         return await asyncio.to_thread(discover)
@@ -365,20 +390,8 @@ class ExtensionHost:
     decode_error=_management_error,
   )
 
-  def __init__(
-    self,
-    *,
-    store: ExtensionStore | None = None,
-    release_client: ReleaseResolver | None = None,
-    distribution_consumer: DistributionConsumer | None = None,
-    registry_origin_resolver: typing.Callable[[], typing.Awaitable[str]] | None = None,
-  ) -> None:
+  def __init__(self, *, store: ExtensionStore | None = None) -> None:
     self.store = store or ExtensionStateService()
-    self.release_client = release_client
-    self.distribution_consumer = distribution_consumer
-    self.registry_origin_resolver = (
-      registry_origin_resolver or resolve_extension_registry_origin
-    )
     self.running: dict[str, RunningExtension] = {}
     self.fastapi_app: fastapi.FastAPI | None = None
     self._loaded: dict[str, tuple[str, str | None]] = {}
@@ -690,50 +703,6 @@ class ExtensionHost:
         running.config = dict(persisted.config)
       return persisted
 
-  async def _operation_consumers(self) -> Registry | str:
-    """Return usable clients or a public diagnostic without the submitted URL."""
-    if self.release_client is not None and self.distribution_consumer is not None:
-      return self.release_client, self.distribution_consumer
-    try:
-      origin = await self.registry_origin_resolver()
-      return (
-        self.release_client
-        or RegistryReleaseClient(origin, settings.extension_registry_timeout_seconds),
-        self.distribution_consumer or PeerPip(origin),
-      )
-    except Exception as error:
-      return f"Could not configure the Peer Extension Registry ({type(error).__name__})"
-
-  async def _startup_packages(self, pins: Iterable[ExtensionParticipation]) -> _Packages:
-    """Take one configuration snapshot. Only Registry pins depend on its outcome."""
-    if all(pin.source_repository is not None for pin in pins):
-      return _Packages()
-    started = time.perf_counter()
-    registry = await self._operation_consumers()
-    LOGGER.info(
-      "Cold restore Registry configuration in %.3fs", time.perf_counter() - started
-    )
-    return _Packages(registry)
-
-  async def _registry_release(
-    self, pin: ExtensionParticipation, restore: _Packages | None
-  ) -> tuple[ExtensionReleaseDescriptor, DistributionConsumer]:
-    with _startup_step("registry_config"):
-      snapshot = restore.registry if restore else None
-      registry = snapshot or await self._operation_consumers()
-      if isinstance(registry, str):
-        raise ExtensionRegistryError(registry)
-      resolver, consumer = registry
-    with _startup_step("registry_release"):
-      release = await asyncio.to_thread(resolver.get, pin.name, pin.version)
-    if release.state is ReleaseState.yanked and restore:
-      LOGGER.warning("Using yanked exact Release %s@%s", pin.name, pin.version)
-    elif release.state is not ReleaseState.published:
-      raise ExtensionCompatibilityError(
-        f"{pin.name}@{pin.version} is not available for this operation"
-      )
-    return release, consumer
-
   async def _require_installed(
     self, pin: ExtensionParticipation, packages: _Packages
   ) -> AcquiredDistribution:
@@ -773,7 +742,7 @@ class ExtensionHost:
       self._operations[name] = "downloading"
     wheel = None
     if source_repository is not None:
-      consumer = self.distribution_consumer or PeerPip(source_repository)
+      origin = source_repository
       if restore and installed and installed_from_repository(installed, source_repository):
         release = release_from_record(installed.record)
       else:
@@ -786,23 +755,25 @@ class ExtensionHost:
           installed=installed,
         )
     else:
-      release, consumer = await self._registry_release(pin, restore)
+      release, origin = await packages.resolve(pin, restore=restore is not None)
     association = require_python_association(release)
-    if installed is None and source_repository is None:
-      assert wheel_dir is not None
+    if installed is not None:
+      self._validate_installed_association(installed, association)
+      return Installed(release, association, installed)
+
+    consumer = PeerPip(origin)
+    if wheel is None:
+      assert wheel_dir is not None and source_repository is None
       wheel = await finish_in_thread(
         consumer.download, release, association, CORE_VERSION, wheel_dir
       )
-    if wheel is not None:
-      if restore is None and isinstance(consumer, PeerPip):
-        versions = await asyncio.to_thread(self._environment_package_versions)
-        consumer = await finish_in_thread(
-          consumer.prepare, wheel, association.project, versions
-        )
-      return Staged(release, association, consumer, wheel)
-    assert installed is not None
-    self._validate_installed_association(installed, association)
-    return Installed(release, association, installed)
+    installer: PipDistributionConsumer = consumer
+    if restore is None:
+      versions = await asyncio.to_thread(self._environment_package_versions)
+      installer = await finish_in_thread(
+        consumer.prepare, wheel, association.project, versions
+      )
+    return Staged(release, association, installer, wheel)
 
   async def provision_enabled_distributions(
     self, *, on_progress: typing.Callable[[], None] = lambda: None
@@ -821,7 +792,7 @@ class ExtensionHost:
           f"Cannot restore {pin.name}@{pin.version} ({pin.distribution})"
         )
 
-    restore = await self._startup_packages(selections)
+    restore = _Packages()
     with tempfile.TemporaryDirectory(prefix="inkcre-enabled-extensions-") as directory:
       wheel_dir = Path(directory)
       slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
@@ -869,18 +840,9 @@ class ExtensionHost:
         return False
 
       started = time.monotonic()
-      write_failed = False
-      if self.distribution_consumer is None:
-        applied, write_failed = await finish_in_thread(
-          self._apply_startup_batch, staged, wheel_dir, on_progress
-        )
-      else:
-        for selection, result in staged:
-          await self._require_enabled(selection)
-          await finish_in_thread(self._apply, result)
-          await self._require_enabled(selection)
-          on_progress()
-        applied = {selection.name for selection, _ in staged}
+      applied, write_failed = await finish_in_thread(
+        self._apply_startup_batch, staged, wheel_dir, on_progress
+      )
       await self._require_startup_selections(peer_id, selections)
 
       updated = _Packages()
@@ -1236,15 +1198,7 @@ class ExtensionHost:
         for name, (version, reason) in self.startup_install_failures.items()
       }
       self.startup_install_failures.clear()
-      prepare_pins = [
-        pin
-        for pin in pins
-        if pin.enabled
-        and pin.distribution in (None, "python")
-        and pin.name not in self.running
-        and (pin.name, pin.version) not in failures
-      ]
-      restore = await self._startup_packages(prepare_pins)
+      restore = _Packages()
       slots = asyncio.Semaphore(_STARTUP_PREPARATION_CONCURRENCY)
       timings_by_name = {pin.name: {} for pin in pins}
 
@@ -1259,8 +1213,11 @@ class ExtensionHost:
       async with asyncio.TaskGroup() as tasks:
         pending = {
           pin.name: tasks.create_task(prepare(pin))
-          for pin in prepare_pins
-          if pin.distribution == "python"
+          for pin in pins
+          if pin.enabled
+          and pin.distribution == "python"
+          and pin.name not in self.running
+          and (pin.name, pin.version) not in failures
         }
         # Imports and hooks publish process-wide routes and catalogs in selection order.
         for pin in pins:
@@ -1277,7 +1234,7 @@ class ExtensionHost:
             if isinstance(prepared, Exception):
               raise prepared
             if pin.distribution is None:
-              release, _ = await self._registry_release(pin, restore)
+              release, _ = await restore.resolve(pin, restore=True)
               association = require_python_association(release)
               pin = await self.store.resolve_legacy_python_participation(
                 peer_id, pin.name, pin.version

@@ -78,6 +78,8 @@ class Source(
 
 安装时，共享扩展名称、昵称与本 Peer 的版本选择一起提交。数据库写入失败会一起回滚。此前已应用到 Python 环境的制品不会随数据库回滚，仍按安装流程处理进程重启。
 
+[宿主测试](../../tests/test_extension_startup_provision.py)和部署使用同一个批量安装流程。旧测试传给 `ExtensionHost` 的 `release_client`、`registry_origin_resolver` 和 `distribution_consumer` 已移除。测试可以沿用 [ReleaseReader](../../tests/extension_releases.py) 提供发行记录，用 `wheels` 夹具模拟下载、依赖求解和写入失败。
+
 ### 定位依赖冲突
 
 默认安装器把当前 Peer 已安装的其他包及版本交给 pip 作为约束。在线选择缺包版本时，先解析依赖，再暂停接单。只含 wheel 的计划会在暂停前下载远端依赖，核对 SHA-256，安装时按本地清单执行。私有源的索引地址和凭据沿用 pip 的配置。宿主忽略 `PIP_TARGET`、`PIP_REQUIREMENT`、`PIP_DRY_RUN` 等能改变安装目标和内容的环境变量。

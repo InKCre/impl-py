@@ -21,7 +21,6 @@ from inkcre_extension_runtime_core_py.distribution import (
 from inkcre_extension_runtime_core_py.modules import DistributionModules
 
 from .errors import ExtensionAcquisitionError
-from .release import ExtensionReleaseDescriptor, PythonReleaseDescriptor
 
 
 class InstalledPackage(metadata.Distribution):
@@ -42,22 +41,8 @@ class InstalledPackage(metadata.Distribution):
     return self._source.metadata
 
 
-class DistributionConsumer(typing.Protocol):
-  def download(
-    self,
-    release: ExtensionReleaseDescriptor,
-    association: PythonReleaseDescriptor,
-    host_version: str,
-    wheel_dir: Path,
-  ) -> Path: ...
-
-  def apply(
-    self,
-    extension_wheel: Path,
-    release: ExtensionReleaseDescriptor,
-    association: PythonReleaseDescriptor,
-    host_version: str,
-  ) -> AcquiredDistribution: ...
+# Historical import name for the SDK's wheel consumer.
+DistributionConsumer = PipDistributionConsumer
 
 
 class WheelPlanError(ExtensionAcquisitionError):
@@ -268,7 +253,7 @@ class PeerPip(PipDistributionConsumer):
 
 __all__ = [
   "AcquiredDistribution",
-  "DistributionConsumer",
   "DistributionModules",
+  "DistributionConsumer",
   "PipDistributionConsumer",
 ]

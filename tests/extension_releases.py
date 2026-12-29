@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from inkcre_extension_runtime_core_py.generated.registry import (
   Distribution,
@@ -41,7 +42,14 @@ def release(name: str, version: str) -> NativeReleaseRecord:
 
 
 class ReleaseReader:
-  def __init__(self, *releases: NativeReleaseRecord) -> None:
+  def __init__(self, monkeypatch, *releases: NativeReleaseRecord) -> None:
+    from app.business.extension import main as host
+
+    self.origin = AsyncMock(return_value="https://registry.example")
+    monkeypatch.setattr(host, "resolve_extension_registry_origin", self.origin)
+    monkeypatch.setattr(
+      host.RegistryReleaseClient, "get", lambda _, name, version: self.get(name, version)
+    )
     self.releases = {(r.name, r.version): r for r in releases}
     self.lookups: list[tuple[str, str]] = []
 

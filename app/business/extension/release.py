@@ -1,5 +1,3 @@
-import typing
-
 from inkcre_extension_runtime_core_py.contracts import (
   ExtensionReleaseDescriptor,
   PythonReleaseDescriptor,
@@ -15,8 +13,8 @@ from inkcre_extension_runtime_core_py.release import (
 from app.version import CORE_VERSION
 
 
-class ReleaseResolver(typing.Protocol):
-  def get(self, name: str, version: str) -> ExtensionReleaseDescriptor: ...
+# Historical import name for the Registry client.
+ReleaseResolver = RegistryReleaseClient
 
 
 def require_python_association(

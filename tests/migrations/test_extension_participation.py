@@ -203,8 +203,8 @@ async def test_enabled_legacy_resolution_preserves_exact_pin_and_null_schema(
   with pytest.raises(ExtensionStateConflictError, match="legacy selection changed"):
     await store.resolve_legacy_python_participation(peer, name, "0.7.3")
   descriptor = release(name, "0.7.4")
-  registry = ReleaseReader(descriptor)
-  host = ExtensionHost(store=store, release_client=registry, distribution_consumer=Mock())
+  registry = ReleaseReader(monkeypatch, descriptor)
+  host = ExtensionHost(store=store)
   acquired = install_release(extension_site, descriptor)
   monkeypatch.setattr(application_core_scope, "admit", None)
   monkeypatch.setattr(extensions.PeerManager, "get_current_peer_ref", lambda: peer)
