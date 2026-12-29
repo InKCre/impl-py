@@ -43,15 +43,8 @@ SOURCE_TYPE = f"{bookmark.Source.__module__}.{bookmark.Source.__qualname__}"
 @pytest.fixture
 async def provider(empty_graph):
   await SourceManager.sync_source_types_async({SOURCE_TYPE: bookmark.Source})
-  provider = mock.Mock(
-    get_bookmarks=mock.AsyncMock(),
-    get_authenticated_user_id=mock.AsyncMock(
-      side_effect=AssertionError("unexpected identity lookup")
-    ),
-  )
-  provider.user_id = "999"
-
-  with mock.patch.object(bookmark.TwitterAPI, "new", mock.AsyncMock(return_value=provider)):
+  provider = mock.Mock(get_bookmarks=mock.AsyncMock())
+  with mock.patch.object(bookmark.TwitterAPI, "from_extension", return_value=provider):
     yield provider
 
 
@@ -81,7 +74,7 @@ def post(number, **fields):
 
 def page(primary, posts, *, actor=40, cursor=None, **records):
   return TwitterAPIResult(
-    bookmark_user_id=native(actor) if actor is not None else None,
+    bookmark_user_id=native(actor),
     primary_post_ids=tuple(native(number) for number in primary),
     next_page=cursor,
     batch=TwitterBatch.model_validate({"posts": posts, **records}),
@@ -523,7 +516,7 @@ async def test_backfill_page_commits_and_replay_after_failure_without_source_gra
     ("backfill", bookmark.BackfillConfig(skip=200), [1, 2]),
   ],
 )
-async def test_noop_pages_do_not_resolve_actor(provider, command, config, primary):
+async def test_empty_or_skipped_pages_leave_no_trace(provider, command, config, primary):
   source_id = await create()
   marker = {"latest_tweet_id": native(1)}
   await bookmark.Source(source_id).set_state(marker)
@@ -531,14 +524,12 @@ async def test_noop_pages_do_not_resolve_actor(provider, command, config, primar
     page(
       primary,
       [post(i) for i in primary],
-      actor=None,
       cursor="" if command == "backfill" and not primary else None,
     ),
     AssertionError("exhausted pages must not be fetched again"),
   ]
   job = JobModel(type=f"core.source.{command}.v1")
   await getattr(bookmark.Source(source_id), command)(job, config)
-  provider.get_authenticated_user_id.assert_not_awaited()
   assert source_row(source_id).state == marker
   assert_no_source_provenance(source_id)
   assert native(1) not in roots() and native(40) not in roots(USER_RESOLVER)
@@ -552,76 +543,3 @@ async def test_noop_pages_do_not_resolve_actor(provider, command, config, primar
       "next_page": None,
     }
     assert not roots()
-
-
-@pytest.mark.parametrize("command", ["collect", "backfill"])
-async def test_selected_page_resolves_fetch_account_before_atomic_write(provider, command):
-  source_id = await create()
-  provider.get_bookmarks.return_value = page([1], [post(1)], actor=None)
-  config = (
-    bookmark.CollectConfig() if command == "collect" else bookmark.BackfillConfig(limit=1)
-  )
-
-  async def run():
-    await getattr(bookmark.Source(source_id), command)(
-      JobModel(type=f"core.source.{command}.v1"), config
-    )
-
-  provider.get_authenticated_user_id.side_effect = RuntimeError("identity unavailable")
-  with pytest.raises(RuntimeError, match="identity unavailable"):
-    await run()
-  assert not source_row(source_id).state
-  assert_no_source_provenance(source_id)
-  assert native(1) not in roots() and native(40) not in roots(USER_RESOLVER)
-  provider.get_authenticated_user_id.side_effect = None
-  provider.get_authenticated_user_id.return_value = native(40)
-  await run()
-  actor = roots(USER_RESOLVER)[native(40)]
-  assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
-  assert_no_source_provenance(source_id)
-  assert source_row(source_id).state == (
-    {"latest_tweet_id": native(1)} if command == "collect" else {}
-  )
-
-
-@pytest.mark.parametrize("marker", [1, 2])
-async def test_collect_reselects_after_identity_lookup_releases_source_lock(
-  provider, marker
-):
-  source_id = await create()
-  provider.get_bookmarks.return_value = page([1, 2], [post(1), post(2)], actor=None)
-
-  async def exercise():
-    resolving, advanced = asyncio.Event(), asyncio.Event()
-
-    async def resolve():
-      resolving.set()
-      await advanced.wait()
-      return native(40)
-
-    provider.get_authenticated_user_id.side_effect = resolve
-    task = asyncio.create_task(
-      bookmark.Source(source_id).collect(
-        JobModel(type="core.source.collect.v1"), bookmark.CollectConfig()
-      )
-    )
-    try:
-      await resolving.wait()
-      await bookmark.Source(source_id).set_state({"latest_tweet_id": native(marker)})
-      advanced.set()
-      await task
-    finally:
-      if not task.done():
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-  await asyncio.wait_for(exercise(), timeout=10)
-  provider.get_authenticated_user_id.assert_awaited_once()
-  assert source_row(source_id).state == {"latest_tweet_id": native(1)}
-  assert native(2) not in roots()
-  if marker == 1:
-    assert native(1) not in roots() and native(40) not in roots(USER_RESOLVER)
-  else:
-    actor = roots(USER_RESOLVER)[native(40)]
-    assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
-  assert_no_source_provenance(source_id)

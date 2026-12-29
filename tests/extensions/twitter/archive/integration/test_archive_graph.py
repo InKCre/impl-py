@@ -5,19 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import typing
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import sqlalchemy
 import sqlmodel
-import twikit
 
 from extensions.twitter.api import (
   TwitterAPI,
   TwitterAPIResult,
   _official_archive,
-  _twikit_archive,
 )
 from extensions.twitter.archive_schema import ArchiveBatch, ArchiveQuery
 from extensions.twitter.bookmark import CollectConfig, Source
@@ -265,9 +262,7 @@ async def test_bookmark_joins_legacy_and_native_identity_without_overwriting_tex
   )
   source = await SourceManager.create(source_type, nickname="test Twitter bookmarks")
   assert source.id is not None
-  with mock.patch.object(
-    TwitterAPI, "new", new_callable=mock.AsyncMock, return_value=provider
-  ):
+  with mock.patch.object(TwitterAPI, "from_extension", return_value=provider):
     await Source(source.id).collect(
       JobModel(type="core.source.collect.v1", parameters={}), CollectConfig()
     )
@@ -452,85 +447,51 @@ async def test_representative_batch_keeps_database_round_trips_bounded(full_arch
     )
 
 
-async def test_official_provider_keeps_source_text_and_exact_id_semantics(full_archive):
-  root = full_archive["posts"][0]
+async def test_bookmark_first_then_native_enrichment_keeps_one_root(full_archive):
+  post = full_archive["posts"][0]
+  media_id = full_archive["media"][0]["id"]
   batch = _official_archive(
     [
       {
-        "id": root["id"],
-        "author_id": root["authorId"],
-        "created_at": root["createdAt"],
-        "text": "@reply 原始🌏 &amp; https://t.co/media",
+        "id": post["id"],
+        "author_id": post["authorId"],
+        "created_at": post["createdAt"],
+        "text": "truncated…",
+        "note_tweet": {"text": "@mention 完整🌏 &amp; https://t.co/source"},
         "conversation_id": "1",
         "referenced_tweets": [{"type": "replied_to", "id": "2"}],
+        "attachments": {"media_keys": [f"3_{media_id}"]},
       }
     ],
-    {},
+    {
+      "media": [
+        {
+          "media_key": f"3_{media_id}",
+          "type": "photo",
+          "url": full_archive["media"][0]["url"],
+        }
+      ]
+    },
     "2026-10-19T01:00:00Z",
   )
-  assert batch.posts[0].text is not None
-  assert batch.posts[0].text.text == "@reply 原始🌏 & https://t.co/media"
-  assert batch.posts[0].conversationId == "1"
-  assert batch.posts[0].replyTo is not None and batch.posts[0].replyTo.postId == "2"
-  result = await write_twitter(batch)
-  assert ("posts", root["id"]) in result.changed
-
-
-async def test_twikit_bookmark_first_then_native_enrichment_keeps_one_root(full_archive):
-  post = full_archive["posts"][0]
-  media_id = full_archive["media"][0]["id"]
-  author = SimpleNamespace(id=post["authorId"], screen_name="source_handle", name="source")
-  raw = {
-    "rest_id": post["id"],
-    "legacy": {
-      "created_at": "Sun Oct 18 12:34:56 +0000 2026",
-      "full_text": "truncated legacy…",
-      "lang": "zh",
-      "conversation_id_str": str(int(post["id"]) - 1),
-      "in_reply_to_status_id_str": str(int(post["id"]) - 2),
-      "entities": {
-        "media": [
-          {
-            "id_str": media_id,
-            "type": "photo",
-            "media_url_https": full_archive["media"][0]["url"],
-            "url": "https://t.co/source",
-            "original_info": {"width": 1920, "height": 1080},
-          }
-        ],
-        "urls": [],
-      },
-    },
-    "note_tweet": {
-      "note_tweet_results": {
-        "result": {
-          "text": "@mention 完整🌏 &amp; https://t.co/source",
-        }
-      }
-    },
-  }
-  tweet = twikit.Tweet(mock.Mock(), raw, typing.cast(twikit.User, author))
-  batch = _twikit_archive((tweet,), "2026-10-19T01:00:00Z")
   assert batch.users == []
-  assert batch.posts[0].authorId == author.id
+  assert batch.posts[0].authorId == post["authorId"]
   assert batch.posts[0].replyTo is not None and batch.posts[0].text is not None
-  assert batch.posts[0].conversationId != batch.posts[0].replyTo.postId
+  assert batch.posts[0].conversationId == "1" and batch.posts[0].replyTo.postId == "2"
   assert batch.posts[0].text.text == "@mention 完整🌏 & https://t.co/source"
   assert [media.id for media in batch.media] == [media_id]
   source_type = f"{Source.__module__}.{Source.__qualname__}"
   await SourceManager.sync_source_types_async({source_type: Source})
-  source = await SourceManager.create(source_type, nickname="Twikit first")
+  source = await SourceManager.create(source_type, nickname="Bookmarks")
   assert source.id is not None
   provider = mock.Mock()
   provider.get_bookmarks = mock.AsyncMock(
     return_value=TwitterAPIResult(
-      batch=batch, primary_post_ids=(post["id"],), bookmark_user_id=author.id
+      batch=batch, primary_post_ids=(post["id"],), bookmark_user_id="123"
     )
   )
   with (
-    mock.patch.object(
-      TwitterAPI, "new", new_callable=mock.AsyncMock, return_value=provider
-    ),
+    mock.patch.object(TwitterAPI, "from_extension", return_value=provider),
     mock.patch.object(
       HTTPStorage,
       "get_raw_content",

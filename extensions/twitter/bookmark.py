@@ -32,37 +32,31 @@ class Source(SourceBase[SourceConfig, CollectConfig, BackfillConfig]):
   async def collect(self, job: JobModel, config: CollectConfig) -> None:
     """Collect one page, stopping at the last known bookmark unless doing a full scan."""
     page = (job.state or {}).get("page")
-    api_client = await TwitterAPI.new()
+    api_client = await TwitterAPI.from_extension()
     response = await api_client.get_bookmarks(page=page, max_results=config.result_limit)
-    primary_ids, actor_id = response.primary_post_ids, response.bookmark_user_id
-    while True:
-      async with source_uow() as uow:
-        source = await uow.sources.get(self._id, lock=True)
-        if source is None:
-          raise ValueError("Twitter Source no longer exists")
-        selected = primary_ids
-        if not config.full:
-          latest_id = str((source.state or {}).get("latest_tweet_id", ""))
-          if latest_id in primary_ids:
-            selected = primary_ids[: primary_ids.index(latest_id)]
-        if not selected or actor_id is not None:
-          if selected and actor_id is not None:
-            await persist_bookmarks(response.batch, selected, actor_id, uow.graph)
-          if not config.full and primary_ids:
-            source.state = {
-              **(source.state or {}),
-              "latest_tweet_id": primary_ids[0],
-            }
-            await uow.sources.save(source)
-          break
-      actor_id = await api_client.get_authenticated_user_id()
+    primary_ids = response.primary_post_ids
+    async with source_uow() as uow:
+      source = await uow.sources.get(self._id, lock=True)
+      if source is None:
+        raise ValueError("Twitter Source no longer exists")
+      selected = primary_ids
+      if not config.full and primary_ids:
+        latest_id = str((source.state or {}).get("latest_tweet_id", ""))
+        if latest_id in primary_ids:
+          selected = primary_ids[: primary_ids.index(latest_id)]
+        source.state = {**(source.state or {}), "latest_tweet_id": primary_ids[0]}
+        await uow.sources.save(source)
+      if selected:
+        await persist_bookmarks(
+          response.batch, selected, response.bookmark_user_id, uow.graph
+        )
 
     if config.full and response.next_page and response.next_page != page:
       job.state = {**(job.state or {}), "page": response.next_page}
 
   async def backfill(self, job: JobModel, config: BackfillConfig) -> None:
     """Fetch a bounded range without advancing the ordinary collection marker."""
-    api_client = await TwitterAPI.new()
+    api_client = await TwitterAPI.from_extension()
     page = None
     scanned = saved = pages = 0
     end = config.skip + config.limit
@@ -83,12 +77,13 @@ class Source(SourceBase[SourceConfig, CollectConfig, BackfillConfig]):
         raise ValueError("X returned an empty bookmark page with a continuation token")
       selected = ids[max(0, config.skip - scanned) : end - scanned]
       if selected:
-        actor_id = response.bookmark_user_id or await api_client.get_authenticated_user_id()
         async with source_uow() as uow:
           source = await uow.sources.get(self._id, lock=True)
           if source is None:
             raise ValueError("Twitter Source no longer exists")
-          await persist_bookmarks(response.batch, selected, actor_id, uow.graph)
+          await persist_bookmarks(
+            response.batch, selected, response.bookmark_user_id, uow.graph
+          )
       seen.update(ids)
       scanned += len(ids)
       saved += len(selected)

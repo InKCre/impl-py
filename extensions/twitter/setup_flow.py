@@ -75,8 +75,6 @@ class TwitterExtensionState(pydantic.BaseModel):
     if (
       self.account is None
       or self.account.reconnect_required
-      or not config.client_id
-      or not config.client_secret
       or self.account.app_fingerprint != _fingerprint(config)
     ):
       return None
@@ -135,7 +133,9 @@ def _extension() -> type[Extension]:
   return Extension
 
 
-def _fingerprint(config: TwitterExtensionConfig) -> str:
+def _fingerprint(config: TwitterExtensionConfig) -> str | None:
+  if config.backend != "official" or not config.client_id or not config.client_secret:
+    return None
   material = (
     f"inkcre-twitter-oauth-app\0{config.client_id}\0{config.client_secret}".encode()
   )
@@ -219,6 +219,11 @@ async def save_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
         "client_secret": body.client_secret,
       }
     )
+    if config.backend == "twikit" and not body.confirm_account_reset:
+      raise TwitterSetupConflict(
+        "Switching to OAuth requires confirmation. Saving removes the old Twikit login "
+        "from the extension configuration and disconnects any previous authorization."
+      )
     if _fingerprint(next_config) != _fingerprint(config):
       if not body.confirm_account_reset and (
         state.account is not None
@@ -236,7 +241,8 @@ async def save_oauth_app(body: SaveOAuthAppRequest) -> TwitterSetupStatus:
 
 async def begin_oauth() -> OAuthTransactionView:
   config = _extension().get_config()
-  if config.backend != "official" or not config.client_id or not config.client_secret:
+  fingerprint = _fingerprint(config)
+  if fingerprint is None:
     raise TwitterSetupConflict("Configure the Twitter OAuth App first")
   transaction_id = str(uuid.uuid4())
   provider_state = secrets.token_urlsafe(32)
@@ -258,7 +264,7 @@ async def begin_oauth() -> OAuthTransactionView:
     status="pending",
     provider_state=provider_state,
     pkce_verifier=verifier,
-    app_fingerprint=_fingerprint(config),
+    app_fingerprint=fingerprint,
     redirect_uri=redirect_uri,
     created_at=now,
     expires_at=now + TRANSACTION_LIFETIME,

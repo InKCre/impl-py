@@ -5,7 +5,7 @@
 groups = ["default", "app", "dev", "extension-build", "extension-preview", "extension-publisher"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.0"
-content_hash = "sha256:2b4815bc0101dce05bc619d12f7ff7939f638d7d4f7c8bf837942aed4b149307"
+content_hash = "sha256:ac36b155da7e2a6ccf1d8c49d27402c1b224392f8361ef1f1031e34ba1f77227"
 
 [[metadata.targets]]
 requires_python = ">=3.12,<3.13"
@@ -343,7 +343,7 @@ name = "beautifulsoup4"
 version = "4.15.0"
 requires_python = ">=3.7.0"
 summary = "Screen-scraping library"
-groups = ["default", "app"]
+groups = ["default"]
 dependencies = [
     "soupsieve>=1.6.1",
     "typing-extensions>=4.0.0",
@@ -730,16 +730,6 @@ files = [
 ]
 
 [[package]]
-name = "filetype"
-version = "1.2.0"
-summary = "Infer file type and MIME type of any file/buffer. No external dependencies."
-groups = ["app"]
-files = [
-    {file = "filetype-1.2.0-py2.py3-none-any.whl", hash = "sha256:7ce71b6880181241cf7ac8697a2f1eb6a8bd9b429f7ad6d27b8db9ba5f1c2d25"},
-    {file = "filetype-1.2.0.tar.gz", hash = "sha256:66b56cd6474bf41d8c54660347d37afcc3f7d1970648de365c102ef77548aadb"},
-]
-
-[[package]]
 name = "flupy"
 version = "1.2.4"
 requires_python = ">=3.10"
@@ -931,22 +921,6 @@ files = [
 ]
 
 [[package]]
-name = "httpx"
-version = "0.28.1"
-extras = ["socks"]
-requires_python = ">=3.8"
-summary = "The next generation HTTP client."
-groups = ["app"]
-dependencies = [
-    "httpx==0.28.1",
-    "socksio==1.*",
-]
-files = [
-    {file = "httpx-0.28.1-py3-none-any.whl", hash = "sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad"},
-    {file = "httpx-0.28.1.tar.gz", hash = "sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc"},
-]
-
-[[package]]
 name = "identify"
 version = "2.6.19"
 requires_python = ">=3.10"
@@ -1106,21 +1080,6 @@ files = [
 ]
 
 [[package]]
-name = "js2py-3-13"
-version = "0.74.1"
-summary = "JavaScript to Python Translator & JavaScript interpreter written in 100% pure Python."
-groups = ["app"]
-dependencies = [
-    "pyjsparser>=2.5.1",
-    "six>=1.10",
-    "tzlocal>=1.2",
-]
-files = [
-    {file = "Js2Py_3.13-0.74.1-py3-none-any.whl", hash = "sha256:5c60a80a43197775986c27f33becaf9ebf3731e8e79030c925f44025ed6f0e8b"},
-    {file = "js2py_3_13-0.74.1.tar.gz", hash = "sha256:91e214f717312f9d510eaf36fcc5325b0b15a22a49831fe2b434bca4a33c1f77"},
-]
-
-[[package]]
 name = "jsonschema"
 version = "4.26.0"
 requires_python = ">=3.10"
@@ -1248,20 +1207,6 @@ files = [
     {file = "lxml-6.1.2-cp312-cp312-win_amd64.whl", hash = "sha256:b97153ca609b434b712ddfb92cd6af101a7045a7724c542258bd4727a344472f"},
     {file = "lxml-6.1.2-cp312-cp312-win_arm64.whl", hash = "sha256:7feb72424f19a893ae4f3373c7aae821b1aacb6076b708915c651f0683a97c49"},
     {file = "lxml-6.1.2.tar.gz", hash = "sha256:1055241852f2b02068af4a625a5d32c087db193c12251928af2562ecd2239f18"},
-]
-
-[[package]]
-name = "m3u8"
-version = "6.0.0"
-requires_python = ">=3.7"
-summary = "Python m3u8 parser"
-groups = ["app"]
-dependencies = [
-    "backports-datetime-fromisoformat; python_version < \"3.11\"",
-]
-files = [
-    {file = "m3u8-6.0.0-py3-none-any.whl", hash = "sha256:566d0748739c552dad10f8c87150078de6a0ec25071fa48e6968e96fc6dcba5d"},
-    {file = "m3u8-6.0.0.tar.gz", hash = "sha256:7ade990a1667d7a653bcaf9413b16c3eb5cd618982ff46aaff57fe6d9fa9c0fd"},
 ]
 
 [[package]]
@@ -2057,17 +2002,6 @@ files = [
 ]
 
 [[package]]
-name = "pyotp"
-version = "2.10.0"
-requires_python = ">=3.8"
-summary = "Python One Time Password Library"
-groups = ["app"]
-files = [
-    {file = "pyotp-2.10.0-py3-none-any.whl", hash = "sha256:1df2f6a1bcc3bb0716172a5215ddc2f8c7c7fd26a13df9927d52e1746934836c"},
-    {file = "pyotp-2.10.0.tar.gz", hash = "sha256:d01e9703443616b03c57c700b5cbffd56a1f929c1b0f8f03131bc78c1fca9d3f"},
-]
-
-[[package]]
 name = "pypdf"
 version = "6.21.4"
 requires_python = ">=3.9"
@@ -2485,22 +2419,11 @@ files = [
 ]
 
 [[package]]
-name = "socksio"
-version = "1.0.0"
-requires_python = ">=3.6"
-summary = "Sans-I/O implementation of SOCKS4, SOCKS4A, and SOCKS5."
-groups = ["app"]
-files = [
-    {file = "socksio-1.0.0-py3-none-any.whl", hash = "sha256:95dc1f15f9b34e8d7b16f06d74b8ccf48f609af32ab33c608d08761c5dcbb1f3"},
-    {file = "socksio-1.0.0.tar.gz", hash = "sha256:f88beb3da5b5c38b9890469de67d0cb0f9d494b78b106ca1845f96c10b91c4ac"},
-]
-
-[[package]]
 name = "soupsieve"
 version = "2.9.2"
 requires_python = ">=3.10"
 summary = "A modern CSS selector implementation for Beautiful Soup."
-groups = ["default", "app"]
+groups = ["default"]
 files = [
     {file = "soupsieve-2.9.2-py3-none-any.whl", hash = "sha256:8089a26fd974ca7a1f30276d3d8492ab266ab15af581642dfe8aa162e0c1c823"},
     {file = "soupsieve-2.9.2.tar.gz", hash = "sha256:4a55d8cf158a9c2e587fa4922f1bbb91d68ac829e2d6f25403a85747c71daf74"},
@@ -2673,27 +2596,6 @@ files = [
 ]
 
 [[package]]
-name = "twikit"
-version = "2.3.3"
-requires_python = ">=3.8"
-summary = "Twitter API wrapper for python with **no API key required**."
-groups = ["app"]
-dependencies = [
-    "Js2Py-3-13",
-    "beautifulsoup4",
-    "filetype",
-    "httpx[socks]",
-    "lxml",
-    "m3u8",
-    "pyotp",
-    "webvtt-py",
-]
-files = [
-    {file = "twikit-2.3.3-py3-none-any.whl", hash = "sha256:0d745895bb243f84a1bbb8c9c821f165a0f60e20db27dee66fdb77d05af748fd"},
-    {file = "twikit-2.3.3.tar.gz", hash = "sha256:081177a8a1b05f3d67e5622d839bba2a63422c07cea31b906f89df67ae8166da"},
-]
-
-[[package]]
 name = "typer"
 version = "0.21.2"
 requires_python = ">=3.9"
@@ -2849,17 +2751,6 @@ dependencies = [
 files = [
     {file = "vobject-0.9.9-py2.py3-none-any.whl", hash = "sha256:0fbdb982065cf4d1843a5d5950c88510041c6de026bda49c3502721de1c6ac3d"},
     {file = "vobject-0.9.9.tar.gz", hash = "sha256:ac44e5d7e2079d84c1d52c50a615b9bec4b1ba958608c4c7fe40cbf33247b38e"},
-]
-
-[[package]]
-name = "webvtt-py"
-version = "0.5.1"
-requires_python = ">=3.7"
-summary = "WebVTT reader, writer and segmenter"
-groups = ["app"]
-files = [
-    {file = "webvtt-py-0.5.1.tar.gz", hash = "sha256:2040dd325277ddadc1e0c6cc66cbc4a1d9b6b49b24c57a0c3364374c3e8a3dc1"},
-    {file = "webvtt_py-0.5.1-py3-none-any.whl", hash = "sha256:9d517d286cfe7fc7825e9d4e2079647ce32f5678eb58e39ef544ffbb932610b7"},
 ]
 
 [[package]]

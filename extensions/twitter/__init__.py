@@ -1,5 +1,4 @@
 import typing
-from typing import Optional as Opt
 
 from fastapi import APIRouter, params
 from pydantic import Field
@@ -12,15 +11,13 @@ from inkcre_core.schemas.info_base.storage import StorageID
 
 
 class TwitterExtensionConfig(sqlmodel.SQLModel):
-  backend: typing.Literal["official", "twikit"] = "official"
-  api_language: str = "en-US"
-  proxy: Opt[str] = None
+  backend: typing.Literal["official", "twikit"] = Field(
+    default="official",
+    description="Only official OAuth collects bookmarks. For legacy twikit setups, "
+    "save the application in X setup and authorize the account.",
+  )
   client_id: str = ""
   client_secret: str = ""
-  email: str = ""
-  username: str = ""
-  password: str = ""
-  totp_secret: Opt[str] = None
   media_storage_id: StorageID | None = Field(
     default=None,
     strict=True,
@@ -55,15 +52,6 @@ class Extension(
     from .bookmark import Source as BookmarkSource
 
     SourceManager.add_source_type(BookmarkSource)
-
-  @classmethod
-  async def on_close(cls) -> None:
-    from .api import TwitterAPI
-
-    try:
-      await TwitterAPI.close_singleton()
-    finally:
-      await super().on_close()
 
   @classmethod
   async def on_start_async(cls, app):

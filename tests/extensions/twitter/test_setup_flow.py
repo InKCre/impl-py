@@ -6,8 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from extensions.twitter import Extension, setup_flow as setup
-from extensions.twitter.api import OfficialAPI
+from extensions.twitter import Extension, api, setup_flow as setup
 from tests.extensions.runtime_support import _TestActiveModel
 
 
@@ -24,6 +23,7 @@ def twitter_provider(monkeypatch):
     setup.AsyncOAuth2Client, transport=httpx.MockTransport(provider), trust_env=False
   )
   monkeypatch.setattr(setup, "AsyncOAuth2Client", client)
+  monkeypatch.setattr(api, "AsyncOAuth2Client", client)
   return provider
 
 
@@ -53,7 +53,7 @@ async def test_manual_edit_preserves_authorization_but_blocks_mismatched_use(
   app_config, monkeypatch
 ):
   assert await callback(await setup.begin_oauth()) == 200
-  client = await OfficialAPI.from_extension()
+  client = await api.TwitterAPI.from_extension()
   pending = await setup.begin_oauth()
   before = await Extension.get_state_async()
 
@@ -71,7 +71,7 @@ async def test_manual_edit_preserves_authorization_but_blocks_mismatched_use(
   status = await setup.get_setup_status()
   assert not status.connected and status.handle is None and not status.scopes
   with pytest.raises(setup.TwitterSetupConflict, match="not connected"):
-    await OfficialAPI.from_extension()
+    await api.TwitterAPI.from_extension()
   with pytest.raises(setup.TwitterSetupConflict, match="before provider access"):
     await client.get_bookmarks()
   await Extension.update_config_async(app_config)
@@ -150,3 +150,72 @@ async def test_wizard_requires_confirmation_and_cancels_live_setup(app_config):
   assert await callback(await setup.begin_oauth()) == 200
   assert not (await setup.disconnect_account()).connected
   assert (await Extension.get_state_async()).account is None
+
+
+async def test_bookmark_fetch_stays_with_the_authorized_reader(
+  app_config, twitter_provider
+):
+  assert await callback(await setup.begin_oauth()) == 200
+  client = await api.TwitterAPI.from_extension()
+  post = {"id": "5", "author_id": "7", "text": "body", "created_at": "2026-09-08T01:02:03Z"}
+  twitter_provider.reset_mock()
+  twitter_provider.side_effect = [
+    httpx.Response(429),
+    httpx.Response(
+      200,
+      json={
+        "data": [post],
+        "includes": {"users": [{"id": "7"}]},
+        "meta": {"next_token": "last"},
+      },
+    ),
+  ]
+  cursor = "next"
+  result = await client.get_bookmarks(page=cursor)
+  assert twitter_provider.call_count == 2
+  for call in twitter_provider.call_args_list:
+    request = call.args[0]
+    assert request.method == "GET" and request.url.path == "/2/users/123/bookmarks"
+    params = request.url.params
+    assert "user.fields" not in params and "author_id" not in params["expansions"]
+    assert "author_id" in params["tweet.fields"]
+    assert params["pagination_token"] == cursor
+  assert result.next_page == "last" and result.bookmark_user_id == "123"
+  assert result.primary_post_ids == ("5",)
+  assert result.batch.posts[0].authorId == "7" and not result.batch.users
+  await setup.disconnect_account()
+  with pytest.raises(setup.TwitterSetupConflict, match="before provider access"):
+    await client.get_bookmarks(page=result.next_page)
+
+
+async def test_legacy_login_never_reuses_a_saved_oauth_account(
+  app_config, twitter_provider
+):
+  assert await callback(await setup.begin_oauth()) == 200
+  pending = await setup.begin_oauth()
+  # An old installation has raw fields that the current settings form no longer writes.
+  model = Extension._model()
+  legacy = {
+    **app_config,
+    "backend": "twikit",
+    "password": "obsolete",
+    "media_storage_id": 42,
+  }
+  model.config = legacy.copy()
+  twitter_provider.reset_mock()
+  assert not (await setup.get_setup_status()).connected
+  with pytest.raises(setup.TwitterSetupConflict, match="Twikit"):
+    await api.TwitterAPI.from_extension()
+  assert await callback(pending) == 400
+  twitter_provider.assert_not_called()
+
+  replacement = setup.SaveOAuthAppRequest(**app_config)
+  with pytest.raises(setup.TwitterSetupConflict, match="requires confirmation"):
+    await setup.save_oauth_app(replacement)
+  assert model.config == legacy
+  replacement.confirm_account_reset = True
+  assert not (await setup.save_oauth_app(replacement)).connected
+  assert model.config == {**app_config, "backend": "official", "media_storage_id": 42}
+  assert (await Extension.get_state_async()).account is None
+  assert await callback(await setup.begin_oauth()) == 200
+  assert (await api.TwitterAPI.from_extension()).user_id == "123"

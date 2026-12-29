@@ -60,7 +60,8 @@ app = [
     "alembic-postgresql-enum>=1.8.0",
     "feedparser>=6.0.12,<7.0.0",
     "trafilatura>=2.1.0,<3.0.0",
-    "twikit>=2.3.3,<3.0.0",
+    # Twitter 0.8/0.9 need this source-only dependency before wheel-only cold restore.
+    "pyjsparser==2.7.1",
     "imapclient<4,>=3.1",
     "mcp>=2.1.1,<2.2.0",
     "Radicale==3.8.3",
@@ -195,9 +196,6 @@ anyio_mode = "auto"
 testpaths = ["tests", "deploy/integrations/chatgpt/tests"]
 addopts = "--strict-markers"
 pythonpath = ["."]
-filterwarnings = [
-    "ignore:co_lnotab is deprecated, use co_lines instead\\.:DeprecationWarning:js2py_\\.utils\\.injector",
-]
 markers = [
     "acceptance(*provider_env): opt-in acceptance. Provider cases require an empty test database",
     "database: runs on the explicitly selected disposable PostgreSQL cluster",

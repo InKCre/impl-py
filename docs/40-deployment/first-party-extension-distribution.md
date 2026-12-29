@@ -91,6 +91,7 @@ pdm run python -m pip install --dry-run --no-index --only-binary=:all: .runtime/
 ```
 
 - 离线检查找不到新依赖时，核对目标 Peer 的包源和平台。若出现 `dependency conflict`，查看 pip 列出的要求，调整扩展依赖或选择兼容的宿主。不要直接在共享环境中降级。
+- Python 应用仍预装 `pyjsparser`。Twitter 0.8.0 和 0.9.0 的间接依赖需要它，当前包源只提供源码包。支持这两个版本冷恢复期间请保留它。新版 Twitter 扩展已移除 Twikit，不再需要这条依赖链。
 - 冷恢复仅安装 wheel。在线选择保持对源码依赖的支持，这类计划在安装时仍由 pip 根据同一组版本约束解析和构建，可能需要网络。即便只做[元数据准备](https://pip.pypa.io/en/stable/reference/build-system/#metadata-generation)，构建后端也可以运行代码。仅选择可信发布者和包源。
 - `artifact hash mismatch` 表示下载内容与计划不符。检查制品与镜像同步状态，不要跳过摘要校验。面向调用者的诊断不回显可能带凭据的 pip 日志。
 
