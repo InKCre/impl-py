@@ -20,6 +20,7 @@ from inkcre_core.persistence.repository import (
   any_id,
   in_ids,
   in_text,
+  locked_rows,
   text_array,
 )
 from inkcre_core.utils.types_ import Undefined, _undefined
@@ -401,7 +402,7 @@ class _GraphRepository[Row: (BlockModel, RelationModel), Form: sqlmodel.SQLModel
     if lock or ordered:
       statement = statement.order_by(sqlmodel.col(self.model.id))
     if lock:
-      statement = statement.with_for_update()
+      statement = locked_rows(statement)
     return tuple(await self._session.scalars(statement))
 
   async def _by_ids(self, ids: typing.Collection[int], *, lock: bool) -> tuple[Row, ...]:
@@ -709,9 +710,6 @@ class BlockRepository(_GraphRepository[BlockModel, BlockForm]):
     )
     if block_ids is not None:
       statement = statement.where(in_ids(BLOCK_ID, block_ids))
-    if lock:
-      # A previously loaded identity may have changed while waiting for admission.
-      statement = statement.execution_options(populate_existing=True)
     return await self._rows(statement, lock=lock)
 
   async def find_json_field_many(  # noqa: PLR0913
@@ -1351,7 +1349,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       resolvers, field, values = target_field
       statement = statement.where(in_text(_inline_json_text(resolvers, field), values))
     if lock:
-      statement = statement.order_by(BLOCK_ID, RELATION_ID).with_for_update()
+      statement = locked_rows(statement.order_by(BLOCK_ID, RELATION_ID))
     return tuple((link, block) for block, link in await self._session.execute(statement))
 
   async def max_outgoing_block_updates(

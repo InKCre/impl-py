@@ -2,6 +2,8 @@
 
 业务用例选择事务范围。路由调用业务，业务和扩展通过仓储执行 SQL。工作单元（UoW）负责开启、提交和回滚事务。仓储借用会话，可以 `flush()`，不能 `commit()` 或 `close()`。并发工作各自持有事务，外部网络和长耗时计算不占有图写入权限。
 
+同一事务先读后锁时，决策要用拿到行锁时读出的版本。返回 ORM 对象的查询通过 [locked_rows](../../inkcre_core/persistence/repository.py) 加锁，一次查询同时刷新已加载的对象。Core 保留 SQLAlchemy 默认的自动刷新，查询前会先发出本地待写的 SQL，最终提交仍由工作单元控制。可用 [定时任务的并发认领](../../tests/test_persistence.py) 重放跳过锁定行、等另一方提交再认领的过程。
+
 运行 `pdm run lint:database-boundaries` 可单独检查，`pdm run lint` 和提交钩子也会执行。遇到越界，先按报错位置检查导入和会话从哪里来。[Ruff](../../ruff.database.toml) 禁止直接导入同步引擎、驱动连接和测试适配器。[依赖检查](../../scripts/check_database_boundaries.py) 识别分层依赖、显式类型和直接赋值的别名。它不会推断任意函数的返回类型。并发、回滚和外部效果仍需用数据库验证。
 
 涉及不可逆外部效果时，先确定哪一步能独立提交和恢复，再按其结果协作。[委派测试](../../tests/peer/test_delegation.py)区分未发出和结果未知的请求。

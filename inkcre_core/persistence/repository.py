@@ -39,6 +39,13 @@ def in_text(
   return column.in_(sa.select(sa.func.unnest(values))).is_(True)
 
 
+def locked_rows[T: tuple](statement: Select[T], *, skip_locked: bool = False) -> Select[T]:
+  """Refresh earlier reads from the rows actually locked, after the session's autoflush."""
+  return statement.with_for_update(skip_locked=skip_locked).execution_options(
+    populate_existing=True
+  )
+
+
 def publish_by_id(statement: Insert, *columns: str) -> Insert:
   """Only rewrite rows whose publisher-owned fields changed."""
   updates = {name: statement.excluded[name] for name in columns}
@@ -76,7 +83,7 @@ class Repository:
     self, statement: Select[tuple[T]], *, lock: bool, skip_locked: bool = False
   ) -> T | None:
     if lock:
-      statement = statement.with_for_update(skip_locked=skip_locked)
+      statement = locked_rows(statement, skip_locked=skip_locked)
     return (await self._session.scalars(statement)).one_or_none()
 
   async def _save_and_refresh(self, row: sqlmodel.SQLModel) -> None:

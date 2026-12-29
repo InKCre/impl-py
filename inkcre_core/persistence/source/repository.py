@@ -38,10 +38,7 @@ class SourceRepository(Repository):
 
   async def get(self, source_id: int, *, lock: bool = False) -> SourceModel | None:
     statement = sqlmodel.select(SourceModel).where(SourceModel.id == source_id)
-    # A prior unlocked read may predate another transaction's rename or checkpoint.
-    source = await self._one_or_none(
-      statement.execution_options(populate_existing=lock), lock=lock
-    )
+    source = await self._one_or_none(statement, lock=lock)
     if lock:
       self._last_locked = source
     return source

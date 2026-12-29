@@ -38,12 +38,17 @@ async def test_skip_locked_only_skips_during_a_competing_claim():
     assert cron.id is not None
     cron_id = cron.id
   try:
-    async with cron_uow() as owner, cron_uow() as other, asyncio.timeout(5):
-      assert await owner.crons.get(cron_id, lock=True) is not None
-      assert await other.crons.get(cron_id) is not None
-      assert await other.crons.get(cron_id, lock=True, skip_locked=True) is None
-    async with cron_uow() as other:
-      assert await other.crons.get(cron_id, lock=True, skip_locked=True) is not None
+    async with cron_uow() as other, asyncio.timeout(5):
+      async with cron_uow() as owner:
+        scheduled = await owner.crons.get(cron_id, lock=True)
+        assert scheduled is not None
+        scheduled.schedule = "15 * * * *"
+        await owner.crons.save(scheduled)
+        previous = await other.crons.get(cron_id)
+        assert previous is not None and previous.schedule == cron.schedule
+        assert await other.crons.get(cron_id, lock=True, skip_locked=True) is None
+      claimed = await other.crons.get(cron_id, lock=True, skip_locked=True)
+      assert claimed is not None and claimed.schedule == scheduled.schedule
   finally:
     async with cron_uow() as cleanup:
       await cleanup.crons.delete(cron)

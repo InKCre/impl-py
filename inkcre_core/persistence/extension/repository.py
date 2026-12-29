@@ -103,9 +103,7 @@ class ExtensionRepository(Repository):
     statement = sqlalchemy.select(installation).where(
       sqlmodel.col(ExtensionModel.name) == name
     )
-    if lock:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=lock)
 
   async def patch_participation(
     self,
