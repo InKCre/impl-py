@@ -28,16 +28,19 @@ from .domain import (
   Problem,
   Reverse,
   Settlement,
+  Transfer,
   Voucher,
 )
 from .export import export_report
-from .graph import Data, Graph
+from .graph import Data, Graph, resolver
 from .records import (
   AccountRecord,
   BookRecord,
   DeletedDraft,
   DetailPage,
   Download,
+  IssuedReport,
+  IssueReceipt,
   NamedRecord,
   PendingPage,
   PeriodStatus,
@@ -48,6 +51,10 @@ from .records import (
   VoucherRecord,
   Vouchers,
 )
+
+
+class ListBooks(Input):
+  pass
 
 
 class BookKey(Input):
@@ -99,8 +106,35 @@ class ReportQuery(ReportKey):
   trace: bool = False
 
 
+class IssueReport(ReportKey):
+  previous: ID | None = None
+
+
+class IssuedKey(BookKey):
+  report: ID
+
+
+class IssuedQuery(IssuedKey):
+  trace: bool = False
+
+
+ExportFormat = Literal["xlsx", "csv"]
+
+
 class ExportQuery(ReportKey):
-  format: Literal["xlsx", "csv"]
+  format: ExportFormat
+
+
+class IssuedExport(IssuedKey):
+  format: ExportFormat
+
+
+class ProfitTransfer(PeriodKey):
+  body: Transfer
+
+
+class ClosePeriod(PeriodKey):
+  body: Action
 
 
 class NewParty(BookKey):
@@ -133,13 +167,16 @@ class RevokeSettlement(BookKey):
 
 
 class AccountingCall:
-  def __init__(self, context: ProgramContext) -> None:
+  def __init__(self, context: ProgramContext, allowed: frozenset[int] | None) -> None:
     self.context = context
-    self.graph = Graph(context.graph)
+    self.allowed = allowed
+    self.graph = Graph(context.graph, restrict_references=allowed is not None)
     self.books: set[int] = set()
     self.locked: set[int] = set()
 
   async def prepare_book(self, book: int, *, writes: bool) -> None:
+    if self.allowed is not None and book not in self.allowed:
+      raise FunctionError("Book not available to this Sink")
     if writes and book not in self.locked:
       await self.graph.lock_book(book)
       self.locked.add(book)
@@ -149,41 +186,54 @@ class AccountingCall:
 
 
 _functions: list[Function] = []
+_scoped: list[Callable[[frozenset[int]], Function]] = []
 
 
 def expose[T: Input](
   input_model: type[T], output_model: Any, description: str = "", *, writes: bool = False
 ) -> Callable[[Callable[[AccountingCall, T], Awaitable[Any]]], Callable]:
   def declare(handler: Callable[[AccountingCall, T], Awaitable[Any]]) -> Callable:
-    async def invoke(context: ProgramContext, args: T) -> Any:
-      call = context.state.get("accounting")
-      if call is None:
-        call = context.state["accounting"] = AccountingCall(context)
-      try:
-        if isinstance(args, (BookKey, bills.BillBook)):
-          await call.prepare_book(args.book, writes=writes)
-        return await handler(call, args)
-      except Problem as error:
-        raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
+    output = TypeAdapter(output_model)
 
-    _functions.append(
-      Function(
-        handler.__name__,
-        description,
-        input_model,
-        TypeAdapter(output_model),
-        invoke,
-        writes,
-      )
-    )
+    def bind(allowed: frozenset[int] | None) -> Function[T]:
+      async def invoke(context: ProgramContext, args: T) -> Any:
+        call = context.state.get("accounting")
+        if call is None:
+          call = context.state["accounting"] = AccountingCall(context, allowed)
+        try:
+          if isinstance(args, (BookKey, bills.BillBook)):
+            await call.prepare_book(args.book, writes=writes)
+          return await handler(call, args)
+        except Problem as error:
+          # Do not distinguish a foreign object from a missing one.
+          if allowed is not None and error.status == 404:
+            raise FunctionError("Object not found in this book") from error
+          raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
+
+      return Function(handler.__name__, description, input_model, output, invoke, writes)
+
+    _functions.append(bind(None))
+    # BookKey handlers use book-owned business objects. Other interfaces must
+    # explicitly opt in. In particular, importing an arbitrary file is unsafe.
+    if issubclass(
+      input_model,
+      (BookKey, ListBooks, bills.PaymentMethods, bills.Preview, bills.PostBills),
+    ):
+      _scoped.append(bind)
     return handler
 
   return declare
 
 
-@expose(Input, list[BookRecord], "Pass {}.")
-async def books(call: AccountingCall, args: Input):
-  return await catalog.list_books(call.graph)
+@expose(ListBooks, list[BookRecord])
+async def books(call: AccountingCall, args: ListBooks):
+  if call.allowed is None:
+    return await catalog.list_books(call.graph)
+  return [
+    catalog.book_view(node)
+    for node in (await call.graph.nodes(call.allowed)).values()
+    if node.block.resolver == resolver("book")
+  ]
 
 
 @expose(BookKey, list[AccountRecord], "Use postable accounts in voucher lines.")
@@ -243,18 +293,14 @@ async def report_definitions(call: AccountingCall, args: BookKey):
   return await catalog.definitions(call.graph, args.book)
 
 
-@expose(ReportQuery, Report, "Period: YYYY-MM or YYYY.")
+@expose(ReportQuery, Report, "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY.")
 async def report(call: AccountingCall, args: ReportQuery):
   return await reports.preview(
     call.graph, args.book, args.definition, args.period, trace=args.trace
   )
 
 
-@expose(
-  PeriodKey,
-  PeriodStatus,
-  "Period: YYYY-MM. Closing a month also stops postings to earlier months.",
-)
+@expose(PeriodKey, PeriodStatus, "YYYY-MM. Closing also locks prior months.")
 async def period_status(call: AccountingCall, args: PeriodKey):
   return await journal.period_status(call.graph, args.book, args.period)
 
@@ -266,11 +312,75 @@ async def open_items(call: AccountingCall, args: PendingQuery):
   )
 
 
-@expose(ExportQuery, Download, "Link valid for 15 minutes.")
+@expose(ExportQuery, Download, "Report period. 15-minute link.")
 async def export(call: AccountingCall, args: ExportQuery):
   report = await reports.preview(call.graph, args.book, args.definition, args.period)
-  file = await asyncio.to_thread(export_report, report, args.format)
+  return await download(call, report, args.format)
+
+
+async def download(call: AccountingCall, report: Data, format_: ExportFormat):
+  file = await asyncio.to_thread(export_report, report, format_)
   return {"url": await call.context.publish_download(file.body, file.media_type, file.name)}
+
+
+@expose(PeriodKey, list[IssueReceipt], "Recover saved report IDs by period, newest first.")
+async def issued_reports(call: AccountingCall, args: PeriodKey):
+  return await reports.issued_reports(call.graph, args.book, args.period)
+
+
+@expose(IssuedQuery, IssuedReport, "Read a saved report by ID. Use trace=True for entries.")
+async def issued_report(call: AccountingCall, args: IssuedQuery):
+  report = await reports.issued_report(call.graph, args.book, args.report)
+  if not args.trace:
+    report.pop("trace", None)
+    report.pop("comparison_trace", None)
+  return report
+
+
+@expose(IssuedExport, Download, "Export the saved figures. Link valid for 15 minutes.")
+async def export_issued_report(call: AccountingCall, args: IssuedExport):
+  report = await reports.issued_report(call.graph, args.book, args.report)
+  return await download(call, report, args.format)
+
+
+@expose(
+  ProfitTransfer,
+  VoucherRecord | None,
+  "YYYY-MM and a postable equity account. Review the cumulative transfer draft before "
+  "accounting_post. None if no balance.",
+  writes=True,
+)
+async def profit_transfer(call: AccountingCall, args: ProfitTransfer):
+  draft = await journal.profit_transfer(
+    call.graph, args.book, args.period, args.body, reject_pending=True
+  )
+  return draft if draft["lines"] else None
+
+
+@expose(
+  ClosePeriod,
+  PeriodStatus,
+  "After approval, close through YYYY-MM. Check accounting_period_status before retrying.",
+  writes=True,
+)
+async def close_period(call: AccountingCall, args: ClosePeriod):
+  return await journal.change_period(
+    call.graph, args.book, args.period, args.body, close=True
+  )
+
+
+@expose(
+  IssueReport,
+  IssueReceipt,
+  "Check accounting_report first. Only for deliberate reissue set previous to the latest "
+  "saved ID for this definition and period.",
+  writes=True,
+)
+async def issue_report(call: AccountingCall, args: IssueReport):
+  report = await reports.issue_report(
+    call.graph, args.book, args.definition, args.period, previous=args.previous
+  )
+  return reports.issue_receipt(report)
 
 
 @expose(
@@ -398,7 +508,7 @@ PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
   "and YYYY-MM-DD for dates. Use REST for general book setup, account or report "
-  "definition changes, period closing and GnuCash import.\n\n"
+  "definition changes, reopening periods and GnuCash import.\n\n"
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
   "reversals. New vouchers reach the search index later.\n\n"
@@ -456,3 +566,22 @@ accounting_create_draft({"book": book, "voucher": {"date": "2026-12-10", "lines"
 ]}})
 ```""",
 )
+
+
+def for_books(allowed: frozenset[int]) -> ExtensionProgram:
+  """Only book-owned operations. Scope cannot be supplied by a program."""
+  return ExtensionProgram(
+    "Accounting for the books granted to this Sink.",
+    "Use accounting_books({}) for the available books, accounting_accounts for "
+    "account IDs and accounting_vouchers then accounting_voucher for entries and "
+    "evidence IDs. Existing references do not grant access to their targets. "
+    "General search, graph navigation, direct Block reads, opening books and "
+    "importing files are unavailable. Use strings for amounts and YYYY-MM-DD for dates.",
+    tuple(bind(allowed) for bind in _scoped),
+    write_guide=(
+      "Use run_extension_action to write. For a draft choose accounts in this book. "
+      "Evidence and dimensions must belong to the same book. Use accounting_parties "
+      "for the party dimension. Review debit and credit lines before posting. "
+      "Use accounting_reverse to correct posted entries."
+    ),
+  )

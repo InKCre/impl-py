@@ -44,6 +44,12 @@ MAX_OUTPUT_DEPTH = 64  # MCP serialization fails on deeper values, after the com
 
 
 @dataclass(frozen=True)
+class ExtensionAccess:
+  write: bool
+  blocks: frozenset[int] | None = None
+
+
+@dataclass(frozen=True)
 class Grant:
   identity: str
   program: ExtensionProgram
@@ -52,12 +58,13 @@ class Grant:
 
 @contextmanager
 def _grants(
-  configured: Mapping[str, bool], *, admit: bool = False
+  configured: Mapping[str, ExtensionAccess], *, admit: bool = False
 ) -> Generator[dict[str, Grant], None, None]:
   with ExitStack() as stack:
     grants = {}
-    if CORE_IDENTITY in configured:
-      grants["core"] = Grant(CORE_IDENTITY, CORE_PROGRAM, configured[CORE_IDENTITY])
+    core = configured.get(CORE_IDENTITY)
+    if core is not None and core.blocks is None:
+      grants["core"] = Grant(CORE_IDENTITY, CORE_PROGRAM, core.write)
     for name, running in tuple(EXTENSION_HOST.running.items()):
       short = name.rsplit("/", 1)[-1]
       if name not in configured or running.phase != "active":
@@ -65,15 +72,20 @@ def _grants(
       if short == "core" and CORE_IDENTITY in configured:
         continue
       extension = running.extension_class
-      program = extension.python_program()
+      access = configured[name]
+      program = (
+        extension.python_program()
+        if access.blocks is None
+        else extension.python_program_for_blocks(access.blocks)
+      )
       if program is None:
         continue
       if not admit or stack.enter_context(EXTENSION_HOST._admit(extension)):
-        grants[short] = Grant(name, program, configured[name])
+        grants[short] = Grant(name, program, access.write)
     yield grants
 
 
-def describe_extensions(configured: Mapping[str, bool]) -> str:
+def describe_extensions(configured: Mapping[str, ExtensionAccess]) -> str:
   with _grants(configured) as grants:
     entries = []
     for name, grant in sorted(grants.items()):
@@ -190,7 +202,7 @@ def _deeper_than(value: JsonValue, limit: int) -> bool:
 
 async def run_extension_program(
   script: str,
-  configured: Callable[[], Mapping[str, bool]],
+  configured: Callable[[], Mapping[str, ExtensionAccess]],
   *,
   writable: bool,
   password: SecretStr | None = None,

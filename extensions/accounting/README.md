@@ -1,6 +1,6 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.21 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
+`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.24 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
 
 ## 安装和启用
 
@@ -14,9 +14,21 @@
 
 ## 通过 MCP 使用
 
-在 MCP Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
+个人和公司共用信息库时，按[指定账簿授权](../../docs/40-deployment/mcp-sink.md#只授权指定账簿)创建 `core.mcp-extension.v1` Sink。在 `blocks` 中填写账簿块 ID。用 `accounting_books()` 确认范围，`accounting_accounts` 查看科目，`accounting_vouchers` 和 `accounting_voucher` 查看凭证、分录与凭据引用。受限入口无法打开任意块、创建账簿或导入文件。制单、记账和冲销时，凭据与维度须归属同一账簿，`party` 必须指向本账簿的往来单位。已有的外部引用仍会显示 ID。草稿或其分录被其他块引用时，受限入口会拒绝编辑和删除，避免丢失凭据或维度关系。涉及这些引用的操作可由受信的 Peer 处理。
 
-授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。结账、反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+对于可访问整个信息库的客户端，在 `core.mcp.v1` Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
+
+授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+
+### 月结和报表定稿
+
+通过 `query_extensions` 核对期间、凭证和报表。生成结转草稿、记账、月结和定稿都需要 Sink 写权限，通过 `run_extension_action` 执行。每次写入的 `summary` 应说明账簿、期间和具体操作。
+
+1. 用 `accounting_period_status` 确认该月可以记账，用 `accounting_vouchers` 和 `accounting_balances` 检查截至月末的草稿和余额。调用 `accounting_profit_transfer({"book": book, "period": "2026-02", "body": {"account_id": equity, "actor": "制单人"}})`，其中 `equity` 是该账簿可记账的权益科目 ID。系统按截至月末的累计损益余额生成结转草稿，无余额时返回 `None`。同月已有结转草稿时，错误会给出 `transaction_id`，用 `accounting_voucher` 取回。
+2. 展示借贷分录并复核后，调用 `accounting_post` 记账。原始账务变动导致草稿过期时，核对后用 `accounting_delete_draft` 删除旧草稿，再重新生成。确认月结时调用 `accounting_close_period({"book": book, "period": "2026-02", "body": {"reason": "二月复核完成", "actor": "复核人"}})`。这会锁定该月及以前的记账日期。可用 `accounting_period_status` 回查 `closed`、`accepts_postings` 和操作记录 `history`。
+3. 从 `accounting_report_definitions` 选择本账簿的报表定义。用 `accounting_report` 预览并核对检查项，确认后调用 `accounting_issue_report({"book": book, "definition": definition, "period": period})`。检查通过后返回定稿 ID、时间、期间和定义版本。定稿和月结是独立操作。
+4. 结果不确定时，用 `accounting_issued_reports({"book": book, "period": period})` 查阅从新到旧的定稿回执。只有明确需要另行定稿时，才在定稿请求中将 `previous` 设为同期间、同定义的最新定稿 ID。旧版仍然可读。
+5. 用 `accounting_issued_report({"book": book, "report": report_id})` 读取快照。按需传 `trace=True` 追踪主列及比较列的凭证和分录。用 `accounting_export_issued_report({"book": book, "report": report_id, "format": "xlsx"})` 导出已保存的数字，格式也可为 `csv`，下载链接有效期为 15 分钟。`accounting_report` 和 `accounting_export` 始终按当前账务重新计算。
 
 ## 个人账单导入
 
@@ -58,7 +70,7 @@ accounting_bill_preview(args)
 
 - `general` 按科目类别取数，适合 GnuCash 导入账簿和个人账簿。为收支或对方科目设置 `cash_flow` 后可以完成现金流量分类。
 - `personal-cn` 提供现金、银行卡、零钱、支付宝余额、信用卡、月付和常用收支科目。
-- `small-enterprise-cn` 包含 66 个科目及三张主表定义。资产负债表列示期末和年初余额，利润表、现金流量表月报列示本月与本年累计金额，年报列示本年与上年金额。官方附录也给出部分行业增列及分析填列方法。到期重分类和行业增列项目须按实际账簿配置，附注和其他附表由业务另行编制。报表导出采用扩展的行列布局。科目表见附录第 1–3 页，主表和填列说明见第 68–84 页。[财会〔2011〕17 号通知](https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm) · [准则正文](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf) · [科目和报表附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
+- `small-enterprise-cn` 包含 66 个科目及三张主表定义。资产负债表列示期末和年初余额，利润表、现金流量表的月报和季报分别列示本月或本季金额，并列本年累计金额。年报列示本年与上年金额。官方附录也给出部分行业增列及分析填列方法。到期重分类和行业增列项目须按实际账簿配置，附注和其他附表由业务另行编制。报表导出采用扩展的行列布局。科目表见附录第 1–3 页，主表和填列说明见第 68–84 页。[财会〔2011〕17 号通知](https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm) · [准则正文](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf) · [科目和报表附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
 
 在 `templates/` 增加 JSON 文件即可增加模板。公式仅能对本表前序行做加减。报表定义可按科目类别、编码、前缀、范围匹配，并可拆分往来借方和贷方余额。
 
@@ -106,7 +118,7 @@ GET  /accounting/imports/gnucash/{id}/source
 | `…/periods/{YYYY-MM}/rebuild-summary` | 从该月已记账凭证重建月度汇总 |
 | `/books/{book}/ledgers/{kind}` | `trial-balance`、`general`、`detail`、`journal`、`open-items`。按需指定 `start`、`end`、`account` 和分页 |
 | `/books/{book}/report-definitions` | 读取、新建及改版 |
-| `/books/{book}/reports/{definition}` | `?period=2026-12&format=json` 预览，期间也可为会计年度 `2026` |
+| `/books/{book}/reports/{definition}` | `?period=2026-12&format=json` 预览，期间也可为会计季度 `2026-Q4` 或会计年度 `2026` |
 | `…/reports/{definition}/issue`、`…/issued-reports/{id}` | 检查通过后定稿，按原定义版本和数据取回。导出支持 `json`、`csv`、`xlsx` |
 
 凭证可填写来源编号 `reference`，例如 `wechat:4200001234`。同一账簿内每个编号只能录入一次，重复时返回 `409` 和已有凭证的 ID。建议以来源名称作前缀，避免不同机构的编号相同。凭证作废或被冲销、草稿被删除后，编号可以重新使用。修改草稿时省略 `reference` 会保留原编号，传 `null` 可清除。GnuCash 导入按交易 GUID 判重，不填写来源编号。
@@ -115,8 +127,10 @@ GET  /accounting/imports/gnucash/{id}/source
 
 现金行可分别填写 `cash_flow`。报表以这些行的本位币带符号金额归类。例如分别记现金借方 100 和现金贷方 1，就可以分别列示收款和手续费。如凭证只记一条净收款 99 的现金行，报表按 99 归类。未指定的现金行继续根据对方分录或科目默认值推导，无法明确分配的余额计入未归类。科目一旦有已记账分录，`PATCH` 修改 `cash` 返回 `409`，包括冲销后余额为零的科目。
 
+报表预览、导出和定稿共用 `period`。月报按自然月（`YYYY-MM`），年报按财年起始年（`YYYY`），季报从财年首月起每三个月一季（`YYYY-Q1` 至 `YYYY-Q4`）。例如 `2026Q4` 与 `2026-Q4` 都返回 `2026-Q4`。默认覆盖 2026 年 10 月至 12 月，若 `fiscal_start_month=4`，则覆盖 2027 年 1 月至 3 月。期间状态、损益结转和结账仍按自然月操作。
+
 用 `trace=true` 展开报表行的凭证、分录、带符号贡献及原始凭证块 ID。定稿保存主列和比较列的金额与溯源。已结账期间允许补充或更正现金流分类，历史保留原分类、新分类、理由、所填操作人和时间，可重新预览或另行定稿。结账仍锁定截至该月的账务日期，须从最近的已结期间开始反结账。整月余额和常规现金流预览可使用月度派生汇总。追溯、部分月份、缺少汇总及现金标记不匹配的期间按需从凭证计算。用 `rebuild-summary` 重建旧现金流汇总。
 
 ## 已知限制
 
-Peer 权限覆盖整个部署，账簿之间没有访问隔离。制单、审核和操作人字段由调用方填写，没有可信身份或岗位分离。扩展 API 通过冲销更正已记账金额，通用资料接口可绕过账务语义。当前实现未做防篡改和电子档案接口，未宣称符合财会〔2024〕12 号。结转有外币计量数量的损益科目时，先手工编制并校验结转凭证。
+指定账簿的授权只约束对应的受限 MCP 入口。Peer 权限和通用 MCP 的读取范围仍覆盖整个部署。制单、审核和操作人字段由调用方填写，没有可信身份或岗位分离。扩展 API 通过冲销更正已记账金额，通用资料接口可绕过账务语义。当前实现未做防篡改和电子档案接口，未宣称符合财会〔2024〕12 号。结转有外币计量数量的损益科目时，先手工编制并校验结转凭证。

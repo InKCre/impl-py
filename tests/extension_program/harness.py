@@ -22,7 +22,7 @@ import uvicorn
 from app.access_log import access_log_config
 from app.business.extension import EXTENSION_HOST, InstalledExtension
 from app.business.extension.state import ExtensionParticipation, ExtensionStore
-from app.business.sink import MCPSink
+from app.business.sink import ExtensionMCPSink, MCPSink
 from app.core import CORE, CoreMiddleware
 from app.routes.download import ROUTER as download_router
 from inkcre_core.business.peer import PeerManager
@@ -38,16 +38,19 @@ ACTION = "run_extension_action"
 class ProgramClient:
   client: Client
   browser: httpx.AsyncClient
-  sink: MCPSink
+  sink: MCPSink | ExtensionMCPSink
   extension: str
   origin: str
   public: str
   peer_config: AsyncMock
 
   def grant(self, *, write: bool) -> None:
-    self.sink.update_config(
-      {"pat": self.sink.config.pat, "extensions": {self.extension: {"write": write}}}
-    )
+    if isinstance(self.sink, ExtensionMCPSink):
+      self.sink.update_config({**self.sink.config.model_dump(), "write": write})
+    else:
+      self.sink.update_config(
+        {"pat": self.sink.config.pat, "extensions": {self.extension: {"write": write}}}
+      )
 
   async def tools(self) -> dict[str, Any]:
     return {tool.name: tool for tool in (await self.client.list_tools()).tools}
@@ -66,7 +69,9 @@ class ProgramClient:
 
 
 @asynccontextmanager
-async def serve_extension(monkeypatch, name: str) -> AsyncGenerator[ProgramClient, None]:
+async def serve_extension(
+  monkeypatch, name: str, *, blocks: list[int] | None = None
+) -> AsyncGenerator[ProgramClient, None]:
   short = name.rsplit("/", 1)[-1]
   module = f"extensions.{short}"
   entry = EntryPoint(short, f"{module}:Extension", "inkcre.core.extensions")
@@ -86,7 +91,17 @@ async def serve_extension(monkeypatch, name: str) -> AsyncGenerator[ProgramClien
   )
   sink_id = uuid4().int % 2**60
   pat = uuid4().hex
-  sink = MCPSink(SinkModel(id=sink_id, type="core.mcp.v1", config={"pat": pat}))
+  sink: MCPSink | ExtensionMCPSink
+  if blocks is not None:
+    sink = ExtensionMCPSink(
+      SinkModel(
+        id=sink_id,
+        type="core.mcp-extension.v1",
+        config={"pat": pat, "extension": name, "blocks": blocks},
+      )
+    )
+  else:
+    sink = MCPSink(SinkModel(id=sink_id, type="core.mcp.v1", config={"pat": pat}))
   ready = asyncio.Event()
 
   @asynccontextmanager

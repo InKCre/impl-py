@@ -49,7 +49,7 @@ async def exercise(mcp):
   guide = await query('help("accounting")')
   assert "def accounting_accounts(" in guide
   assert "def accounting_post(" not in guide and "```python" not in guide
-  assert "accounting_bill_preview" in guide and len(guide) < 7300
+  assert "accounting_bill_preview" in guide and len(guide) < 8100
   chart = {
     item["code"]: item["id"] for item in await query(f"accounting_accounts({args!r})")
   }
@@ -81,7 +81,7 @@ async def exercise(mcp):
   assert (await query(draft, error=True))["line"] == 1
   mcp.grant(write=True)
   guide = await query('help("accounting")')
-  assert "def accounting_bill_post(" in guide and len(guide) < 14500
+  assert "def accounting_bill_post(" in guide and len(guide) < 17100
   assert "def accounting_post(" in guide
   assert "The last expression is the script result." in guide
   source = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
@@ -139,6 +139,13 @@ async def exercise(mcp):
   assert (await query(f"accounting_report({report!r})"))["definition"][
     "kind"
   ] == "balance-sheet"
+  report["period"] = "2026Q4"
+  quarter = await query(f"accounting_report({report!r})")
+  assert (quarter["period"], quarter["start"], quarter["end"]) == (
+    "2026-Q4",
+    "2026-10-01",
+    "2026-12-31",
+  )
   xlsx = f"accounting_export({{**{report!r}, 'format': 'xlsx'}})"
   link = (await query(xlsx))["url"]
   file = await mcp.browser.get(link)
@@ -146,6 +153,7 @@ async def exercise(mcp):
   assert file.headers["content-disposition"].endswith("accounting-report.xlsx")
   workbook = load_workbook(BytesIO(file.content), read_only=True)
   assert "精度说明" in workbook.sheetnames
+  assert workbook["报表"]["B2"].value == "2026-Q4"
   workbook.close()
   csv = (await query(f"accounting_export({{**{report!r}, 'format': 'csv'}})"))["url"]
   assert (await mcp.browser.get(csv)).headers["content-type"].startswith("text/csv")

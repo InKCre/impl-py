@@ -7,7 +7,7 @@ from .errors import (
   UnknownSinkTypeError,
 )
 from .main import SinkManager
-from .mcp import MCPSink
+from .mcp import ExtensionMCPSink, MCPSink
 from .agent_query import AgentQuerySink
 
 __all__ = [
@@ -17,6 +17,7 @@ __all__ = [
   "SinkManager",
   "AgentQuerySink",
   "MCPSink",
+  "ExtensionMCPSink",
   "SinkNotFoundError",
   "SinkStateConflictError",
   "UnknownSinkTypeError",

@@ -256,8 +256,16 @@ async def search_vouchers(  # noqa: PLR0913
   offset: int,
   limit: int,
 ) -> Data:
-  docs = await headers(graph, book, state=state, start=start, end=end)
-  return {"rows": docs[offset : offset + limit], "total": len(docs)}
+  rows, total = await graph.uow.blocks.incoming_json_page(
+    book,
+    edge("book"),
+    resolver("transaction"),
+    filters=(("state", "eq", state), ("date", "gte", start), ("date", "lte", end)),
+    order_by=(("date", "text"), ("series", "text"), ("number", "number")),
+    offset=offset,
+    limit=limit,
+  )
+  return {"rows": [view(row) for row in rows], "total": total}
 
 
 type Entry = tuple[Data, list[Data], list[int]]
