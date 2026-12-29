@@ -101,9 +101,7 @@ async def test_real_maintenance_freshness_and_global_retrieval(
   assert result.matches[0].score > result.matches[1].score > result.matches[2].score
 
   async def propagation(profile=None, **options):
-    strategy = await SemanticPropagation.create(
-      f"find {ALPHA}", similarity=True, profile=profile, use_model=False
-    )
+    strategy = SemanticPropagation(f"find {ALPHA}", profile=profile)
     result = await propagate(
       PropagationOptions.model_validate({"direction": "out", "depth": 1, **options}),
       {alpha_id: 1.0},
@@ -112,7 +110,6 @@ async def test_real_maintenance_freshness_and_global_retrieval(
     return result, strategy
 
   attenuated, strategy = await propagation()
-  assert strategy.deterministic
   assert strategy.similarity_missing == 0
   (item,) = attenuated.items
   assert item.entity == f"block:{beta_id}"

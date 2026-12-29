@@ -22,7 +22,6 @@ from inkcre_core.business.ai import AIManager
 from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.graph_retrieval import (
   GraphNavigationRetrievalManager,
-  SemanticPropagation,
   expand,
   propagate,
 )
@@ -492,30 +491,6 @@ async def program_independent_journey(graph_fixture, models, monkeypatch):
   monkeypatch.setattr(web, "RUNTIME_STATUS", SimpleNamespace(ready=True))
   source, target, _, relation = graph_fixture
 
-  async def configured():
-    return 1
-
-  async def chat(model, messages, tools, tool_choice):
-    payload = json.loads(messages[1].content[0].text)
-    assert payload["candidates"][0]["relation"] == f"relation:{relation}"
-    return AssistantMessage(
-      tool_calls=(
-        ToolCall(
-          id="test-edge",
-          tool=tool_choice.tool,
-          arguments={
-            "weights": [{"relation": f"relation:{relation}", "weight": 0.5}],
-            "stop": False,
-          },
-        ),
-      )
-    )
-
-  monkeypatch.setattr(
-    "inkcre_core.business.graph_retrieval.semantic.configured_decision_model", configured
-  )
-  monkeypatch.setattr(AIManager, "chat", chat)
-
   feature = await retrieve_features(FeatureQuery(query="迁移 回滚", features=("lexical",)))
   assert feature.items[0].entity == f"block:{source}"
   assert feature.items[0].reasons[0].kind == "feature"
@@ -534,16 +509,7 @@ async def program_independent_journey(graph_fixture, models, monkeypatch):
   structural = await propagate(propagation, {source: 1.0})
   assert structural.items[0].entity == f"block:{target}"
   assert structural.items[0].reasons[0].kind == "propagation"
-  strategy = await SemanticPropagation.create(
-    "q", similarity=False, profile=None, use_model=True
-  )
-  result = await propagate(
-    propagation,
-    {source: 1.0},
-    strategy=strategy,
-  )
-  assert result.items[0].entity == f"block:{target}" and result.items[0].score == 0.25
-  assert result.items[0].model_dump()["reasons"][0]["relations"] == (
+  assert structural.items[0].model_dump()["reasons"][0]["relations"] == (
     f"relation:{relation}",
   )
   neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(source)

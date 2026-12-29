@@ -1,0 +1,1 @@
+Python 的 `SemanticPropagation.create` 及其逐节点模型判断、停止和失败回退已撤下。纯结构传导省略策略，向量加权改用 `SemanticPropagation(query, profile=...)`。需要模型时用检索脚本的 `judge` 选取一批候选，显式决定哪些边可继续。输入和失败行为有变化，见[迁移示例](../docs/30-unit-tdd/retrieval-program.md#语义传导和显式判断)。

@@ -114,25 +114,27 @@ saved
 6. 自定义 `conduct(edge)` 在 Monty 中对当前层的边计算 0–1 因子，宿主将
    因子交给同一个按层传导实现。因子为 0 的边仍计入分母。
 
-### 语义策略与决策模型
+### 语义传导和显式判断
 
-基础图检索可开启关系语义相似度。宿主对查询做一次嵌入，使用指定 Profile
-或部署默认 Profile 读取当前 Relation 投影。相似度因子为
-`(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）
-或不可用时使用因子 1，并递增 `similarity_missing`。
+Python 使用 `propagate(options, seeds, strategy=SemanticPropagation(query, profile=profile))`，按关系与查询的语义相似度调整强度。需要比较关系时才嵌入查询。使用指定或默认 Profile 读取当前关系投影，因子为 `(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）或不可用时使用因子 1，每次经过这种边会累加 `similarity_missing`。纯结构传导省略 `strategy`。
 
-部署配置键 `retrieval` 使用 `core.retrieval.v1`，其中 `decision_model`
-是模型 ID 的十进制字符串。对每个有可用边的扩展节点，可以向模型提交查询、
-当前节点 `{entity, label}`，以及按关系 ID 排序的全部可用候选
-`{relation, content, direction, neighbor: {entity, label}}`。模型以工具调用
-返回 `{weights: [{relation, weight}], stop}`。权重允许 0、0.5 或 1，
-未列出的边按 1 处理。模型权重乘到语义因子上，分母按全部可用边计算。
-`stop=true` 停止该节点在本层的传导。无模型、配置读取失败、候选准备失败、
-调用失败或非法输出时，该节点按规则传导。策略记录 `rules`、
-`rules_fallback` 或 `model`，采纳过模型判断时 `deterministic=false`。
-脚本的 `judge` 使用同一部署模型，按输入顺序对每个候选给出指定选项之一。
-每次从 `offset`（默认 0）开始读取 4,000 个字符，按需调整起点。
-模型调用由总时限约束。
+需要模型时，在检索脚本里选择候选再调用 `judge`。部署键 `retrieval` 使用 `core.retrieval.v1`，`decision_model` 为模型 ID 的十进制字符串。一次判断按输入顺序处理这批候选，每项从 `offset`（默认 0）起读至多 4,000 个字符，文字会发送给配置的模型。返回值必须逐项属于给出的选项。没有配置模型、调用失败或输出无效都会使本轮报错。模型调用受总时限约束。
+
+例如，先找迁移记录，再让模型判断第一条记录的引用是否值得追读。没有候选时不会发起模型调用。
+
+```python
+origin = fetch(lexical("迁移").top(1))
+targets = [e.target for item in origin for e in item.edges(via=Relation.content == "cites")]
+verdicts = judge("这份材料是否记录了最终采用的升级方式？", targets, ["是", "否"])
+keep = [t.entity for t, v in zip(targets, verdicts) if v == "是"]
+
+def allow(edge):
+    return 0.5 if edge.target.entity in keep else 0.0
+
+hits(origin).propagate(depth=1, decay=0.5, via=Relation.content == "cites", conduct=allow)
+```
+
+旧版 Python 的 `await SemanticPropagation.create(..., use_model=True)` 会按节点向模型提交标签和出边，可独立决定何时停止。当前版本不再执行这套流程。`judge` 读候选正文，`conduct` 决定边的权重。两者能表达上面的一跳选择，不能重现原先逐节点的停点、自动降级或模型调用顺序。脚本迁移时应明确选择候选和停止条件。向量相似度、特征召回和图导航不需要配置判断模型。
 
 ## 执行生命周期
 
