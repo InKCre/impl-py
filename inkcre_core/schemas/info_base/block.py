@@ -169,4 +169,4 @@ class BlockModel(BlockForm, table=True):
     from inkcre_core.business.info_base.resolver import ResolverManager
 
     resolver = ResolverManager.get(self)
-    return await resolver.get_text()
+    return await resolver.get_text(materialize_missing=False)

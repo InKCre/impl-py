@@ -4,6 +4,8 @@ import datetime
 import inspect
 from unittest.mock import AsyncMock
 
+import pytest
+
 from inkcre_core.business.info_base.resolver import (
   MarkdownResolver,
   ResolverManager,
@@ -39,10 +41,7 @@ async def test_markdown_keeps_source_and_unicode(monkeypatch):
 
 
 async def test_agent_can_discover_and_draft_markdown():
-  import pytest
-  from pydantic import ValidationError
-
-  from inkcre_core.business.agent import AgentManager
+  from inkcre_core.business.agent import AgentManager, ToolExecutionError
   from inkcre_core.business.info_base.resolver.markdown import MarkdownDraftInput
   from inkcre_core.business.organization.tools import (
     DRAFT_GRAPH_TOOL,
@@ -77,7 +76,14 @@ async def test_agent_can_discover_and_draft_markdown():
   assert result["blocks"][0]["content"] == source
   assert result["blocks"][0]["storage"] is None
   assert result["relations"] == []
-  with pytest.raises(ValidationError):
-    draft.input_model.model_validate(
-      {"resolver_type": resolver, "input": {"wrong": source}}
-    )
+  bad = draft.input_model.model_validate(
+    {"resolver_type": resolver, "input": {"wrong": source}}
+  )
+  response = draft.handler(bad)
+  assert inspect.isawaitable(response)
+  with pytest.raises(ToolExecutionError) as error:
+    await response
+  assert error.value.content == {
+    "error": "invalid_resolver_input",
+    "input_schema": MarkdownDraftInput.model_json_schema(),
+  }

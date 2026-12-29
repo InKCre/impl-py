@@ -125,10 +125,12 @@ async def test_publication_grouping_replay_and_historical_body_upgrade(source):
   solved = await ResolverManager.get(first).get_solved_content(materialize_missing=False)
   assert solved.mailing_lists[0].solved_content.list_id == publication.list_id
   assert "Preview noise" not in solved.bodies[0].solved_content
-  archive = await ResolverManager.get(publications[0]).get_solved_content(
-    materialize_missing=False
-  )
-  assert len(archive.emails) == 5
+  listing = publications[0]
+  assert (
+    await ResolverManager.get(listing).get_solved_content()
+  ).list_id == publication.list_id
+  issues = await ResolverManager.invoke_method(listing, "read_issues", {})
+  assert len(issues) == 5
 
 
 @pytest.mark.usefixtures("job_execution")

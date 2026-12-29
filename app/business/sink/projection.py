@@ -101,6 +101,8 @@ def method_read(block_id: int, method: str, arguments: str) -> ResolverMethodCal
   decoded = decode_json(arguments)
   if not isinstance(decoded, dict):
     raise ValueError("Resolver method arguments must be an object")
+  # Resource reads replay a projection, never the action that prepared it.
+  decoded.pop("materialize_missing", None)
   return ResolverMethodCall(block=block_id, method=method, arguments=decoded)
 
 
@@ -171,16 +173,12 @@ def project_value(
         if not isinstance(key, str):
           raise TypeError("Projected mappings must have string keys")
         result[key] = project(child, (*path, key), mime)
-      if (
-        compact_files is not None
-        and isinstance(item, BlockModel)
-        and item.storage is not None
-      ):
+      if isinstance(item, BlockModel) and item.storage is not None:
         attributes = {}
         if (metadata := item.file_metadata) is not None:
           attributes["file_metadata"] = metadata.model_dump(mode="json")
           result.update(attributes)
-        if item.id is not None:
+        if compact_files is not None and item.id is not None:
           compact_files[item.id] = {**block_preview(item), **attributes}
       return result
     if isinstance(item, list | tuple):

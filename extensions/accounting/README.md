@@ -36,7 +36,7 @@
 
 同一组账单操作通过 MCP 函数和 REST 暴露，两条入口共用同一实现。HTTP 客户端使用 [REST API](#rest-api) 中的账单路由完成同一流程；路由把 `book` 放在路径中，请求体不再重复 `book`，其余参数和响应与下列 `accounting_bill_*` 函数一致。
 
-1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
+1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 确认文件名与附件块 ID。尚未保存的附件或加密的 ZIP，先按[补取和解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)取得文件块。
 2. 通过 `accounting_books()` 选人民币账簿。需要新账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。也可用 `inkcre-cli upload` 上传本机账单。使用上传返回的文件块 ID 或已取回的附件块 ID，对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV 和建行全部交易明细 XLS，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
 3. 先导完同一期间的来源。用 `accounting_accounts({"book": book})` 取得科目 ID，将返回的 `unmapped` 字符串作为键传给 `accounting_bill_map({"book": book, "methods": {...}})`。每张银行卡和每个钱包分别映射到对应资产或负债科目。映射在同一账簿内复用，传 `None` 可移除。
 4. 用 `accounting_bill_preview` 查看汇总。它列出各状态、待处理原因、交易对象的笔数和金额，以及推断配对笔数。可按日期、账单行或状态过滤，用 `group_by` 按对方、商品、交易类型或来源汇总。分类规则按顺序取首条匹配，`overrides` 覆盖单笔分类。

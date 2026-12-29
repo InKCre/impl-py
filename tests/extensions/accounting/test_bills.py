@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import os
 import re
 from dataclasses import asdict, replace
@@ -12,6 +13,8 @@ from io import BytesIO
 import pytest
 from pyzipper import WZ_AES, AESZipFile
 
+from app.business.sink.contracts import ResolverMethodCall
+from app.business.sink.projection import resource_info
 from extensions.accounting.bill_formats import BillError, BillRow, parse_statement
 from extensions.accounting.bill_matching import Group, Item, flow, reconcile
 from extensions.accounting.graph import Graph, content, row_id
@@ -227,7 +230,7 @@ async def _upload_alipay():
 
 
 @pytest.mark.database
-async def test_zip_bills_to_posted_vouchers(mail_mcp, caplog):
+async def test_zip_bills_to_posted_vouchers(mail_mcp, caplog, monkeypatch):
   mcp = mail_mcp
   query, action = mcp.query, mcp.action
   password = "fictional-zip-password"  # noqa: S105
@@ -268,12 +271,30 @@ async def test_zip_bills_to_posted_vouchers(mail_mcp, caplog):
   assert attachment.id and ambiguous.id and archive.id and broken.id and bill_attachment.id
   script = f'core_extract_zip({{"file": {attachment.id}}})'
   unfetched = await action(script, error=True)
-  assert (
-    f'read_blocks with {{"blocks": [{attachment.id}], "content": "solved"}}'
-    in unfetched["message"]
+  fetches = []
+
+  async def fetch(part, root):
+    fetches.append(part.block_id)
+    async with graph_uow() as graph:
+      await graph.relations.create(part.block_id, archive.id, "content")
+    return archive
+
+  monkeypatch.setattr(MailMimePartResolver, "_materialize", fetch)
+  payload, _ = json.JSONDecoder().raw_decode(
+    unfetched["message"].split("invoke_resolver_methods with ", 1)[1]
   )
+  # Even a method URI containing an explicit request must only read saved content.
+  call = ResolverMethodCall.model_validate(payload["calls"][0])
+  uri = resource_info(call)[0] + "/text/root"
+  await mcp.client.read_resource(uri)
+  saved = await mcp.client.call_tool("read_blocks", {"blocks": [attachment.id]})
+  assert saved.structured_content["results"][0]["content"]["content"] is None
+  assert not fetches
+  acquired = await mcp.client.call_tool("invoke_resolver_methods", payload)
+  result = acquired.structured_content["results"][0]["result"]
+  assert result["content"]["block"]["id"] == archive.id
+  assert fetches == [attachment.id]
   async with graph_uow() as graph:
-    await graph.relations.create(attachment.id, archive.id, "content")
     await graph.relations.create(bill_attachment.id, alipay, "content")
     await graph.relations.create(ambiguous.id, archive.id, "content")
     await graph.relations.create(ambiguous.id, broken.id, "content")
@@ -286,7 +307,7 @@ async def test_zip_bills_to_posted_vouchers(mail_mcp, caplog):
   attachment_read, file_read = read.structured_content["results"]
   assert attachment_read["content"]["content"]["block"]["id"] == archive.id
   assert file_read["file_metadata"]["filename"] == "示例加密文件.zip"
-  uri = attachment_read["content"]["content"]["solved_content"]["content"]["resource"]
+  uri = file_read["content"]["content"]["resource"]
   resource = await mcp.client.read_resource(uri)
   assert base64.b64decode(resource.contents[0].model_dump()["blob"]) == archive_bytes
 
@@ -483,7 +504,11 @@ async def test_large_attachment_read_keeps_file_metadata(mail_mcp):
   assert child["block"]["file_metadata"]["filename"] == "明细.txt"
   assert child["block"]["file_metadata"]["media_type"] == "text/plain"
   assert body not in read.content[0].model_dump()["text"]
-  resource = await mcp.client.read_resource(child["solved_content"]["resource"])
+  assert "solved_content" not in child
+  opened = await mcp.client.call_tool("read_blocks", {"blocks": [child["block"]["id"]]})
+  resource = await mcp.client.read_resource(
+    opened.structured_content["results"][0]["content"]["resource"]
+  )
   assert resource.contents[0].model_dump()["text"] == body
 
 

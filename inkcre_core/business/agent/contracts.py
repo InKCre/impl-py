@@ -13,7 +13,6 @@ type AgentToolHandler[Input: pydantic.BaseModel] = Callable[
   [Input],
   JSONValue | Awaitable[JSONValue],
 ]
-type AgentToolInputModelFactory[Input: pydantic.BaseModel] = Callable[[], type[Input]]
 
 
 class AgentError(RuntimeError):

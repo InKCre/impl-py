@@ -70,7 +70,7 @@ class RuminationBehaviorResolver(
     neighborhood = await Neighborhood.load(block_id, "rumination")
     block = neighborhood.block
     try:
-      focal_text = await ResolverManager.get(block).get_text()
+      focal_text = await ResolverManager.get(block).get_text(materialize_missing=False)
     except (UnknownResolverError, UnsupportedResolverCapability):
       return None
     except Exception as error:

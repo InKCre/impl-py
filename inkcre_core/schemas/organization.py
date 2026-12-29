@@ -51,15 +51,14 @@ class MediaInterpretationReport(pydantic.BaseModel, extra="forbid", frozen=True)
 
 
 class GetDraftGraphSchemaInput(pydantic.BaseModel, extra="forbid", frozen=True):
-  """Generic schema-discovery input narrowed when an Agent run binds Tools."""
+  """Describe selected draft types or all available types if omitted."""
 
-  resolver_types: tuple[str, ...]
+  resolver_types: tuple[str, ...] = ()
 
 
-class DraftGraphInput(pydantic.BaseModel, extra="forbid"):
-  """Generic draft request; Resolver input is validated by its bound run model."""
+class DraftGraphInput(pydantic.BaseModel, extra="forbid", frozen=True):
+  """Draft against the Resolver that will actually execute the request."""
 
-  _resolver_input: pydantic.BaseModel = pydantic.PrivateAttr()
   resolver_type: str
   input: dict[str, JSONValue] = pydantic.Field(
     description="Arguments matching the selected Resolver's input_schema."

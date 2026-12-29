@@ -75,9 +75,19 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ## 解压 Core 文件块
 
-用 `read_blocks` 的 `solved` 模式读取邮件附件。它会在需要时从邮件源取回附件，并返回关联的文件块 ID。结果中的文字和 JSON 在 64 KiB 的单项预算内直接返回。超预算的正文以普通资源 URI 表示，关联文件的 ID 与可用元数据仍在结果中。二进制内容（含图片）也以 URI 表示，客户端可按需调用 `resources/read`。显式调用 Resolver 方法时保留原有资源链接。
+先打开邮件，用 `mime_parts` 中的文件名、类型和块 ID 确认附件。`read_blocks` 默认读已收入的内容。读取存储在远端的文件仍会访问对应的存储。打开邮件、重读资源 URI 都不会顺带向邮件源补取附件。
 
-在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，先用 `read_blocks` 读取该附件的 `solved` 内容，再用返回的文件块 ID 重试。若发现多个文件，选定其中一个文件块 ID 后再试。
+若附件块的 `content.content` 为空，且你确实要从原邮箱下载并保存附件，用完整 MCP 入口的 `invoke_resolver_methods` 调用以下参数。这里的 `123` 是附件块 ID。仅授权账簿的入口不能读取邮箱。
+
+```json
+{"calls":[{"block":123,"method":"get_solved_content","arguments":{"materialize_missing":true}}]}
+```
+
+`results[0].result.content.block.id` 是文件块 ID。直接处理账单或解压时可以沿用附件块 ID。需要查看文件时，再把文件块 ID 交给 `read_blocks`。无法解析文件格式时，已保存的副本仍在。需要原始字节可用 `content="hydrated"`。
+
+单项文字与 JSON 以 64 KiB 为内联上限。大段文字和二进制内容用资源 URI 表示，可通过 `resources/read` 打开。资源返回当前可读取的内容。即使 URI 中保留了旧调用的参数，也不会再次请求补取。若升级后旧链接指向邮件内嵌的附件内容，请改用文件块 ID 重新获取。
+
+在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，按上一步补取后重试。若发现多个文件，选定其中一个文件块 ID 后再试。
 
 ```json
 {

@@ -4,7 +4,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cached_property
 import inspect
-import json
 from threading import RLock
 from types import MappingProxyType
 import typing
@@ -81,18 +80,6 @@ class ResolverMethodContract[Input: pydantic.BaseModel]:
   def _schema(self) -> dict[str, pydantic.JsonValue]:
     return self.input_model.model_json_schema()
 
-  @cached_property
-  def _call_key(self) -> str:
-    # The Agent offers one call per input shape, regardless of Resolver-specific docs.
-    schema = self.input_schema
-    schema["title"] = self.name
-    properties = schema["properties"]
-    if isinstance(properties, dict):
-      for parameter in properties.values():
-        if isinstance(parameter, dict):
-          parameter.pop("description", None)
-    return json.dumps(schema, sort_keys=True)
-
   @property
   def input_schema(self) -> dict[str, pydantic.JsonValue]:
     return deepcopy(self._schema)
@@ -152,6 +139,13 @@ def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
     raise TypeError("Resolver methods require typed, non-variadic parameters")
   if typing.get_origin(annotation) is Collection:
     annotation = tuple[typing.get_args(annotation)[0], ...]
+  # Published readers may still default to fetching from a Source.
+  if (
+    parameter.name == "materialize_missing"
+    and annotation is bool
+    and type(parameter.default) is bool
+  ):
+    return _MaterializeMissing, False
   return annotation, ... if parameter.default is parameter.empty else parameter.default
 
 
@@ -289,22 +283,6 @@ class ResolverManager:
     return tuple(methods.values()) if methods is not None else ()
 
   @classmethod
-  def get_common_method_contracts(cls) -> tuple[ResolverMethodContract, ...]:
-    """Common Resolver reads, available without per-type discovery."""
-    return tuple(Resolver._methods().values())
-
-  @classmethod
-  def get_common_method_variants(cls) -> tuple[ResolverMethodContract, ...]:
-    """One call per distinct argument list, in base then registration order."""
-    common = Resolver._methods()
-    variants: dict[str, ResolverMethodContract] = {}
-    for owner in (Resolver, *cls.RESOLVER_CLS.values()):
-      for name, method in owner._methods().items():
-        if name in common:
-          variants.setdefault(method.declaration._call_key, method.declaration)
-    return tuple(variants.values())
-
-  @classmethod
   def get_method_contract(cls, resolver: ResolverType, name: str) -> _BoundRead | None:
     methods = cls.method_table(resolver)
     return methods.get(name) if methods is not None else None
@@ -365,7 +343,10 @@ SolvedContentTV = typing.TypeVar("SolvedContentTV")
 RawContentTV = typing.TypeVar("RawContentTV")
 _Refresh = typing.Annotated[bool, pydantic.Field(description="Reread current content.")]
 _MaterializeMissing = typing.Annotated[
-  bool, pydantic.Field(description="Allow creation of missing derived information.")
+  pydantic.StrictBool,
+  pydantic.Field(
+    description="Fetch or create missing content. May save data or incur model costs."
+  ),
 ]
 _UNSET = object()
 
@@ -489,10 +470,11 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     self,
     *,
     refresh: _Refresh = False,
-    materialize_missing: _MaterializeMissing = True,
+    materialize_missing: _MaterializeMissing = False,
   ) -> SolvedContentTV:
     """Read the Resolver's typed interpretation of content."""
-    if refresh or self.__solved_content is _UNSET:
+    # An earlier read may have found only metadata. Honor an explicit acquisition.
+    if refresh or materialize_missing or self.__solved_content is _UNSET:
       with execution_scope(type(self)) as active:
         self.__solved_content = await self._get_solved_content(
           refresh=refresh, materialize_missing=materialize_missing and active
@@ -503,7 +485,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedContentTV:
     del materialize_missing
     return typing.cast(
@@ -560,7 +542,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       pydantic.Field(description="Lexical projection is Block-local and non-recursive."),
     ] = "default",
     refresh: _Refresh = False,
-    materialize_missing: _MaterializeMissing = True,
+    materialize_missing: _MaterializeMissing = False,
   ) -> str | None:
     """Read a text projection; unsupported, absent and empty are distinct."""
     ...
@@ -598,7 +580,7 @@ class JSONResolver[Content: pydantic.BaseModel](
       self.set_solved_content(self.decode_json(raw_content))
 
   async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
+    self, *, refresh: bool = False, materialize_missing: bool = False
   ) -> Content:
     del materialize_missing
     return self.decode_json(await self.get_raw_content(refresh=refresh))
@@ -620,7 +602,7 @@ class DocumentResolver[Content: pydantic.BaseModel, Text: str | None](
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> Text:
     content = await self.get_solved_content(
       refresh=refresh, materialize_missing=materialize_missing

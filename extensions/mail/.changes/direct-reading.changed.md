@@ -1,0 +1,1 @@
+打开一封信只展开本封正文。`parents` 和 `references` 的 `solved_content` 直接返回信头，按 `block.id` 另读前文。已保存的附件通过 `content.block.id` 打开，移除内嵌的 `content.solved_content`。需要补取时对附件块调用 `get_solved_content(materialize_missing=True)`。刊物返回本刊资料，原 `emails` 列表改由 `read_issues()` 提供。请与新版 Core 一起使用。

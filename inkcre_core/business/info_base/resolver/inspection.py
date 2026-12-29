@@ -110,7 +110,7 @@ def inspect_bytes[T](inspect: Callable[[bytes], T]):
   """Adapt a synchronous format inspector to a storage-backed Resolver."""
 
   async def solve(
-    self: Resolver[T, bytes], *, refresh: bool = False, materialize_missing: bool = True
+    self: Resolver[T, bytes], *, refresh: bool = False, materialize_missing: bool = False
   ) -> T:
     content = require_bytes(await self.get_raw_content(refresh=refresh), self.__rsotype__)
     return await asyncio.to_thread(inspect, content)
@@ -123,7 +123,7 @@ def decode_text(decode: Callable[[bytes, str], str]):
     self: Resolver[str, str | bytes],
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     content = await self.get_raw_content(refresh=refresh)
     return content if isinstance(content, str) else decode(content, self.__rsotype__)
@@ -140,7 +140,7 @@ async def lexical_text[T: _LexicalFacts](
   *,
   context: TextProjectionContext = "default",
   refresh: bool = False,
-  materialize_missing: bool = True,
+  materialize_missing: bool = False,
 ) -> str:
   if context == "default":
     raise UnsupportedResolverCapability(self.__rsotype__, "text")

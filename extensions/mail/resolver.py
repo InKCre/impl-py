@@ -53,7 +53,7 @@ from .schema import (
   SolvedBlock,
   SolvedBody,
   SolvedEmail,
-  SolvedMailingList,
+  LinkedBlock,
   SolvedMimePart,
   ComponentRelation,
 )
@@ -72,23 +72,15 @@ class MailMaterializationUnavailable(RuntimeError):
   """No exact live remote occurrence can supply the requested MIME content."""
 
 
-class _MailThread:
-  """Share loaded blocks and completed replies within one top-level read."""
-
-  def __init__(self) -> None:
-    self.blocks: dict[int, BlockModel] = {}
-    self.solved: dict[int, SolvedEmail | None] = {}
+def _email_reference(block: BlockModel) -> SolvedBlock:
+  return SolvedBlock(
+    block=block, solved_content=CanonicalEmail.model_validate_json(block.content)
+  )
 
 
-async def _solve_block(
-  block: BlockModel, *, refresh: bool = False, thread: _MailThread | None = None
-) -> SolvedBlock:
-  resolver = ResolverManager.get(block)
-  if thread is not None and type(resolver) is EmailResolver:
-    resolver._thread = thread
-  solved = await resolver.get_solved_content(
-    refresh=refresh,
-    materialize_missing=False,
+async def _solve_block(block: BlockModel, *, refresh: bool) -> SolvedBlock:
+  solved = await ResolverManager.get(block).get_solved_content(
+    refresh=refresh, materialize_missing=False
   )
   return SolvedBlock(block=block, solved_content=solved)
 
@@ -121,7 +113,7 @@ def reading_bodies[T: _Body | SolvedBody](bodies: typing.Iterable[T]) -> list[T]
 
 
 class NewsletterHTMLResolver(HTMLResolver, rso_type=NEWSLETTER_HTML_RESOLVER):
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True) -> str:
+  async def _get_solved_content(self, *, refresh=False, materialize_missing=False) -> str:
     source = await super()._get_solved_content(
       refresh=refresh, materialize_missing=materialize_missing
     )
@@ -132,7 +124,7 @@ class NewsletterHTMLResolver(HTMLResolver, rso_type=NEWSLETTER_HTML_RESOLVER):
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     if context != "lexical":
       return await super().get_text(
@@ -152,7 +144,7 @@ class NewsletterTextResolver(TextResolver, rso_type=NEWSLETTER_TEXT_RESOLVER):
   draft_description = None
   draft_input_model = None
 
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True) -> str:
+  async def _get_solved_content(self, *, refresh=False, materialize_missing=False) -> str:
     source = await super()._get_solved_content(
       refresh=refresh, materialize_missing=materialize_missing
     )
@@ -160,45 +152,25 @@ class NewsletterTextResolver(TextResolver, rso_type=NEWSLETTER_TEXT_RESOLVER):
 
 
 class MailingListResolver(
-  Resolver[CanonicalMailingList | SolvedMailingList, str], rso_type=MAILING_LIST_RESOLVER
+  DocumentResolver[CanonicalMailingList, str], rso_type=MAILING_LIST_RESOLVER
 ):
-  async def _get_solved_content(self, *, refresh=False, materialize_missing=True):
-    del materialize_missing
-    root = CanonicalMailingList.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
+  def text_from(self, root: CanonicalMailingList) -> str:
+    return "\n".join(
+      value for value in (root.display_name, root.name, root.list_id) if value
     )
+
+  def label_from(self, root: CanonicalMailingList) -> str:
+    return format_label("mailing list", root.display_name or root.name or root.list_id)
+
+  async def read_issues(self) -> tuple[SolvedBlock, ...]:
+    """List saved issue headers across all sources with this List-ID."""
+    root = await self.get_solved_content()
     async with graph_uow(repeatable_read=True) as uow:
       publications = await uow.blocks.find_json_field(
         MAILING_LIST_RESOLVER, "list_id", root.list_id
       )
       issues = await published_emails(uow, publications)
-    emails = tuple(
-      SolvedBlock(
-        block=block, solved_content=CanonicalEmail.model_validate_json(block.content)
-      )
-      for block in issues.values()
-    )
-    return SolvedMailingList(root=root, emails=emails)
-
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    root = CanonicalMailingList.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-    return "\n".join(
-      value for value in (root.display_name, root.name, root.list_id) if value
-    )
-
-  async def get_label(self, *, refresh: bool = False) -> str:
-    root = CanonicalMailingList.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
-    return format_label("mailing list", root.display_name or root.name or root.list_id)
+    return tuple(_email_reference(issue) for issue in issues.values())
 
 
 class _Link(typing.NamedTuple):
@@ -224,34 +196,28 @@ class EmailResolver(
   Resolver[CanonicalEmail | SolvedEmail, str],
   rso_type=EMAIL_RESOLVER,
 ):
-  # Only fresh child resolvers inherit the current read.
-  _thread: _MailThread | None = None
   lexical_parts = {
     **{kind: ({"role": "body"}, 0) for kind in TEXT_BODY_RESOLVERS},
     **{kind: ({"role": "body"}, 1) for kind in HTML_BODY_RESOLVERS},
   }
 
   async def _parts(
-    self, *, refresh: bool, thread: _MailThread | None = None
+    self, *, refresh: bool, bodies_only: bool = False
   ) -> tuple[list[_Body], list[_Link]]:
-    # Only the full thread needs headers, attachments and incoming relations.
-    edges = await self.get_relations(refresh=refresh, include_in=thread is not None)
+    edges = await self.get_relations(refresh=refresh, include_in=not bodies_only)
     links: list[tuple[RelationModel, int, dict[str, object]]] = []
     for edge in edges:
       value = _json(edge.content) or {}
       if value.get("type") == "material reference":
         continue
-      if thread is None and value.get("role") != "body":
+      if bodies_only and value.get("role") != "body":
         continue
       other = (
         edge.to_block_id if edge.from_block_id == self.block_id else edge.from_block_id
       )
       links.append((edge, other, value))
 
-    blocks = thread.blocks if thread is not None else {}
-    if missing := {other for _, other, _ in links} - blocks.keys():
-      for block in await BlockService.get_many(missing):
-        blocks[row_id(block)] = block
+    blocks = await BlockService.get_many_indexed({other for _, other, _ in links})
 
     bodies: list[_Body] = []
     details: list[_Link] = []
@@ -300,19 +266,11 @@ class EmailResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedEmail:
     del materialize_missing
-    thread = self._thread or _MailThread()
-    if self.block_id in thread.solved:
-      previous = thread.solved[self.block_id]
-      if previous is None:
-        raise RecursionError(f"Circular Mail reference to block {self.block_id}")
-      return previous
-    thread.solved[self.block_id] = None
-    thread.blocks[self.block_id] = self._block
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
-    parts, details = await self._parts(refresh=refresh, thread=thread)
+    parts, details = await self._parts(refresh=refresh)
     bodies = [
       SolvedBody(
         block=block,
@@ -344,7 +302,7 @@ class EmailResolver(
           ("parent:", "reference:")
         ):
           links = parents if edge.content.startswith("parent:") else references
-          links.append(await _solve_block(block, refresh=refresh, thread=thread))
+          links.append(_email_reference(block))
       elif edge.content == "publishes" and block.resolver == MAILING_LIST_RESOLVER:
         mailing_lists.append(
           SolvedBlock(
@@ -358,7 +316,7 @@ class EmailResolver(
         )
       elif edge.content == "tags" and block.resolver == MAIL_FLAG_RESOLVER:
         flags.append({"flag": await _solve_block(block, refresh=refresh)})
-    solved = SolvedEmail(
+    return SolvedEmail(
       root=root,
       bodies=tuple(bodies),
       mailing_lists=tuple(mailing_lists),
@@ -369,21 +327,19 @@ class EmailResolver(
       parents=tuple(parents),
       references=tuple(references),
     )
-    thread.solved[self.block_id] = solved
-    return solved
 
   async def get_text(
     self,
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
     if context == "lexical":
       return root.subject or root.message_id or "email"
 
-    bodies, _ = await self._parts(refresh=refresh)
+    bodies, _ = await self._parts(refresh=refresh, bodies_only=True)
     texts = [root.subject]
     for body in reading_bodies(bodies):
       texts.append(
@@ -463,14 +419,14 @@ class MailMimePartResolver(
     return root, child
 
   async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
+    self, *, refresh: bool = False, materialize_missing: bool = False
   ) -> SolvedMimePart:
     root, child = await self._read_part(
       refresh=refresh, materialize_missing=materialize_missing
     )
     return SolvedMimePart(
       root=root,
-      content=await _solve_block(child, refresh=refresh) if child is not None else None,
+      content=LinkedBlock(block=child) if child is not None else None,
     )
 
   async def _materialize(self, root: CanonicalMimePart) -> BlockModel:
@@ -556,7 +512,7 @@ class MailMimePartResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     del context, materialize_missing
     root = CanonicalMimePart.model_validate_json(

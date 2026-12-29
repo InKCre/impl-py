@@ -272,12 +272,12 @@ class VideoResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
     include_transcript_with_subtitle: bool = False,
   ) -> VideoFaithfulText:
     """Read faithful video text.
 
-    With materialization disabled, read only already-materialized text children.
+    Read saved text by default. Enable materialization to extract missing text.
     Refresh with materialization enabled appends changed text and tries ASR even with
     subtitles.
     """
@@ -297,7 +297,7 @@ class VideoResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
     include_transcript_with_subtitle: bool = False,
   ) -> VideoFaithfulTextIndex:
     """Return each persisted faithful text channel's role, Block ID, and char length."""
@@ -455,7 +455,7 @@ class VideoResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     if context == "default":
       raise UnsupportedResolverCapability(self.__rsotype__, "text")

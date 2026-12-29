@@ -89,7 +89,7 @@ async def test_materialization_reuses_and_only_appends_changes(
       ]
     )
     monkeypatch.setattr(AIManager, "ocr", extract)
-    await service.get_text(context="lexical")
+    await service.materialize_lexical_children()
     assert not children(media.id, role)
     extract.reset_mock()
     initial = "Line A\nLine B"
@@ -104,12 +104,14 @@ async def test_materialization_reuses_and_only_appends_changes(
     monkeypatch.setattr(AIManager, "transcribe", extract)
 
   await service.get_text(context="lexical")
-  await service.get_text(context="lexical")
+  extract.assert_not_awaited()
+  await service.materialize_lexical_children()
+  await service.materialize_lexical_children()
   extract.assert_awaited_once()
   model, part = extract.await_args_list[0].args
   assert (model, part.mime_type) == (1, mime)
-  await service.get_text(context="lexical", refresh=True)
-  await service.get_text(context="lexical", refresh=True)
+  await service.materialize_lexical_children(refresh=True)
+  await service.materialize_lexical_children(refresh=True)
   assert [c.content for c in children(media.id, role)] == [initial, "Updated"]
 
 

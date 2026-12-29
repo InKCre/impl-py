@@ -5,6 +5,8 @@ import typing
 
 import pydantic
 
+from app.schemas.info_base import BlockModel
+
 
 MailProtocol = typing.Literal["imap"]
 
@@ -248,12 +250,11 @@ class EmbeddedReferenceRelation(pydantic.BaseModel, extra="forbid"):
   reference: str
 
 
-class SolvedBlock(pydantic.BaseModel):
-  """One related Block and its direct semantic resolution."""
+class LinkedBlock(pydantic.BaseModel):
+  block: BlockModel
 
-  model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
-  block: typing.Any
+class SolvedBlock(LinkedBlock):
   solved_content: typing.Any
 
 
@@ -261,16 +262,11 @@ class SolvedBody(SolvedBlock):
   relation: ComponentRelation
 
 
-class SolvedMailingList(pydantic.BaseModel):
-  root: CanonicalMailingList
-  emails: tuple[SolvedBlock, ...] = ()
-
-
 class SolvedMimePart(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
   root: CanonicalMimePart
-  content: SolvedBlock | None = None
+  content: LinkedBlock | None = None
 
 
 class SolvedEmail(pydantic.BaseModel):

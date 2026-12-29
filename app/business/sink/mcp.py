@@ -270,9 +270,9 @@ def _graph_preview(
   }
 
 
-def _read_annotations(*, may_materialize: bool = False) -> ToolAnnotations:
+def _read_annotations() -> ToolAnnotations:
   return ToolAnnotations(
-    read_only_hint=not may_materialize,
+    read_only_hint=True,
     destructive_hint=False,
     open_world_hint=False,
   )
@@ -285,7 +285,7 @@ async def _selected(read: Read, selector: str) -> object:
   if isinstance(read, BlockRead):
     value = await read_content(block, read.mode)
   else:
-    # Resource URIs only replay local reads. They never initiate external access.
+    # Storage can be remote. Source acquisition is a separate request.
     value = await ResolverManager.invoke_method(block, read.method, read.arguments)
   return select_value(value, decode_selector(selector))
 
@@ -754,14 +754,14 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     return server
 
   def _register_tools(self, server: _SinkMCPServer) -> None:
-    retrieval = ToolAnnotations(
+    open_world_read = ToolAnnotations(
       read_only_hint=True, destructive_hint=False, open_world_hint=True
     )
     server.add_model_tool(
       "query",
       QueryArguments,
       lambda request, _: _query_entities(request),
-      annotations=retrieval,
+      annotations=open_world_read,
       invalid=lambda error: _tool_error("invalid_arguments", str(error)),
       description=(
         "Search lexical or semantic features with RRF scores and reasons. "
@@ -783,11 +783,10 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       "run_retrieval_program",
       RetrievalProgramRequest,
       lambda request, _: _run_program(request),
-      annotations=retrieval,
+      annotations=open_world_read,
       invalid=_invalid_program,
     )
     annotations = _read_annotations()
-    materializing_annotations = _read_annotations(may_materialize=True)
     self._register_management_tools(server)
 
     @server.tool(
@@ -854,9 +853,10 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       description=(
         "Read Blocks at one content layer: raw persisted content, hydrated actual "
         "content, or Resolver-solved use-facing content. File bytes are referenced by "
-        "URI for explicit resources/read; solved reads can fetch missing attachments."
+        "URI for explicit resources/read. To fetch missing mail attachments, use "
+        "invoke_resolver_methods with get_solved_content and materialize_missing=true."
       ),
-      annotations=materializing_annotations,
+      annotations=open_world_read,
     )
     async def read_blocks(
       blocks: tuple[int, ...],
@@ -882,7 +882,6 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           result["file_metadata"] = metadata.model_dump(mode="json")
         return result
 
-      # A solved read can materialize an attachment. Read each saved row only once.
       values = await asyncio.gather(*(read(key, block) for key, block in rows.items()))
       by_id = dict(zip(rows, values, strict=True))
       missing = _error("not_found", "Block does not exist")
@@ -1053,7 +1052,8 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     @server.tool(
       name="invoke_resolver_methods",
       description=(
-        "Invoke typed Resolver reads for Blocks. Discovered external methods "
+        "Invoke typed Resolver methods. Setting materialize_missing=true may "
+        "fetch and save content or charge for model use. Discovered external methods "
         "contact the selected Source and return inline results in batches of up to "
         "four calls."
       ),

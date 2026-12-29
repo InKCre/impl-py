@@ -79,12 +79,10 @@ async def test_replay_retains_unchanged_edges_and_header_order():
     ("to", None),
     ("cc", None),
   ]
-  assert (
-    tuple(r.solved_content.root.message_id for r in solved.references) == edited.references
-  )
+  assert tuple(r.solved_content.message_id for r in solved.references) == edited.references
 
 
-async def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles():
+async def test_reply_links_follow_header_order_without_expanding_a_thread():
   def email(name: str) -> BlockForm:
     return BlockForm(
       resolver=EMAIL_RESOLVER, content=CanonicalEmail(message_id=name).model_dump_json()
@@ -102,17 +100,14 @@ async def test_reply_graph_refreshes_shared_ancestors_and_rejects_cycles():
   async def ancestor_id(*, refresh: bool) -> str:
     solved = await reader.get_solved_content(refresh=refresh)
     assert isinstance(solved, SolvedEmail)
-    ancestor = solved.parents[0].solved_content.parents[0].solved_content
-    assert ancestor.root.message_id == solved.references[0].solved_content.root.message_id
-    return ancestor.root.message_id
+    assert solved.parents[0].block.id == parent.id
+    return solved.references[0].solved_content.message_id
 
   assert await ancestor_id(refresh=False) == "first"
   with TestSession.begin() as db:
     db.get_one(BlockModel, root.id).content = email("edited").content
+    seed_relation(root.id, reply.id, "parent:0", db)
   assert await ancestor_id(refresh=True) == "edited"
-  seed_relation(root.id, reply.id, "parent:0")
-  with pytest.raises(RecursionError, match="Circular Mail reference"):
-    await reader.get_solved_content(refresh=True)
 
 
 async def test_ambiguous_references_keep_their_own_anchors_on_replay():

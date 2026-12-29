@@ -11,6 +11,7 @@ from extensions.mail.reconcile import MIME_PART_RESOLVER
 from extensions.mail.resolver import MailMimePartResolver
 from inkcre_core.business.info_base.resolver import (
   ResolverContentError,
+  ResolverManager,
   register_core_resolvers,
 )
 from inkcre_core.business.info_base.storage import StorageManager, WritableStorage
@@ -51,5 +52,7 @@ async def test_materialization_during_drain_serves_only_saved_blocks(
     assert response.status_code == 200
     assert response.json()["id"] == child.id
 
+  part = await MailMimePartResolver(root).get_solved_content()
+  assert part.content and part.content.block.id == child.id
   with pytest.raises(ResolverContentError, match="invalid image"):
-    await MailMimePartResolver(root).get_solved_content(materialize_missing=False)
+    await ResolverManager.get(part.content.block).get_solved_content()

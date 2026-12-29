@@ -369,9 +369,13 @@ async def test_mail_collection_backfill_and_materialization(
   )
   existing = await ResolverManager.get(inline).get_solved_content()
   assert isinstance(existing, SolvedMimePart) and existing.content is not None
+  part = ResolverManager.get(attachment)
+  assert isinstance(part, MailMimePartResolver)
+  assert (await part.get_solved_content()).content is None
   with pytest.raises(MailMaterializationUnavailable):
-    await ResolverManager.get(attachment).get_solved_content()
+    await part.get_solved_content(materialize_missing=True)
   _set_source_config(source.id, configured)
+  assert (await part.get_solved_content(materialize_missing=True)).content is not None
 
   checkpoint_before = MailSourceState.model_validate(_source(source.id).state)
   backfill = await run_source_job(

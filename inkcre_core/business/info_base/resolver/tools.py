@@ -1,9 +1,6 @@
-from functools import lru_cache
 import typing
 
 import pydantic
-from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema
 
 from inkcre_core.business.agent import AgentManager
 from inkcre_core.business.agent.projection import project_json
@@ -14,7 +11,7 @@ from inkcre_core.schemas.info_base.block import BlockID, BlockModel, ResolverTyp
 from inkcre_core.libs.obsrv.telemetry import emit_event
 
 from .contracts import ResolverMethodInputError, read_failure_message
-from .main import ResolverManager, ResolverMethodContract
+from .main import ResolverManager
 
 
 RESOLVER_TOOL = "resolver"
@@ -51,83 +48,6 @@ class ResolverMetaToolInput(
   ]
 ):
   pass
-
-
-def _resolver_input_model() -> type[ResolverMetaToolInput]:
-  return _bound_input(ResolverManager.get_common_method_variants())
-
-
-@lru_cache(maxsize=1)
-def _bound_input(
-  methods: tuple[ResolverMethodContract, ...],
-) -> type[ResolverMetaToolInput]:
-  common = ResolverManager.get_common_method_contracts()
-  variants = [
-    pydantic.create_model(
-      f"{contract.name}_Call_{index}",
-      __config__=pydantic.ConfigDict(extra="forbid"),
-      block_id=(int, ...),
-      method=(
-        typing.cast(typing.Any, typing.Literal)[contract.name],
-        pydantic.Field(description=contract.description),
-      ),
-      arguments=(
-        contract.input_model,
-        ...
-        if any(field.is_required() for field in contract.input_model.model_fields.values())
-        else pydantic.Field(default_factory=contract.input_model),
-      ),
-    )
-    for index, contract in enumerate(methods)
-  ]
-
-  variants.append(
-    pydantic.create_model(
-      "ExtraMethodCall",
-      __base__=ResolverMethodCall,
-      method=(
-        str,
-        pydantic.Field(
-          json_schema_extra={"not": {"enum": [method.name for method in common]}}
-        ),
-      ),
-    )
-  )
-  call_type = typing.cast(typing.Any, typing.Union)[tuple(variants)]
-  invoke = pydantic.create_model(
-    "BoundResolverInvokeInput",
-    __base__=ResolverInvokeInput,
-    calls=(
-      tuple[call_type, ...],
-      pydantic.Field(min_length=1, max_length=SEARCH_PAGE_SIZE),
-    ),
-  )
-  provider_envelope = pydantic.create_model(
-    "ResolverEnvelope",
-    __base__=ResolverDescribeInput,
-    action=(typing.Literal["describe", "invoke"], ...),
-    calls=(tuple[call_type, ...], pydantic.Field(default=(), max_length=SEARCH_PAGE_SIZE)),
-  )
-  method_contract = pydantic.RootModel[
-    typing.Annotated[ResolverDescribeInput | invoke, pydantic.Field(discriminator="action")]
-  ]
-
-  class BoundResolverInput(ResolverMetaToolInput):
-    @classmethod
-    def __get_pydantic_json_schema__(
-      cls, core_schema: CoreSchema, handler: pydantic.GetJsonSchemaHandler
-    ) -> JsonSchemaValue:
-      # One generator owns the references shared by the union and provider properties.
-      def schema(model: type[pydantic.BaseModel]) -> JsonSchemaValue:
-        return handler.resolve_ref_schema(handler(model.__pydantic_core_schema__))
-
-      return {
-        **schema(method_contract),
-        "type": "object",
-        "properties": schema(provider_envelope)["properties"],
-      }
-
-  return BoundResolverInput
 
 
 async def _invoke(
@@ -175,9 +95,13 @@ async def _invoke(
 
 @AgentManager.tool(
   RESOLVER_TOOL,
-  cache_by_input_model=True,
-  input_model_factory=_resolver_input_model,
-  description="Describe or invoke public typed read methods on exact Block Resolvers.",
+  description=(
+    "Read exact Blocks. For invoke, supply calls with block_id, method and "
+    "optional arguments. Common methods include get_label, get_text, "
+    "get_solved_content and get_relations. Use describe with block_ids or "
+    "resolver_types for supported arguments. Setting materialize_missing=true "
+    "can save content or charge for model use."
+  ),
 )
 async def resolver(input: ResolverMetaToolInput) -> JSONValue:
   request = input.root

@@ -86,7 +86,7 @@ Agent 将频道正文与图标签当作来源数据处理，保留时间戳、�
 内嵌字幕落库为裸 `subtitle` 边。历史 `subtitle:external:v1:<json>` 关系继续保留提供方、匹配方式（`moviehash` 或 `title_query`）、外部文件 ID 及其他匹配依据。
 仅已确认字幕（裸 `subtitle` 或 `subtitle:linked:v1:`）默认跳过音频分段转写；外部匹配字幕可复用但不会压制已配置的音频转写，也可通过 `include_transcript_with_subtitle` 或 `refresh=True` 显式请求转写。
 音频分段转写与关键帧 OCR 独立执行：全部单元成功时以裸 `transcript` / `text` 边连接 `core.text.v1` 子块；若部分单元失败但已有非空文本，则以 `transcript:partial:v1:<json>` / `text:partial:v1:<json>` 落库，记录 `completed_units`、`failed_units` 与 `total_units`。
-读取时完整通道优先于部分通道，已确认字幕优先于外部匹配字幕。常规物化遇到仅有部分结果的通道会重试补全（成功则升级为完整边，结果相同则去重，重试为空则保留既有部分结果）；`materialize_missing=False` 仅读取已物化子块并如实返回 `complete=false` 及覆盖统计。刷新会追加有变化的非空文本。
+读取时完整通道优先于部分通道，已确认字幕优先于外部匹配字幕。常规物化遇到仅有部分结果的通道会重试补全（成功则升级为完整边，结果相同则去重，重试为空则保留既有部分结果）；普通读取只看已保存的通道，部分结果返回 `complete=false` 及覆盖统计。显式传入 `materialize_missing=true` 才会补齐缺失通道，可能产生模型费用。仅传 `refresh=true` 是重读。主动重新提取时才追加有变化的非空文本。
 单个频道不可用时继续处理其他频道。媒体解析、提供方调用和 Agent Turn 在图事务外执行。
 
 `get_faithful_text_channels` 返回每个频道的角色、持久化 Block ID、总字符数、来源（`confirmed`、`linked_subtitle`、`external_lookup`、`asr`、`ocr`）、完整性标记（`complete`）及可选覆盖统计（`coverage`）与出处元数据（`provenance`），不在首轮消息内联大段预览。

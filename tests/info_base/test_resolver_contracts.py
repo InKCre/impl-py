@@ -90,7 +90,7 @@ def test_faithful_text_is_projected_with_typed_options():
   }
   assert contracts["get_faithful_text"].input_model().model_dump() == {
     "refresh": False,
-    "materialize_missing": True,
+    "materialize_missing": False,
     "include_transcript_with_subtitle": False,
   }
   assert "get_faithful_text_channels" in contracts

@@ -523,7 +523,7 @@ class SemanticRetrievalManager:
         resolver = ResolverManager.get(entity)
         if not resolver.vector_index:
           raise ProjectionUnavailable("vector_index_disabled")
-        text = await resolver.get_text()
+        text = await resolver.get_text(materialize_missing=False)
       else:
         text = await RelationService.get_text(
           entity,

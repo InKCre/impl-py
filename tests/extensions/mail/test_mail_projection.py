@@ -25,7 +25,7 @@ async def test_email_lexical_reads_only_its_own_content(monkeypatch, content, ex
     pytest.fail("Email lexical maintenance traversed a graph neighbor")
 
   monkeypatch.setattr(EmailResolver, "get_relations", unexpected_read)
-  monkeypatch.setattr(BlockService, "get_many", unexpected_read)
+  monkeypatch.setattr(BlockService, "get_many_indexed", unexpected_read)
   block = BlockModel(id=101, resolver=EMAIL_RESOLVER, content=content)
   projection = await LexicalRetrievalManager._project(block, materialize_missing=False)
   assert projection.text == expected
@@ -57,8 +57,8 @@ async def test_email_text_reads_only_the_chosen_body(monkeypatch):
       content='{"role":"body","part_id":"1.2","alternative_groups":["1"]}',
     ),
   )
-  fetch = AsyncMock(return_value=(html, plain))
-  monkeypatch.setattr(BlockService, "get_many", fetch)
+  fetch = AsyncMock(return_value={2: plain, 3: html})
+  monkeypatch.setattr(BlockService, "get_many_indexed", fetch)
   reader = EmailResolver(email, edges)
   assert (await reader.get_text()).strip() == "Report\n\nSelected"
   (read,) = fetch.await_args_list

@@ -90,7 +90,7 @@ class FeedItemResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedFeedItem:
     root = CanonicalFeedItem.model_validate_json(
       await self.get_raw_content(refresh=refresh)
@@ -147,7 +147,7 @@ class FeedItemResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str | None:
     full_text = None
     if context == "lexical":
@@ -198,7 +198,7 @@ class EnclosureResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedEnclosure:
     del materialize_missing
     root = await self._metadata(refresh)
@@ -224,7 +224,7 @@ class EnclosureResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str | None:
     del context, materialize_missing
     root = await self._metadata(refresh)

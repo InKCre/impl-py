@@ -258,8 +258,7 @@ async def test_archive_graph_and_repeat_import():
       materialized = await MailMimePartResolver(part.block).get_solved_content()
       assert materialized.content is not None
       child = materialized.content.block
-      storage = await StorageManager.get_storage_async(child.storage)
-      content.append(await storage.get_raw_content(child.content))
+      content.append(await child.get_hydrated_content())
     assert set(content) == {_image(), b"attachment\x00\xff"}
     assert await EmailResolver(root).get_text(context="lexical") == "邮件归档"
     reading_text = await EmailResolver(root).get_text()
