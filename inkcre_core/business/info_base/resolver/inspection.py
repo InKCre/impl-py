@@ -14,7 +14,7 @@ from .contracts import (
   TextProjectionContext,
   UnsupportedResolverCapability,
 )
-from .main import Resolver
+from .main import MEDIA_MODALITIES, Resolver
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,9 +145,30 @@ async def lexical_text[T: _LexicalFacts](
   if context == "default":
     raise UnsupportedResolverCapability(self.__rsotype__, "text")
   solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-  if materialize_missing and self.materializes_lexical_children:
-    await self.materialize_lexical_children(refresh=refresh)
   return solved.lexical_text()
+
+
+async def file_text[T](
+  self: Resolver[T, bytes],
+  *,
+  context: TextProjectionContext = "default",
+  refresh: bool = False,
+  materialize_missing: bool = False,
+) -> str:
+  """Read saved file facts. Use get_faithful_text on media to request extraction."""
+  if context == "default":
+    raise UnsupportedResolverCapability(self.__rsotype__, "text")
+  if materialize_missing and self.materializes_lexical_children:
+    raise UnsupportedResolverCapability(
+      self.__rsotype__, "extraction via get_text. Use get_faithful_text"
+    )
+  kind = MEDIA_MODALITIES.get(self.__rsotype__, "file")
+  metadata = self._block.file_metadata
+  if metadata is None:
+    return kind
+  return format_lexical_facts(
+    kind, (("media type", metadata.media_type), ("bytes", metadata.size))
+  )
 
 
 # A module-level implementation does not inherit the method description for discovery.

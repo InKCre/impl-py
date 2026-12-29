@@ -376,7 +376,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False
-  # Lexical text is independent of whether this read creates child blocks.
+  # Preserve the legacy Peer marker for separately extracted text.
   materializes_lexical_children: typing.ClassVar[bool] = False
   # Internal operations stay local even when every parameter has a JSON schema.
   local_methods: typing.ClassVar[frozenset[str]] = frozenset({"get_existing_async"})
@@ -528,10 +528,6 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     elif refresh:
       self.__relations = None
     return relations
-
-  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    """Older extensions implement extraction as a side effect of lexical text."""
-    await self.get_text(context="lexical", materialize_missing=True, refresh=refresh)
 
   @abc.abstractmethod
   async def get_text(

@@ -15,10 +15,10 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   inspect_bytes,
-  lexical_text,
+  file_text,
 )
 from .main import Resolver
-from .materialization import materialize_media_text
+from .materialization import read_media_text
 
 
 IMAGE_RESOLVER_CONFIG_KEY = "core.resolver.image"
@@ -47,15 +47,6 @@ class ImageSolvedContent(ByteContentFacts):
       return None
     return ImageContentPart(
       data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
-    )
-
-  def lexical_text(self) -> str:
-    return self.lexical_facts(
-      "image",
-      ("format", self.format),
-      ("width", self.width),
-      ("height", self.height),
-      ("frames", self.frame_count),
     )
 
 
@@ -102,11 +93,16 @@ class ImageResolver(
     )
 
   _get_solved_content = inspect_bytes(_inspect_image)
-  get_text = lexical_text
+  get_text = file_text
 
-  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    if config := await _CONFIG.get():
-      await materialize_media_text(self, "text", config.text_model, refresh=refresh)
+  async def get_faithful_text(
+    self, *, refresh: bool = False, materialize_missing: bool = False
+  ) -> str | None:
+    """Read saved image text. With materialize_missing=true, extract and save it."""
+    config = await _CONFIG.get() if materialize_missing else None
+    return await read_media_text(
+      self, "text", config.text_model if config else None, refresh=refresh
+    )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

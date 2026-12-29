@@ -1052,8 +1052,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     @server.tool(
       name="invoke_resolver_methods",
       description=(
-        "Invoke typed Resolver methods. Setting materialize_missing=true may "
-        "fetch and save content or charge for model use. Discovered external methods "
+        "Invoke typed Resolver methods. Use get_faithful_text for saved media text. "
+        "Setting materialize_missing=true may fetch and save content or charge for "
+        "model use. Discovered external methods "
         "contact the selected Source and return inline results in batches of up to "
         "four calls."
       ),
@@ -1138,8 +1139,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="submit_lexical_maintenance",
       description=(
         "Submit one bounded lexical index Job. Maintain processes missing or stale "
-        "records; rebuild also refreshes existing records and can require external "
-        "content reads. Pass continue_from_job to resume a finished batch of the same "
+        "records. Rebuild also refreshes existing records. Both may read external "
+        "documents. Request media extraction separately with get_faithful_text. "
+        "Pass continue_from_job to resume a finished batch of the same "
         "operation. Submission creates a pending Job. Inspect its lifecycle, report "
         "and diagnostics with system_resources collection=jobs and the returned ID."
       ),

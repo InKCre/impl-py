@@ -1268,15 +1268,6 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       {key for _, targets in levels for key in targets},
     )
 
-  async def missing_targets(self, source: BlockID, contents: set[str]) -> set[str]:
-    """A relation with a null target does not supply content."""
-    links = sqlmodel.select(RelationModel.content).where(
-      FROM_BLOCK == source,
-      TO_BLOCK.is_not(None),
-      in_text(RELATION_CONTENT, contents),
-    )
-    return contents.difference(await self._session.scalars(links))
-
   async def delete_outgoing_prefix(
     self, from_block_id: BlockID, to_block_id: BlockID, prefix: str
   ) -> None:

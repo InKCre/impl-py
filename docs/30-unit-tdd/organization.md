@@ -48,6 +48,18 @@ Agent 只有在分配了 `linked_materials` 后才能通过此工具选取材料
 
 已有综合行为可以先用摘要筛选材料，再回读原文。判断应说明哪些来自原文、哪些属于推断、什么证据会改变判断。沿 `synthesis` 入边回到实际使用的材料。同一份原文及其摘要不能作为两份独立依据。自动衔接取决于集合规则。多来源综合仍通过自身入口运行。参见[命令示例](../../extensions/mail/docs/user/README.md#从一期刊物补采推荐原文)。
 
+## 按需提取媒体文字
+
+在 MCP 中调用 `invoke_resolver_methods`，将示例里的 `42` 换成图片、音频或视频原件的块 ID。第一次读取可省略 `arguments`，只取已有结果。下面的参数允许补齐缺少的文字，会读取原件或关联字幕，可能产生模型费用并保存新文字。
+
+```json
+{"calls":[{"block":42,"method":"get_faithful_text","arguments":{"materialize_missing":true}}]}
+```
+
+图片取最新的 `text`，音频取最新的 `transcript`，没有结果时返回 `null`。需要识别时分别配置 `core.resolver.image` 的 `text_model`、`core.resolver.audio` 的 `transcript_model`。视频返回分频道文字，可先用 `get_faithful_text_channels` 核对来源、完整性和块 ID。提取内嵌字幕也需要明确请求。只传 `refresh=true` 会重读，与 `materialize_missing=true` 一起传才会重新提取。结果有变化时保留旧的文字块。
+
+新文字块随下一次[词法维护](resolver-boundaries.md#维护索引时能做什么)进入索引。若需要模型解释内容，另行安排下述媒体解读任务。
+
 ## 媒体解读
 
 `core.organization.behavior.media-interpretation.v1` 处理 `core.image.v1`、`core.audio.v1` 和 `core.video.v1`。
@@ -103,4 +115,4 @@ Agent 将频道正文与图标签当作来源数据处理，保留时间戳、�
 `get_faithful_text_channels` 返回每个频道的角色、持久化 Block ID、总字符数、来源（`confirmed`、`linked_subtitle`、`external_lookup`、`asr`、`ocr`）、完整性标记（`complete`）及可选覆盖统计（`coverage`）与出处元数据（`provenance`），不在首轮消息内联大段预览。
 Agent 通过 `resolver` 工具调用各频道 Block ID 的 `get_text` 读取正文；单次工具输出超过运行时阈值（默认 8,000 字符 / 200 行）时会被确定性截断，完整结果保留在本次任务的快照中，
 Agent 可按返回的 `output_id` 与 `next_offset` 调用 `read_tool_output` 翻页续读，直到 `has_more` 为 `false`。
-视频本块以媒体事实参与词法检索，忠实文本和解读子块分别独立索引。
+视频本块只用已保存的文件信息参与词法检索，提取的文字和解读子块各自独立索引。

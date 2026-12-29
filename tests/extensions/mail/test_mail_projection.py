@@ -27,7 +27,7 @@ async def test_email_lexical_reads_only_its_own_content(monkeypatch, content, ex
   monkeypatch.setattr(EmailResolver, "get_relations", unexpected_read)
   monkeypatch.setattr(BlockService, "get_many_indexed", unexpected_read)
   block = BlockModel(id=101, resolver=EMAIL_RESOLVER, content=content)
-  projection = await LexicalRetrievalManager._project(block, materialize_missing=False)
+  projection = await LexicalRetrievalManager._project(block)
   assert projection.text == expected
   assert (
     await EmailResolver(block).get_text(

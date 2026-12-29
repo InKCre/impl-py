@@ -54,7 +54,7 @@ class LexicalAutoMaintainJobHandler(JobHandler[LexicalMaintenanceJobParameters])
   @classmethod
   async def handle(cls, job: JobModel, parameters: LexicalMaintenanceJobParameters) -> None:
     report = await LexicalRetrievalManager.maintain(
-      parameters.options, materialize_missing=False
+      parameters.options, projection_timeout=5
     )
     job.state = report.model_dump(mode="json")
 

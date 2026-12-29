@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
-import sqlalchemy
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
@@ -28,7 +27,6 @@ from inkcre_core.business.info_base.resolver.image import (
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import (
   PostgreSQLBinaryStorage,
-  StorageManager,
 )
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager as Lexical
@@ -77,7 +75,10 @@ async def test_materialization_reuses_and_only_appends_changes(
   image, audio = media_pair
   media = image if role == "text" else audio
   assert media.id is not None
-  service = ResolverManager.get(media)
+
+  async def read(**args):
+    return await ResolverManager.invoke_method(media, "get_faithful_text", args)
+
   if role == "text":
     await DeploymentConfigService.replace(
       IMAGE_RESOLVER_CONFIG_KEY, IMAGE_RESOLVER_CONFIG_SCHEMA, {"text_model": 1}
@@ -89,7 +90,7 @@ async def test_materialization_reuses_and_only_appends_changes(
       ]
     )
     monkeypatch.setattr(AIManager, "ocr", extract)
-    await service.materialize_lexical_children()
+    assert await read(materialize_missing=True) is None
     assert not children(media.id, role)
     extract.reset_mock()
     initial = "Line A\nLine B"
@@ -103,15 +104,16 @@ async def test_materialization_reuses_and_only_appends_changes(
     extract = AsyncMock(side_effect=[speech, speech, TranscriptionResult(text="Updated")])
     monkeypatch.setattr(AIManager, "transcribe", extract)
 
-  await service.get_text(context="lexical")
+  assert await read(refresh=True) is None
   extract.assert_not_awaited()
-  await service.materialize_lexical_children()
-  await service.materialize_lexical_children()
+  assert await read(materialize_missing=True) == initial
+  assert await read(materialize_missing=True) == initial
   extract.assert_awaited_once()
   model, part = extract.await_args_list[0].args
   assert (model, part.mime_type) == (1, mime)
-  await service.materialize_lexical_children(refresh=True)
-  await service.materialize_lexical_children(refresh=True)
+  assert await read(materialize_missing=True, refresh=True) == initial
+  assert await read(materialize_missing=True, refresh=True) == "Updated"
+  assert await read() == "Updated"
   assert [c.content for c in children(media.id, role)] == [initial, "Updated"]
 
 
@@ -203,14 +205,24 @@ async def test_media_textualization_interpretation_and_lexical_recall(
     AssistantMessage(content="complete"),
   )
 
-  # Automatic indexing must not consume permission for paid extraction.
-  assert (await Lexical.maintain(materialize_missing=False)).indexed == 2
-  assert not await Lexical.has_missing_or_stale_projection()
+  # Indexing saved file facts must work even if the originals are offline.
+  with patch.object(
+    PostgreSQLBinaryStorage, "read_content", side_effect=AssertionError
+  ) as read:
+    assert (await Lexical.maintain()).indexed == 2
+    assert not await Lexical.has_missing_or_stale_projection()
+    assert (await Lexical.maintain()).indexed == 0
+    assert (await Lexical.rebuild()).indexed == 2
+    read.assert_not_called()
   assert not ocr.await_count and not speech.await_count
-  limited = await Lexical.maintain(LexicalMaintenanceOptions(max_records=1))
-  assert limited.next_after_block == image.id
+  await ResolverManager.invoke_method(
+    image, "get_faithful_text", {"materialize_missing": True}
+  )
   assert ocr.await_count == 1 and not speech.await_count
   assert not children(audio.id, "transcript")
+  await ResolverManager.invoke_method(
+    audio, "get_faithful_text", {"materialize_missing": True}
+  )
   for operation in (Lexical.maintain, Lexical.rebuild):
     report = await operation(LexicalMaintenanceOptions(max_records=30, scan_page_size=3))
     assert report.failed == report.unavailable == 0
@@ -411,109 +423,16 @@ async def test_extraction_without_models_indexes_embedded_subtitles(
   video = await store_media(
     "core.video.v1", (semantic_content_assets / "video-subtitled.mkv").read_bytes()
   )
-  report = await Lexical.maintain(materialize_missing=False)
-  assert report.indexed == 3
-  await Lexical.maintain()
+  assert (await Lexical.maintain()).indexed == 3
   assert video.id
+  assert not children(video.id, "subtitle")
+  await ResolverManager.invoke_method(
+    video, "get_faithful_text", {"materialize_missing": True}
+  )
+  assert (await Lexical.maintain()).indexed == 1
   (subtitle,) = children(video.id, "subtitle")
   result = await Lexical.retrieve_local("Flight software integration rehearsal")
   assert result.matches[0].block.id == subtitle.id
-
-
-async def test_slow_extraction_does_not_hold_back_other_pages_or_repeat_empty_results(
-  monkeypatch, image_for_extraction
-):
-  image = image_for_extraction
-
-  async with graph_uow() as uow:
-    text = await uow.blocks.create(
-      BlockForm(resolver="core.text.v1", content="already readable")
-    )
-  started = asyncio.Event()
-  release = asyncio.Event()
-  calls = 0
-
-  async def slow_ocr(_cls, *args, **kwargs):
-    nonlocal calls
-    calls += 1
-    started.set()
-    await release.wait()
-    return OCRResult(text=" ")
-
-  monkeypatch.setattr(AIManager, "ocr", classmethod(slow_ocr))
-  maintenance = asyncio.create_task(
-    Lexical.maintain(LexicalMaintenanceOptions(scan_page_size=1))
-  )
-  try:
-    async with asyncio.timeout(5):
-      await started.wait()
-      found = await Lexical.retrieve_local("already readable")
-      assert [m.block.id for m in found.matches] == [text.id]
-      metadata = await Lexical.retrieve_local("image")
-      assert [m.block.id for m in metadata.matches] == [image.id]
-      await Lexical.maintain()
-  finally:
-    release.set()
-    await maintenance
-  await Lexical.maintain()
-  assert calls == 1
-  await Lexical.rebuild()
-  assert calls == 2
-
-
-@pytest.mark.parametrize("missing", ["storage", "resolver"])
-async def test_peer_without_source_handler_leaves_extraction_for_another_peer(
-  monkeypatch, image_for_extraction, missing
-):
-  image = image_for_extraction
-  await Lexical.maintain(materialize_missing=False)
-  extract = AsyncMock(return_value=OCRResult(text="another peer transcribed this"))
-  monkeypatch.setattr(AIManager, "ocr", extract)
-  with patch.object(
-    PostgreSQLBinaryStorage,
-    "read_content",
-    autospec=True,
-    side_effect=PostgreSQLBinaryStorage.read_content,
-  ) as read:
-    with monkeypatch.context() as peer:
-      if missing == "storage":
-        peer.delitem(StorageManager._STORAGE_CLASSES, "postgresql_binary")
-        reason = "storage_unavailable"
-      else:
-        peer.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
-        reason = "unsupported_lexical_text"
-      unavailable = await Lexical.maintain()
-      assert unavailable.unavailable == 1 and unavailable.failed == 0
-      assert unavailable.diagnostics[0].reason == reason
-      assert (read.await_count, extract.await_count) == (0, 0)
-    await Lexical.maintain()
-    await Lexical.maintain()
-    assert (read.await_count, extract.await_count) == (1, 1)
-  assert len(children(image.id, "text")) == 1
-  assert (await Lexical.retrieve_local("transcribed")).matches
-
-
-async def test_legacy_writer_invalidates_shallow_projection(
-  monkeypatch, image_for_extraction
-):
-  image = image_for_extraction
-  await Lexical.maintain(materialize_missing=False)
-  # A pre-marker Peer replaces the projection without knowing about shallow_projection_at.
-  with TestSession.begin() as db:
-    db.connection().execute(
-      sqlalchemy.text(
-        "UPDATE inkcre.block_lexical_records SET label='legacy image', "
-        "updated_at=CURRENT_TIMESTAMP WHERE block=:block"
-      ),
-      {"block": image.id},
-    )
-
-  async def unexpected(_cls, *args, **kwargs):
-    pytest.fail("An older writer's completed projection cannot be used to start extraction")
-
-  monkeypatch.setattr(AIManager, "ocr", classmethod(unexpected))
-  await Lexical.maintain()
-  assert (await Lexical.retrieve_local("legacy image")).matches
 
 
 async def test_extraction_cannot_attach_stale_text_after_an_edit(
@@ -527,55 +446,27 @@ async def test_extraction_cannot_attach_stale_text_after_an_edit(
     return OCRResult(text="outdated transcript")
 
   monkeypatch.setattr(AIManager, "ocr", classmethod(edit_during_call))
-  await Lexical.maintain()
+  await ResolverManager.invoke_method(
+    image, "get_faithful_text", {"materialize_missing": True}
+  )
   assert not children(image.id, "text")
   await Lexical.maintain()
   assert (await Lexical.retrieve_local("replacement")).matches
 
 
-async def test_child_uses_next_batch_when_parent_exhausts_budget(
-  monkeypatch, image_for_extraction
-):
-  image = image_for_extraction
-
-  async def extract(_cls, *args, **kwargs):
-    return OCRResult(text="bounded extraction")
-
-  monkeypatch.setattr(AIManager, "ocr", classmethod(extract))
-  batch = await Lexical.maintain(LexicalMaintenanceOptions(max_records=1))
-  assert batch.indexed == 1 and batch.next_after_block is not None
-  assert batch.next_after_block == image.id
-  assert not (await Lexical.retrieve_local("bounded extraction")).matches
-  await Lexical.maintain(
-    LexicalMaintenanceOptions(after_block=batch.next_after_block, max_records=1)
-  )
-  assert (await Lexical.retrieve_local("bounded extraction")).matches
-
-
-async def test_late_sweep_cannot_reopen_a_cancelled_attempt(
-  monkeypatch, image_for_extraction
-):
-  calls = 0
+async def test_late_sweep_keeps_the_finished_rebuild(monkeypatch, image_for_extraction):
   project = Lexical._project
 
-  async def cancelled(_cls, *args, **kwargs):
-    nonlocal calls
-    calls += 1
-    raise asyncio.CancelledError
-
-  async def delay_auto_write(block, *, materialize_missing):
-    projection = await project(block, materialize_missing=materialize_missing)
-    if not materialize_missing:
-      with pytest.raises(asyncio.CancelledError):
-        await Lexical.maintain()
+  async def delay_first_write(block):
+    projection = await project(block)
+    with monkeypatch.context() as peer:
+      peer.setattr(Lexical, "_project", staticmethod(project))
+      assert (await Lexical.rebuild()).indexed == 1
     return projection
 
-  monkeypatch.setattr(AIManager, "ocr", classmethod(cancelled))
-  monkeypatch.setattr(Lexical, "_project", staticmethod(delay_auto_write))
-  late = await Lexical.maintain(materialize_missing=False)
+  monkeypatch.setattr(Lexical, "_project", staticmethod(delay_first_write))
+  late = await Lexical.maintain()
   assert late.indexed == 0 and late.deferred == 1
-  await Lexical.maintain()
-  assert calls == 1
   found = await Lexical.retrieve_local("image")
   assert [m.block.id for m in found.matches] == [image_for_extraction.id]
 

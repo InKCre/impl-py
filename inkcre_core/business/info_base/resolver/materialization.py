@@ -2,15 +2,12 @@ from collections.abc import Callable
 from typing import Literal, Protocol
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.info_base.services import RelationService
-from inkcre_core.libs.obsrv.main import DiagnosticLogger
-from inkcre_core.persistence.info_base.uow import graph_uow
+from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_read_uow, graph_uow
 from inkcre_core.schemas.ai import AudioContentPart, ImageContentPart
-from inkcre_core.schemas.info_base import BlockForm, BlockModel, row_id
+from inkcre_core.schemas.info_base import BlockForm, BlockModel, RelationModel, row_id
 
-from .main import Resolver
+from .main import Resolver, ResolverManager
 
-logger = DiagnosticLogger(__name__)
 _EMPTY_OCR_SENTINELS = frozenset(
   {
     "no text",
@@ -33,6 +30,29 @@ def clean_ocr_text(text: str) -> str | None:
   return cleaned
 
 
+async def _latest(
+  uow: GraphUnitOfWork,
+  block_id: int,
+  content: str,
+  revision_prefix: str | None = None,
+  valid_revision: Callable[[str], bool] | None = None,
+) -> tuple[RelationModel, BlockModel] | None:
+  children = await uow.relations.get_outgoing_blocks(
+    (block_id,), revision_prefix or content, include_prefixed=revision_prefix is not None
+  )
+  return max(
+    (
+      (edge, child)
+      for edge, child in children
+      if child.resolver == "core.text.v1"
+      and (child.storage is not None or child.content.strip())
+      and (valid_revision is None or valid_revision(edge.content))
+    ),
+    key=lambda pair: pair[0].id or 0,
+    default=None,
+  )
+
+
 async def materialize_text_child(  # noqa: PLR0913
   block: BlockModel,
   content: str,
@@ -50,20 +70,7 @@ async def materialize_text_child(  # noqa: PLR0913
     parent = await uow.blocks.get(block_id, lock=True)
     if parent is None or parent.updated_at != block.updated_at:
       return False
-    children = await uow.relations.get_outgoing_blocks(
-      (block_id,), revision_prefix or content, include_prefixed=revision_prefix is not None
-    )
-    latest = max(
-      (
-        (edge, child)
-        for edge, child in children
-        if child.resolver == "core.text.v1"
-        and (child.storage is not None or child.content.strip())
-        and (valid_revision is None or valid_revision(edge.content))
-      ),
-      key=lambda pair: pair[0].id or 0,
-      default=None,
-    )
+    latest = await _latest(uow, block_id, content, revision_prefix, valid_revision)
     if latest is not None and not refresh:
       return True
     if latest is not None and latest[0].content == content:
@@ -86,48 +93,44 @@ class _Media(Protocol):
   ) -> ImageContentPart | AudioContentPart | None: ...
 
 
-async def materialize_media_text[T: _Media](
+async def read_media_text[T: _Media](
   resolver: Resolver[T, bytes],
   role: Literal["text", "transcript"],
-  model: int,
+  model: int | None,
   *,
   refresh: bool,
-) -> None:
-  """Avoid fetching media for existing text, and avoid billing for a concurrent result."""
-  block_id = resolver.block_id
-  if not refresh and not await RelationService.missing_targets(block_id, {role}):
-    return
-  solved = await resolver.get_solved_content(materialize_missing=False)
+) -> str | None:
+  """Read saved text first. Only an explicit request supplies an extraction model."""
+
+  async def saved() -> tuple[BlockModel, str] | None:
+    async with graph_read_uow() as uow:
+      latest = await _latest(uow, resolver.block_id, role)
+    if latest is None:
+      return None
+    _, child = latest
+    value = await ResolverManager.get(child).get_text(materialize_missing=False)
+    return (child, value) if value else None
+
+  previous = await saved()
+  if model is None or (previous is not None and not refresh):
+    return previous[1] if previous is not None else None
+  solved = await resolver.get_solved_content(refresh=refresh)
   part = await solved.content_part(resolver)
-  if part is not None:
-    await try_materialize_text(resolver._block, model, part, refresh=refresh)
-
-
-async def try_materialize_text(
-  block: BlockModel, model: int, part: ImageContentPart | AudioContentPart, *, refresh: bool
-) -> None:
-  """Extract media text without failing lexical projection on provider errors."""
-  block_id = block.id
-  assert block_id is not None
-  role, operation = (
-    ("text", "OCR") if part.type == "image" else ("transcript", "transcription")
-  )
-  # Another worker may have written text while we fetched the media.
-  if not refresh and not await RelationService.missing_targets(block_id, {role}):
-    return
-  try:
-    if part.type == "image":
-      text = clean_ocr_text((await AIManager.ocr(model, part)).text)
-    else:
-      result = await AIManager.transcribe(model, part)
-      text = result.text.strip() or "\n".join(
-        segment.text.strip() for segment in result.segments if segment.text.strip()
-      )
-    if text:
-      await materialize_text_child(block, role, text, refresh=refresh)
-  except Exception:
-    logger.warning(
-      f"Resolver {operation} materialization unavailable",
-      exc_info=True,
-      extra={"block": block_id, "role": role, "model": model},
+  if part is None:
+    return previous[1] if previous is not None else None
+  # Another Peer may have finished while the original was downloading.
+  if not refresh and (current := await saved()):
+    return current[1]
+  if part.type == "image":
+    text = clean_ocr_text((await AIManager.ocr(model, part)).text)
+  else:
+    result = await AIManager.transcribe(model, part)
+    text = result.text.strip() or "\n".join(
+      segment.text.strip() for segment in result.segments if segment.text.strip()
     )
+  if text and await materialize_text_child(
+    resolver._block, role, text, refresh=refresh, previous=previous
+  ):
+    # A concurrent writer may have supplied the selected revision.
+    previous = await saved()
+  return previous[1] if previous is not None else None

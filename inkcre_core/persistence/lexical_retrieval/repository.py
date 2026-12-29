@@ -275,15 +275,13 @@ class LexicalRepository(Repository):
     cursor: int,
     page_size: int,
     rebuild_cutoff: datetime.datetime | None,
-    *,
-    include_shallow: bool,
-  ) -> tuple[list[tuple[BlockModel, bool]], int, bool]:
+  ) -> tuple[list[BlockModel], int, bool]:
     key = col(BlockModel.id)
-    statement = self._candidates(rebuild_cutoff, include_shallow).where(key > cursor)
-    result = await self._session.execute(statement.order_by(key).limit(page_size + 1))
-    candidates = [(block, bool(shallow)) for block, shallow in result]
+    statement = self._candidates(rebuild_cutoff).where(key > cursor)
+    result = await self._session.scalars(statement.order_by(key).limit(page_size + 1))
+    candidates = list(result)
     blocks = candidates[:page_size]
-    next_cursor = typing.cast(int, blocks[-1][0].id) if blocks else cursor
+    next_cursor = typing.cast(int, blocks[-1].id) if blocks else cursor
     return blocks, next_cursor, len(candidates) <= page_size
 
   async def projection_coverage(
@@ -346,56 +344,28 @@ class LexicalRepository(Repository):
     return bool(await self._session.scalar(sqlalchemy.select(candidates.exists())))
 
   @staticmethod
-  def _candidates(rebuild_cutoff: datetime.datetime | None, include_shallow: bool = False):
+  def _candidates(rebuild_cutoff: datetime.datetime | None):
     record = BlockLexicalRecordModel
     version = col(record.projected_block_updated_at)
     updated = col(BlockModel.updated_at)
     needs_projection = sqlalchemy.or_(
       col(record.block).is_(None), version.is_distinct_from(updated)
     )
-    shallow = sqlalchemy.false()
     if rebuild_cutoff is not None:
       needs_projection = sqlalchemy.and_(
         col(BlockModel.created_at) <= rebuild_cutoff,
         sqlalchemy.or_(needs_projection, col(record.updated_at) < rebuild_cutoff),
       )
-    elif include_shallow:
-      # Older writers update updated_at without knowing about the marker.
-      shallow = sqlalchemy.and_(
-        col(record.shallow_projection_at) == col(record.updated_at), version == updated
-      )
-      needs_projection = sqlalchemy.or_(needs_projection, shallow)
     return (
-      sqlmodel.select(BlockModel, shallow)
+      sqlmodel.select(BlockModel)
       .outerjoin(record, col(record.block) == col(BlockModel.id))
       .where(needs_projection)
     )
-
-  async def claim_materialization(
-    self, block_id: int, version: datetime.datetime
-  ) -> BlockModel | None:
-    """Consume one shallow projection before the external call, even on empty output."""
-    block = await self._session.get(BlockModel, block_id, with_for_update=True)
-    if block is None or block.updated_at != version:
-      return None
-    record = BlockLexicalRecordModel
-    claimed = await self._session.scalar(
-      sqlalchemy.update(record)
-      .where(
-        col(record.block) == block_id,
-        col(record.projected_block_updated_at) == version,
-        col(record.shallow_projection_at) == col(record.updated_at),
-      )
-      .values(shallow_projection_at=None)
-      .returning(col(record.block))
-    )
-    return block if claimed is not None else None
 
   async def upsert(
     self,
     projections: list[LexicalProjection],
     *,
-    replace_current: bool,
     rebuild_cutoff: datetime.datetime | None,
   ) -> int:
     block_id = col(BlockModel.id)
@@ -437,10 +407,6 @@ class LexicalRepository(Repository):
     can_replace = recorded_version.is_distinct_from(
       statement.excluded.projected_block_updated_at
     )
-    if replace_current:
-      can_replace = sqlalchemy.or_(
-        can_replace, statement.excluded.shallow_projection_at.is_(None)
-      )
     if rebuild_cutoff is not None:
       can_replace = sqlalchemy.or_(
         can_replace, col(BlockLexicalRecordModel.updated_at) < rebuild_cutoff

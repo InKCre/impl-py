@@ -139,9 +139,14 @@ async def test_real_multimodal_materialization_interpretation_and_recall(
   )
   assert image.id is not None and audio.id is not None and video.id is not None
 
-  shallow = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  shallow = await LexicalRetrievalManager.maintain()
   assert shallow.failed == shallow.unavailable == 0
   assert await get_related_block(video.id, content="subtitle") is None
+
+  for media in (image, audio, video):
+    await ResolverManager.invoke_method(
+      media, "get_faithful_text", {"materialize_missing": True}
+    )
 
   first = await LexicalRetrievalManager.maintain(
     LexicalMaintenanceOptions(max_records=30, scan_page_size=3)

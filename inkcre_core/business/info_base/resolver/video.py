@@ -13,14 +13,11 @@ from inkcre_core.schemas.info_base.main import StarsGraphForm
 
 from . import video_faithful
 from .audio import _container_name, _duration_ms, inspect_stream
-from .contracts import (
-  TextProjectionContext,
-  UnsupportedResolverCapability,
-)
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
   inspect_bytes,
+  file_text,
 )
 from .main import Resolver, ResolverManager
 from .materialization import materialize_text_child
@@ -316,7 +313,7 @@ class VideoResolver(
       refresh=refresh, include_media_facts=True, include_keyframes=include_keyframes
     )
 
-  async def _materialize_faithful_text(  # noqa: PLR0913
+  async def _materialize_faithful_text(
     self,
     *,
     refresh: bool,
@@ -324,10 +321,10 @@ class VideoResolver(
     include_transcript_with_subtitle: bool = False,
     include_media_facts: bool = False,
     include_keyframes: bool = False,
-    solved: VideoSolvedContent | None = None,
   ) -> PreparedVideo:
     children, subtitle_files = await self._read_faithful_children(refresh=refresh)
     title = None
+    solved: VideoSolvedContent | None = None
     frames: tuple[VideoKeyframe, ...] | None = None
     ocr_status: VideoOCRStatus | None = None
 
@@ -417,7 +414,7 @@ class VideoResolver(
     else:
       ocr_status = "unconfigured"
 
-    if solved is None and (
+    if (
       include_media_facts
       or needs_media_subtitle
       or transcript_model() is not None
@@ -447,31 +444,7 @@ class VideoResolver(
       children, _ = await self._read_faithful_children()
     return prepared()
 
-  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    await self._materialize_faithful_text(refresh=refresh)
-
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = False,
-  ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    if materialize_missing:
-      await self._materialize_faithful_text(refresh=refresh, solved=solved)
-    return solved.lexical_facts(
-      "video",
-      ("container", solved.container),
-      ("codec", solved.video_codec),
-      ("duration ms", solved.duration_ms),
-      ("width", solved.width),
-      ("height", solved.height),
-      ("frame rate", solved.frame_rate),
-      ("subtitle cues", len(solved.subtitles) or None),
-    )
+  get_text = file_text
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

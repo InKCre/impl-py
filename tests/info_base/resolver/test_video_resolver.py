@@ -327,17 +327,14 @@ async def test_lexical_uses_faithful_pipeline_without_inline_child_text(scene):
   )
   scene.seed_child("subtitle", _SRT, resolver="core.file.v1")
   resolver = scene.resolver
-  lexical = await resolver.get_text(
-    context="lexical", refresh=True, materialize_missing=True
-  )
-  assert "video" in lexical and "width: 30" in lexical
-  assert "Linked subtitle" not in lexical and "Flight plan" not in lexical
-  result = await resolver.get_faithful_text()
+  assert await resolver.get_text(context="lexical") == "video"
+  assert not scene.inspections and not scene.writes
+  result = await resolver.get_faithful_text(refresh=True, materialize_missing=True)
   assert result.subtitle == "[00:04] Linked subtitle"
   assert result.text == "[00:00] Flight plan\n[00:03] Launch window"
   assert result.transcript == "[00:01] spoken\n[00:09] spoken"
   assert scene.inspections == scene.frame_extractions == 1
-  assert await resolver.get_text(context="lexical") == lexical
+  assert await resolver.get_text(context="lexical") == "video"
   assert len(scene.writes) == 3
 
 

@@ -4,15 +4,14 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   inspect_bytes,
-  lexical_text,
+  file_text,
 )
 from .main import Resolver
 
 
 @dataclass(frozen=True, slots=True)
 class FileSolvedContent(ByteContentFacts):
-  def lexical_text(self) -> str:
-    return self.lexical_facts("file", ("bytes", self.byte_size))
+  """The original file as explicitly inspected by the reader."""
 
 
 def _inspect_file(content: bytes) -> FileSolvedContent:
@@ -28,7 +27,7 @@ class FileResolver(
   rso_type="core.file.v1",
 ):
   _get_solved_content = inspect_bytes(_inspect_file)
-  get_text = lexical_text
+  get_text = file_text
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

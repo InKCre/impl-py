@@ -247,10 +247,10 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
   status = 403
   project = LexicalRetrievalManager._project
 
-  async def project_with_denial(block, *, materialize_missing):
+  async def project_with_denial(block):
     if block.id == blocked:
       raise ClientResponseError(cast(RequestInfo, None), (), status=status)
-    return await project(block, materialize_missing=materialize_missing)
+    return await project(block)
 
   monkeypatch.setattr(
     LexicalRetrievalManager, "_project", staticmethod(project_with_denial)
@@ -294,8 +294,8 @@ async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatc
   block_id = seed_block_id("old contents during projection")
   project = LexicalRetrievalManager._project
 
-  async def project_while_editing(block, *, materialize_missing):
-    projection = await project(block, materialize_missing=materialize_missing)
+  async def project_while_editing(block):
+    projection = await project(block)
     await BlockService.edit_block(block_id, content="current lexical contents")
     return projection
 

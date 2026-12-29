@@ -98,7 +98,8 @@ async def _invoke(
   description=(
     "Read exact Blocks. For invoke, supply calls with block_id, method and "
     "optional arguments. Common methods include get_label, get_text, "
-    "get_solved_content and get_relations. Use describe with block_ids or "
+    "get_faithful_text for media, get_solved_content and get_relations. "
+    "Use describe with block_ids or "
     "resolver_types for supported arguments. Setting materialize_missing=true "
     "can save content or charge for model use."
   ),

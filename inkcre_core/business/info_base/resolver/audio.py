@@ -18,10 +18,10 @@ from .inspection import (
   ByteContentFacts,
   detect_media_type,
   inspect_bytes,
-  lexical_text,
+  file_text,
 )
 from .main import Resolver
-from .materialization import materialize_media_text
+from .materialization import read_media_text
 
 
 AUDIO_RESOLVER_CONFIG_KEY = "core.resolver.audio"
@@ -52,17 +52,6 @@ class AudioSolvedContent(ByteContentFacts):
       return None
     return AudioContentPart(
       data=self.content, mime_type=mime_type, transfer_url=await resolver.get_transfer_url()
-    )
-
-  def lexical_text(self) -> str:
-    return self.lexical_facts(
-      "audio",
-      ("container", self.container),
-      ("codec", self.codec),
-      ("duration ms", self.duration_ms),
-      ("channels", self.channels),
-      ("sample rate Hz", self.sample_rate_hz),
-      ("bitrate bps", self.bitrate_bps),
     )
 
 
@@ -131,13 +120,16 @@ class AudioResolver(
   materializes_lexical_children = True
 
   _get_solved_content = inspect_bytes(_inspect_audio)
-  get_text = lexical_text
+  get_text = file_text
 
-  async def materialize_lexical_children(self, *, refresh: bool = False) -> None:
-    if config := await _CONFIG.get():
-      await materialize_media_text(
-        self, "transcript", config.transcript_model, refresh=refresh
-      )
+  async def get_faithful_text(
+    self, *, refresh: bool = False, materialize_missing: bool = False
+  ) -> str | None:
+    """Read saved audio text. With materialize_missing=true, extract and save it."""
+    config = await _CONFIG.get() if materialize_missing else None
+    return await read_media_text(
+      self, "transcript", config.transcript_model if config else None, refresh=refresh
+    )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh
