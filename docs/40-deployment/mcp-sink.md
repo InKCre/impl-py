@@ -33,6 +33,29 @@
 
 [对话客户端用户指南](https://inkcre.dev/guide/sinks/chatgpt)
 
+## 只授权指定账簿
+
+个人和公司共用一个 Peer 时，分别创建 `core.mcp-extension.v1` Sink，每个使用不同的专用 PAT。先通过受信的 Peer 管理接口确认账簿块 ID，再向 `POST /sinks` 提交以下内容。示例只允许读取账簿 123。
+
+```json
+{
+  "type": "core.mcp-extension.v1",
+  "nickname": "个人账簿",
+  "config": {
+    "pat": "<新生成的独立 PAT>",
+    "extension": "inkcre/accounting",
+    "blocks": [123],
+    "write": false
+  }
+}
+```
+
+在运行会计扩展的 Peer 调用 `POST /sinks/{sink_id}/enable`，把对应的 `/sinks/{sink_id}/mcp` 地址和 PAT 交给客户端。用 `query_extensions` 运行 `accounting_books()`，核对只列出指定账簿，再运行 `help("accounting")`。如需写入，把 `write` 设为 `true`。设置多个账簿时，读写级别对所有列出的账簿相同。`blocks` 必须是非空的正整数数组。扩展未启用或旧版扩展不支持指定块授权时，不提供相应函数。
+
+该入口只提供扩展脚本，不注册通用检索、图遍历、块读取、资源读取或其他扩展。可以查询分录和凭据引用，看到引用 ID 不会获得原件读取权。通过有权限的其他入口建立账簿、导入原始文件。导出报表生成的临时下载链接可由持有者使用，请按报表本身的权限保管。
+
+原有 `core.mcp.v1` 的访问范围保持不变，省略会计扩展仍能通过通用工具读取账务块。切换时收回旧客户端曾持有的全库 PAT 和 Peer 凭据，核对它已不能访问旧入口。用 `PUT /sinks/{sink_id}/config` 替换完整的受限配置，或用 `POST /sinks/{sink_id}/disable` 停用入口。切勿与全库 Sink 共用 PAT。
+
 ## 开放扩展程序
 
 先在同一个 Peer 安装并启用目标扩展，再更新该 MCP Sink 的配置。下例授予一个扩展读写访问。只读访问可省略 `write` 或设为 `false`。省略 `extensions` 时，Sink 继续提供原有工具。

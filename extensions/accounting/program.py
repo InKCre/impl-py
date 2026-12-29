@@ -32,7 +32,7 @@ from .domain import (
   Voucher,
 )
 from .export import export_report
-from .graph import Data, Graph
+from .graph import Data, Graph, resolver
 from .records import (
   AccountRecord,
   BookRecord,
@@ -51,6 +51,10 @@ from .records import (
   VoucherRecord,
   Vouchers,
 )
+
+
+class ListBooks(Input):
+  pass
 
 
 class BookKey(Input):
@@ -163,13 +167,16 @@ class RevokeSettlement(BookKey):
 
 
 class AccountingCall:
-  def __init__(self, context: ProgramContext) -> None:
+  def __init__(self, context: ProgramContext, allowed: frozenset[int] | None) -> None:
     self.context = context
-    self.graph = Graph(context.graph)
+    self.allowed = allowed
+    self.graph = Graph(context.graph, restrict_references=allowed is not None)
     self.books: set[int] = set()
     self.locked: set[int] = set()
 
   async def prepare_book(self, book: int, *, writes: bool) -> None:
+    if self.allowed is not None and book not in self.allowed:
+      raise FunctionError("Book not available to this Sink")
     if writes and book not in self.locked:
       await self.graph.lock_book(book)
       self.locked.add(book)
@@ -179,41 +186,54 @@ class AccountingCall:
 
 
 _functions: list[Function] = []
+_scoped: list[Callable[[frozenset[int]], Function]] = []
 
 
 def expose[T: Input](
   input_model: type[T], output_model: Any, description: str = "", *, writes: bool = False
 ) -> Callable[[Callable[[AccountingCall, T], Awaitable[Any]]], Callable]:
   def declare(handler: Callable[[AccountingCall, T], Awaitable[Any]]) -> Callable:
-    async def invoke(context: ProgramContext, args: T) -> Any:
-      call = context.state.get("accounting")
-      if call is None:
-        call = context.state["accounting"] = AccountingCall(context)
-      try:
-        if isinstance(args, (BookKey, bills.BillBook)):
-          await call.prepare_book(args.book, writes=writes)
-        return await handler(call, args)
-      except Problem as error:
-        raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
+    output = TypeAdapter(output_model)
 
-    _functions.append(
-      Function(
-        handler.__name__,
-        description,
-        input_model,
-        TypeAdapter(output_model),
-        invoke,
-        writes,
-      )
-    )
+    def bind(allowed: frozenset[int] | None) -> Function[T]:
+      async def invoke(context: ProgramContext, args: T) -> Any:
+        call = context.state.get("accounting")
+        if call is None:
+          call = context.state["accounting"] = AccountingCall(context, allowed)
+        try:
+          if isinstance(args, (BookKey, bills.BillBook)):
+            await call.prepare_book(args.book, writes=writes)
+          return await handler(call, args)
+        except Problem as error:
+          # Do not distinguish a foreign object from a missing one.
+          if allowed is not None and error.status == 404:
+            raise FunctionError("Object not found in this book") from error
+          raise FunctionError(json.dumps(error.issues, ensure_ascii=False)) from error
+
+      return Function(handler.__name__, description, input_model, output, invoke, writes)
+
+    _functions.append(bind(None))
+    # BookKey handlers use book-owned business objects. Other interfaces must
+    # explicitly opt in. In particular, importing an arbitrary file is unsafe.
+    if issubclass(
+      input_model,
+      (BookKey, ListBooks, bills.PaymentMethods, bills.Preview, bills.PostBills),
+    ):
+      _scoped.append(bind)
     return handler
 
   return declare
 
 
-@expose(Input, list[BookRecord], "Pass {}.")
-async def books(call: AccountingCall, args: Input):
-  return await catalog.list_books(call.graph)
+@expose(ListBooks, list[BookRecord])
+async def books(call: AccountingCall, args: ListBooks):
+  if call.allowed is None:
+    return await catalog.list_books(call.graph)
+  return [
+    catalog.book_view(node)
+    for node in (await call.graph.nodes(call.allowed)).values()
+    if node.block.resolver == resolver("book")
+  ]
 
 
 @expose(BookKey, list[AccountRecord], "Use postable accounts in voucher lines.")
@@ -546,3 +566,22 @@ accounting_create_draft({"book": book, "voucher": {"date": "2026-12-10", "lines"
 ]}})
 ```""",
 )
+
+
+def for_books(allowed: frozenset[int]) -> ExtensionProgram:
+  """Only book-owned operations. Scope cannot be supplied by a program."""
+  return ExtensionProgram(
+    "Accounting for the books granted to this Sink.",
+    "Use accounting_books({}) for the available books, accounting_accounts for "
+    "account IDs and accounting_vouchers then accounting_voucher for entries and "
+    "evidence IDs. Existing references do not grant access to their targets. "
+    "General search, graph navigation, direct Block reads, opening books and "
+    "importing files are unavailable. Use strings for amounts and YYYY-MM-DD for dates.",
+    tuple(bind(allowed) for bind in _scoped),
+    write_guide=(
+      "Use run_extension_action to write. For a draft choose accounts in this book. "
+      "Evidence and dimensions must belong to the same book. Use accounting_parties "
+      "for the party dimension. Review debit and credit lines before posting. "
+      "Use accounting_reverse to correct posted entries."
+    ),
+  )

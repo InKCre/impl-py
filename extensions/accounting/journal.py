@@ -331,6 +331,9 @@ async def draft(  # noqa: PLR0913
   extra: Data | None = None,
   context: BookContext | None = None,
 ) -> Data:
+  await graph.require_references(
+    book, body.evidence, (line.dimensions for line in body.lines)
+  )
   referenced = draft_references(body)
   if context is None:
     ids = referenced | {
@@ -461,6 +464,11 @@ async def post_many(
   nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
   postings = await graph.postings(ids, nodes=nodes)
   docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
+  await graph.require_references(
+    book,
+    (identity for doc in docs for identity in doc["evidence"]),
+    (line["dimensions"] for doc in docs for line in doc["lines"]),
+  )
   if not bill_reviewed:
     evidence = {
       doc["id"]: _possible_bill_evidence(context, doc["evidence"]) for doc in docs
@@ -549,6 +557,9 @@ async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
       "evidence": original["evidence"],
       "lines": lines,
     }
+  )
+  await graph.require_references(
+    book, command.evidence, (line.dimensions for line in command.lines)
   )
   # Evidence and dimension targets came from existing foreign-key-backed edges.
   doc = prepare_voucher(

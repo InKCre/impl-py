@@ -1,0 +1,209 @@
+"""A scoped PAT can use a granted book without acquiring general Block access."""
+
+from mcp.shared.exceptions import MCPError
+import pytest
+
+from extensions.accounting import catalog, journal
+from extensions.accounting.domain import Book, Commodity, Party, Voucher
+from extensions.accounting.graph import Graph, row_id
+from inkcre_core.persistence.info_base.uow import graph_uow
+from tests.extension_program.harness import ACTION, QUERY, serve_extension
+
+
+async def seed(graph: Graph, name: str):
+  book = (
+    await catalog.create_book(
+      graph,
+      Book(
+        name=name,
+        entity=name,
+        base_currency=Commodity(code="CNY"),
+        template="small-enterprise-cn",
+      ),
+    )
+  )["id"]
+  party = (await catalog.add_party(graph, book, Party(name=name)))["id"]
+  evidence = row_id(await graph.add("source_file", {"note": name}, book))
+  chart = {item["code"]: item["id"] for item in await catalog.list_accounts(graph, book)}
+  definition = next(
+    item["id"]
+    for item in await catalog.definitions(graph, book)
+    if item["kind"] == "balance-sheet"
+  )
+  body = {
+    "date": "2026-12-10",
+    "memo": name,
+    "evidence": [evidence],
+    "lines": [
+      {
+        "account_id": chart["1122"],
+        "side": "debit",
+        "value": "21",
+        "dimensions": {"party": party},
+      },
+      {"account_id": chart["5001"], "side": "credit", "value": "21"},
+    ],
+  }
+  voucher = await journal.draft(graph, book, Voucher.model_validate(body))
+  return book, definition, voucher["id"], body
+
+
+@pytest.mark.database
+def test_book_scope_on_mcp_wire(async_runner, monkeypatch):
+  async def journey():
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      book, definition, tx, body = await seed(graph, "个人")
+      other, foreign_definition, foreign_tx, foreign = await seed(graph, "公司专属资料")
+      # A Peer may have recorded unscoped evidence before this PAT was issued.
+      legacy = Voucher.model_validate({**body, "evidence": foreign["evidence"]})
+      existing = await journal.draft(graph, book, legacy)
+      recorded = await journal.draft(graph, book, legacy)
+      await journal.post(graph, book, recorded["id"], None)
+      standalone = row_id(await graph.add("source_file", {"note": "未分配的原件"}))
+      foreign_currency = (await catalog.get_book(graph, other))["base_currency_id"]
+      foreign_line = (await journal.transaction(graph, other, foreign_tx))["lines"][0]["id"]
+
+    async with serve_extension(monkeypatch, "inkcre/accounting", blocks=[book]) as mcp:
+      query, action = mcp.query, mcp.action
+      assert set(await mcp.tools()) == {QUERY, ACTION}
+      assert (await mcp.client.list_resources()).resources == []
+      assert (await mcp.client.list_resource_templates()).resource_templates == []
+      with pytest.raises(MCPError):
+        await mcp.client.read_resource(
+          f"inkcre://blocks/{foreign_tx}/content/raw/text/root"
+        )
+      for name, arguments in [
+        ("read_blocks", {"blocks": [foreign_tx]}),
+        ("open_entities", {"entities": [f"block:{foreign_tx}"]}),
+        ("expand_entities", {"entities": [f"block:{foreign_tx}"]}),
+        ("query", {"query": "公司", "features": ["lexical"]}),
+        ("run_retrieval_program", {"script": "1"}),
+      ]:
+        result = await mcp.client.call_tool(name, arguments)
+        assert result.is_error and "公司专属资料" not in str(result)
+
+      assert [item["id"] for item in await query("accounting_books()")] == [book]
+      args = {"book": book, "tx": tx}
+      visible = await query(f"accounting_voucher({args!r})")
+      assert visible["evidence"] == body["evidence"]
+      assert visible["lines"][0]["dimensions"] == body["lines"][0]["dimensions"]
+      assert (await action(f"accounting_post({args!r})", error=True))[
+        "kind"
+      ] == "permission_denied"
+
+      foreign_account = foreign["lines"][0]["account_id"]
+      for expression in (
+        f"accounting_accounts({{'book': {other}}})",
+        f"accounting_bill_preview({{'book': {other}}})",
+        f"accounting_detail_ledger({{'book': {book}, 'account': {foreign_account}}})",
+      ):
+        result = await query(expression, error=True)
+        assert result["kind"] == "function_error" and "公司专属资料" not in str(result)
+
+      async def inaccessible(identity):
+        return await query(
+          f"accounting_voucher({{'book': {book}, 'tx': {identity}}})", error=True
+        )
+
+      assert await inaccessible(foreign_tx) == await inaccessible(2147483647)
+      report = {
+        "book": book,
+        "definition": definition,
+        "period": "2026-12",
+        "format": "csv",
+      }
+      assert (await query(f"accounting_export({report!r})"))["url"]
+      for switched in (
+        {"book": other, "definition": foreign_definition},
+        {"definition": foreign_definition},
+      ):
+        await query(f"accounting_export({report | switched!r})", error=True)
+
+      mcp.grant(write=True)
+      guide = await query('help("accounting")')
+      assert "accounting_bill_import" not in guide
+      assert "accounting_create_personal_book" not in guide
+      assert "accounting_create_draft" in guide
+      for expression in (
+        f"accounting_bill_import({{'book': {book}, 'file': {foreign['evidence'][0]}}})",
+        "accounting_create_personal_book({'name':'公司专属资料'})",
+        "core_extract_zip({'file': 1})",
+      ):
+        assert (
+          "unavailable to this program" in (await action(expression, error=True))["message"]
+        )
+
+      party = foreign["lines"][0]["dimensions"]["party"]
+      for changed in (
+        {"evidence": foreign["evidence"]},
+        {"evidence": [standalone]},
+        {"currency_id": foreign_currency},
+        {"lines": [{**body["lines"][0], "account_id": foreign_account}, body["lines"][1]]},
+        *(
+          {"lines": [{**body["lines"][0], "dimensions": {key: party}}, body["lines"][1]]}
+          for key in ("party", "project")
+        ),
+      ):
+        entry = {"book": book, "voucher": body | changed}
+        assert (await action(f"accounting_create_draft({entry!r})", error=True))[
+          "kind"
+        ] == "function_error"
+      await action(
+        f"accounting_post({{'book': {book}, 'tx': {existing['id']}}})", error=True
+      )
+      reverse = {
+        "book": book,
+        "tx": recorded["id"],
+        "body": {"date": "2026-12-11", "reason": "冲销旧账"},
+      }
+      assert (
+        "not found in this book"
+        in (await action(f"accounting_reverse({reverse!r})", error=True))["message"]
+      )
+      settlement = {
+        "book": book,
+        "body": {
+          "source_id": recorded["lines"][0]["id"],
+          "target_id": foreign_line,
+          "amount": "1",
+        },
+      }
+      assert (
+        "not found in this book"
+        in (await action(f"accounting_settle({settlement!r})", error=True))["message"]
+      )
+      await action(
+        f"accounting_delete_draft({{'book': {book}, 'tx': {foreign_tx}}})", error=True
+      )
+      entry = {"book": book, "voucher": body}
+      before = await query(f"accounting_vouchers({{'book': {book}}})")
+      rejected = await action(
+        f"accounting_create_draft({entry!r})\n"
+        f"accounting_post({{'book': {other}, 'tx': {foreign_tx}}})",
+        error=True,
+      )
+      assert rejected["line"] == 2
+      assert await query(f"accounting_vouchers({{'book': {book}}})") == before
+      posted = await action(
+        f"v = accounting_create_draft({entry!r})\n"
+        f"accounting_post({{'book': {book}, 'tx': v['id']}})"
+      )
+      assert posted["state"] == "posted" and posted["evidence"] == body["evidence"]
+
+      # Access to both books does not permit mixing their references.
+      mcp.sink.update_config({**mcp.sink.config.model_dump(), "blocks": [book, other]})
+      assert {item["id"] for item in await query("accounting_books()")} == {book, other}
+      edit = {**args, "voucher": {**body, "evidence": foreign["evidence"]}}
+      await action(f"accounting_edit_draft({edit!r})", error=True)
+      assert await query(f"accounting_voucher({args!r})") == visible
+
+      # A live edit changes the list and enforcement on the same MCP connection.
+      mcp.sink.update_config({**mcp.sink.config.model_dump(), "blocks": [other]})
+      assert [item["id"] for item in await query("accounting_books()")] == [other]
+      assert (await query(f"accounting_voucher({{'book': {other}, 'tx': {foreign_tx}}})"))[
+        "state"
+      ] == "draft"
+      await query(f"accounting_voucher({args!r})", error=True)
+
+  async_runner.run(journey())
