@@ -66,6 +66,11 @@ def run_migrations_online() -> None:
     )
 
     with context.begin_transaction():
+      # PostgreSQL 18 can plan a SQL function for a specific argument and fold
+      # its JSON cast before evaluating the guard. Keep the immutable f22c147a6702
+      # backfill parameterized. The setting ends with this migration transaction.
+      if (connection.dialect.server_version_info or ()) >= (18,):
+        connection.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
       context.run_migrations()
 
 
