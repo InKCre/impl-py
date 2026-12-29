@@ -13,7 +13,7 @@ import pytest
 from pyzipper import WZ_AES, AESZipFile
 
 from extensions.accounting.bill_formats import BillError, BillRow, parse_statement
-from extensions.accounting.bill_matching import Item, flow, reconcile
+from extensions.accounting.bill_matching import Group, Item, flow, reconcile
 from extensions.accounting.graph import Graph, content, row_id
 from extensions.mail.resolver import MailMimePartResolver
 from extensions.mail.schema import CanonicalMimePart
@@ -633,6 +633,26 @@ def test_sparse_xls_is_rejected_before_cells_are_materialized():
     malformed = raw.replace(cell, pack("<HHHH", 0xFD, 10, row, column))
     with pytest.raises(BillError, match="工作表行列范围"):
       parse_statement(malformed)
+
+
+def test_merchant_orders_can_only_claim_an_available_payment_once():
+  payment = replace(sample(WECHAT, "商户消费", "15.00"), party="美团")
+  debit = replace(sample(BANK_A, "消费", "15.00"), note="***")
+  order = replace(sample(MEITUAN, "支付", "15.00"), at=payment.at, method="微信支付")
+  direct = replace(order, number="另一单", method=payment.method)
+  rows = [Item(1, payment), Item(2, debit), Item(3, order)]
+
+  def payments(groups: list[Group]):
+    return {tuple(item.id for item in group.items) for group in groups}
+
+  assert payments(reconcile(rows, {}, [])) == {(1, 2, 3)}
+  assert payments(reconcile(rows, {}, [], omitted={1})) == {(1,), (2,), (3,)}
+  apart = {2: {3}, 3: {2}}
+  assert payments(reconcile(rows, {}, [], distinct=apart)) == {(1, 2), (3,)}
+  # The bank and WeChat records together can support only one order.
+  rows.append(Item(4, direct))
+  assert payments(reconcile(rows, {}, [])) == {(1, 2), (3,), (4,)}
+  assert payments(reconcile(rows, {}, [], matches={2: 3})) == {(1,), (3, 2), (4,)}
 
 
 def test_masked_bank_matching_and_unknown_wallet_funding():

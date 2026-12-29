@@ -636,7 +636,7 @@ def _slice(group: Group, primary: set[int]) -> Group:
   return replace(
     group,
     primary=[item for item in group.primary if item.id in primary],
-    details=[(item, detail) for item, detail in group.details if item.id in primary],
+    details={key: detail for key, detail in group.details.items() if key in primary},
   )
 
 
@@ -661,7 +661,7 @@ class _Claim:
     for owner in sorted(self.owners):
       evidence = existing.evidence[owner]
       share = primary & evidence
-      share.update(item.id for item, detail in group.details if detail.id in evidence)
+      share.update(key for key, detail in group.details.items() if detail.id in evidence)
       share = share or primary
       self.overlap |= not share <= self.unclaimed
       self.unclaimed -= share

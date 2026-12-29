@@ -35,7 +35,7 @@ class Item:
 class Group:
   primary: list[Item]
   bank: list[Item] = field(default_factory=list)
-  details: list[tuple[Item, Item]] = field(default_factory=list)
+  details: dict[int, Item] = field(default_factory=dict)
   inferred: set[str] = field(default_factory=set)
   pending: str = ""
   counterpart: str = ""
@@ -43,10 +43,11 @@ class Group:
 
   @property
   def items(self) -> list[Item]:
-    return self.primary + self.bank + [detail for _, detail in self.details]
+    return [*self.primary, *self.bank, *self.details.values()]
 
   def detail_for(self, item: Item) -> BillRow | None:
-    return next((detail.row for owner, detail in self.details if owner == item), None)
+    detail = self.details.get(item.id)
+    return detail.row if detail else None
 
 
 type PaymentKey = tuple[str, Decimal, str, str, str, str, bool]
@@ -311,20 +312,25 @@ def _merchants(
 ) -> list[Group]:
   if not merchants:
     return []
-  banks: BankIndex = defaultdict(list)
+  banks: defaultdict[tuple[str, Decimal], list[tuple[Item, BillRow]]] = defaultdict(list)
   payments: defaultdict[tuple[str, Decimal], list[Item]] = defaultdict(list)
   owners = {}
   for group in groups:
-    # A combined debit cannot identify which order the merchant described.
-    single = len(group.primary) == 1 and group.primary[0].row.source != "ccb"
-    choices = group.items if single else group.primary
-    for item in choices:
+    # A bank debit and its platform record identify the same payment.
+    # A shared debit alone cannot identify any one order.
+    first = group.primary[0]
+    if first.row.source == "meituan":
+      continue
+    for item in group.primary:
       row = item.row
+      owners[item.id] = group
       if row.source == "ccb":
-        banks[row.day, flow(row)].append(item)
+        banks[row.day, flow(row)].append((item, row))
       elif "美团" in (row.name + row.party + row.kind):
         payments[row.source, flow(row)].append(item)
-      owners[item.id] = group
+    if len(group.primary) == 1 and group.bank and first.row.source != "ccb":
+      debit = group.bank[0].row
+      banks[debit.day, flow(debit)].append((first, debit))
   for entries in payments.values():
     entries.sort(key=_time)
 
@@ -335,9 +341,9 @@ def _merchants(
     payment = PAYMENT_CHANNELS.get(row.method)
     if payment is None:
       matches = [
-        bank
-        for bank in banks[row.day, flow(row)]
-        if _bank_match(row, bank.row, methods) == "match"
+        item
+        for item, debit in banks[row.day, flow(row)]
+        if _bank_match(row, debit, methods) == "match"
       ]
     else:
       source, window = payment
@@ -350,13 +356,17 @@ def _merchants(
       start = bisect_left(entries, -window, key=offset)
       stop = bisect_right(entries, window, lo=start, key=offset)
       matches = entries[start:stop]
-    candidates.append((batch, [item for item in matches if together(detail, item)]))
+    eligible = [
+      item
+      for item in matches
+      if together(detail, item)
+      and all(together(detail, bank) for bank in owners[item.id].bank)
+    ]
+    candidates.append((batch, eligible))
   attached: set[int] = set()
   for detail, primary, inferred in _allocate(candidates, attached):
     group = owners[primary.id]
-    group.details.append(
-      (primary if primary in group.primary else group.primary[0], detail)
-    )
+    group.details[primary.id] = detail
     if group.unclear_transfer and primary.row.kind == "还款" and detail.row.transfer:
       group.pending = ""
       group.unclear_transfer = False
@@ -467,19 +477,19 @@ def reconcile(  # noqa: PLR0913
 
   providers: defaultdict[tuple[PaymentKey, int | None], list[Item]] = defaultdict(list)
   merchants: defaultdict[tuple[PaymentKey, int | None], list[Item]] = defaultdict(list)
-  banks, monthly, inactive = [], [], []
+  banks, standalone = [], []
   for item in items:
     if item.id in fixed:
       continue
     row = item.row
     if item.id in omitted:
-      groups.append(Group([item], pending="用户选择忽略"))
+      standalone.append(Group([item], pending="用户选择忽略"))
     elif ignored(row):
-      inactive.append(item)
+      standalone.append(Group([item], pending="无资金变动"))
     elif row.source == "ccb":
       banks.append(item)
     elif row.source == "meituan" and row.method == "美团月付":
-      monthly.append(item)
+      standalone.append(Group([item]))
     elif row.source in {"wechat", "alipay", "meituan"}:
       # Compare equivalent payments once. Pairwise decisions apply to one row only.
       merchant = row.source == "meituan"
@@ -606,7 +616,6 @@ def reconcile(  # noqa: PLR0913
   for bank in banks:
     if bank.id not in used:
       groups.append(_bank_standalone(bank, counterparts[bank.id], conflicts))
-  groups.extend(Group([item]) for item in monthly)
   groups.extend(_merchants(groups, merchants.values(), methods, together, independent))
-  groups.extend(Group([item], pending="无资金变动") for item in inactive)
+  groups.extend(standalone)
   return sorted(groups, key=lambda group: group.primary[0].order)
