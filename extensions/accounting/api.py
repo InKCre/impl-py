@@ -4,14 +4,12 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Annotated, Concatenate, Literal
 
-from fastapi import APIRouter, Header, Request, Response
-from starlette.background import BackgroundTask
+from fastapi import APIRouter, Header, Response
 from fastapi.responses import JSONResponse
 
-from inkcre_core.business.job import JobManager
 from inkcre_core.persistence.info_base.uow import graph_uow
 
-from . import bills, catalog, gnucash, import_jobs, journal, ledger, reports, settlements
+from . import bills, catalog, gnucash, journal, ledger, reports, settlements
 from .domain import (
   Account,
   AccountPatch,
@@ -40,7 +38,6 @@ from .domain import (
   fail,
 )
 from .export import export_report
-from .gnucash_xml import MAX_UPLOAD
 from .graph import Data, Graph, content, fingerprint, resolver
 from .records import (
   BillGenerateResult,
@@ -62,27 +59,22 @@ def failure(error: Problem):
   return JSONResponse(status_code=error.status, content={"issues": error.issues})
 
 
-async def mutate(  # noqa: PLR0913
+async def mutate(
   operation: Operation,
   *,
   scope: str,
   key: str | None,
   args: object = None,
-  supplied: list[str] | None = None,
   book: int | None = None,
-  lock: str | None = None,
-  admit_jobs: bool = False,
 ):
   identity = fingerprint({"scope": scope, "key": key}) if key is not None else None
   digest = fingerprint({"args": args}) if identity is not None else None
   try:
-    async with graph_uow(admit_jobs=admit_jobs) as uow:
+    async with graph_uow() as uow:
       graph = Graph(uow)
       if book is not None:
         await graph.lock_book(book)
         await graph.block(book, "book")
-      if lock is not None:
-        await graph.lock(lock)
       if identity is not None:
         # A book-scoped receipt is already serialized by its book lock.
         if book is None:
@@ -92,20 +84,14 @@ async def mutate(  # noqa: PLR0913
         )
         if rows:
           receipt = content(rows[0])
-          # Older commit receipts only stored the normalized values.
-          if receipt["digest"] != digest or receipt.get("supplied", supplied) != supplied:
+          if receipt["digest"] != digest:
             fail("Idempotency-Key", "key was already used with different input", 409)
           return receipt["response"]
       response = await operation(graph)
       if identity is not None:
-        record: dict[str, object] = {
-          "identity": identity,
-          "digest": digest,
-          "response": response,
-        }
-        if supplied is not None:
-          record["supplied"] = supplied
-        await graph.add("request", record, book)
+        await graph.add(
+          "request", {"identity": identity, "digest": digest, "response": response}, book
+        )
       return response
   except Problem as error:
     return failure(error)
@@ -546,124 +532,15 @@ async def issued(book: ID, identity: ID, format: Format = "json"):
   return rendered(result, format)
 
 
-async def accepted_import(result: Data | JSONResponse):
-  if isinstance(result, JSONResponse):
-    return result
-  if "status" not in result:
-    # Idempotency receipts from synchronous imports still point to the same import.
-    identity = result["id"]
-    result = await read(lambda graph: import_jobs.current(graph, identity), admit_jobs=True)
-    if isinstance(result, JSONResponse):
-      return result
-  return JSONResponse(
-    status_code=202,
-    content=result,
-    headers={"Location": f"/accounting/imports/gnucash/{result['id']}", "Retry-After": "1"},
-    background=BackgroundTask(JobManager.notify_worker),
-  )
-
-
-@api.post("/imports/gnucash", status_code=202)
-async def preview_import(  # noqa: PLR0913
-  request: Request,
-  book_id: ID | None = None,
-  name: str = "GnuCash",
-  base_currency: str | None = None,
-  retain_source: bool = True,
-  key: Key = None,
-):
-  from hashlib import sha256
-
-  from pydantic import ValidationError
-
-  try:
-    options = gnucash.ImportOptions(
-      book_id=book_id, name=name, base_currency=base_currency, retain_source=retain_source
-    )
-  except ValidationError as error:
-    return JSONResponse(
-      status_code=422,
-      content={"issues": error.errors(include_context=False, include_url=False)},
-    )
-  data = bytearray()
-  async for chunk in request.stream():
-    if len(data) + len(chunk) > MAX_UPLOAD:
-      return JSONResponse(
-        status_code=413,
-        content={"issues": [{"field": "file", "message": "upload exceeds size limit"}]},
-      )
-    data.extend(chunk)
-  raw = bytes(data)
-
-  async def submit(graph: Graph):
-    identity = await gnucash.stage_source(graph, raw, options)
-    return await import_jobs.enqueue(graph, identity, action="preview")
-
-  return await accepted_import(
-    await mutate(
-      submit,
-      scope="imports/gnucash",
-      key=key,
-      args={**options.model_dump(), "sha256": sha256(raw).hexdigest()},
-      admit_jobs=True,
-    )
-  )
-
-
 @api.get("/imports/gnucash/{identity}")
 async def import_result(identity: ID):
-  return await read(lambda graph: import_jobs.current(graph, identity), admit_jobs=True)
-
-
-async def submit_import_attempt(
-  action: Literal["commit", "retry"],
-  identity: int,
-  body: import_jobs.CommitOptions,
-  key: str | None,
-):
-  return await accepted_import(
-    await mutate(
-      lambda graph: import_jobs.enqueue(
-        graph,
-        identity,
-        action=action,
-        rates=body.rates if "rates" in body.model_fields_set else None,
-      ),
-      scope=f"imports/gnucash/{identity}/{action}",
-      lock=f"import-request:{identity}",
-      key=key,
-      # Missing rates reuse a previous attempt. An explicit {} replaces them.
-      # Keep the existing digest readable by older extensions in both cases.
-      args=body.model_dump(exclude_unset=action == "retry"),
-      supplied=sorted(body.model_fields_set) if action == "commit" else None,
-      admit_jobs=True,
-    )
-  )
-
-
-@api.post("/imports/gnucash/{identity}/commit", status_code=202)
-async def commit_import(
-  identity: ID,
-  body: import_jobs.CommitOptions = import_jobs.CommitOptions(),
-  key: Key = None,
-):
-  return await submit_import_attempt("commit", identity, body, key)
-
-
-@api.post("/imports/gnucash/{identity}/retry", status_code=202)
-async def retry_import(
-  identity: ID,
-  body: import_jobs.CommitOptions = import_jobs.CommitOptions(),
-  key: Key = None,
-):
-  return await submit_import_attempt("retry", identity, body, key)
+  return await read(lambda graph: gnucash.receipt(graph, identity), admit_jobs=True)
 
 
 @api.get("/imports/gnucash/{identity}/source")
 async def download_source(identity: ID):
   async def fetch(graph):
-    source = await gnucash.source_block(graph, identity)
-    data = await gnucash.source_bytes(graph, source)
+    data = await gnucash.source_bytes(graph, identity)
     compressed = data.startswith(b"\x1f\x8b")
     return Response(
       data,

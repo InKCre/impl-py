@@ -1,4 +1,4 @@
-"""Rules that must agree wherever vouchers are posted, imported, summarized or traced."""
+"""Rules that must agree wherever vouchers are posted, summarized or traced."""
 
 from fractions import Fraction
 from typing import Any, cast
@@ -7,9 +7,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 import pytest
 
-from extensions.accounting import catalog, gnucash, journal, settlements
+from extensions.accounting import catalog, journal, settlements
 from extensions.accounting.domain import Book, Commodity, Definition, Problem
-from extensions.accounting.gnucash_xml import Parsed
 from extensions.accounting.graph import Graph, content
 from extensions.accounting.program import PROGRAM
 from app.business.extension_program.contract import ProgramContext
@@ -294,120 +293,21 @@ async def test_rest_and_program_share_incomplete_foreign_drafts(rest: Rest):
     assert posted["state"] == "posted" and posted["lines"][0]["base_value"] == "72"
 
 
-def imported(quantity, state="posted"):
-  unit = ("CURRENCY", "CNY")
-  account = {
-    "postable": True,
-    "cash": False,
-    "inactive": False,
-    "cash_flow": None,
-    "source_code": "",
-    "parent": "",
-    "unit": unit,
-    "scu": 100,
-    "lots": [],
-  }
-  line = {
-    "memo": "",
-    "cash_flow": None,
-    "reconcile_state": "n",
-    "lot": "",
-    "reconcile_date": None,
-    "slots": {},
-  }
-  return Parsed(
-    guid=uuid4().hex,
-    commodities={unit: 100},
-    accounts={
-      "a": {
-        **account,
-        "guid": "a",
-        "name": "应收",
-        "kind": "RECEIVABLE",
-        "category": "asset",
-        "open_items": True,
-      },
-      "i": {
-        **account,
-        "guid": "i",
-        "name": "收入",
-        "kind": "INCOME",
-        "category": "income",
-        "open_items": False,
-      },
-    },
-    transactions={
-      "t": {
-        "guid": "t",
-        "memo": "",
-        "date": "2026-12-05",
-        "original_number": "",
-        "unit": unit,
-        "kind": "normal",
-        "state": state,
-        "void_reason": None,
-        "slots": {},
-        "lines": [
-          {
-            **line,
-            "external_guid": "1",
-            "account_guid": "a",
-            "side": "debit",
-            "value": "10000",
-            "quantity": quantity,
-          },
-          {
-            **line,
-            "external_guid": "2",
-            "account_guid": "i",
-            "side": "credit",
-            "value": "10000",
-            "quantity": "10000",
-          },
-        ],
-      }
-    },
-  )
-
-
 @pytest.mark.database
-async def test_imports_use_the_same_amount_rules_and_stay_reversible(rest: Rest):
+async def test_exact_amounts_and_reversal_of_receivables_without_a_party(rest: Rest):
+  body = rest.entry("2026-12-01", "cash", "income", "1/3")
+  body["lines"][0]["quantity"] = "1/4"
+  draft = await rest("POST", "/transactions", body)
+  await rest("POST", f"/transactions/{draft['id']}/post", {}, status=422)
+
+  sale = await rest.post("2026-12-01", "cash", "income", "1/3")
+  # GnuCash receivables may predate the requirement to name a party.
   async with graph_uow() as uow:
     graph = Graph(uow)
-    options = gnucash.ImportOptions(base_currency="CNY")
-    overview, *_ = await gnucash.assess(graph, imported("9999"), options)
-    assert not overview["can_commit"]
-    problem = next(item for item in overview["issues"] if item["field"] == "quantity")
-    assert (problem["guid"], problem["line"]) == ("t", 1)
-    voided, *_ = await gnucash.assess(graph, imported("9999", "void"), options)
-    assert voided["can_commit"]
-
-    parsed = imported("10000")
-    overview, _, existing, rates = await gnucash.assess(graph, parsed, options)
-    assert overview["can_commit"], overview["issues"]
-    units = await gnucash.import_commodities(graph, rest.book, parsed)
-    base = (await catalog.get_book(graph, rest.book))["base_currency_id"]
-    accounts = await gnucash.import_accounts(graph, rest.book, parsed, units, base)
-    await gnucash.import_transactions(
-      graph, rest.book, parsed, existing, rates, units, accounts, {}, None
-    )
-    parsed.accounts["a"]["unit"] = ("CURRENCY", "USD")
-    changed, *_ = await gnucash.assess(
-      graph, parsed, options.model_copy(update={"book_id": rest.book})
-    )
-    assert [(item["field"], item["guid"]) for item in changed["issues"]] == [
-      ("commodity", "a")
-    ]
-    unstated = imported("9999")
-    unstated.accounts["a"]["unit"] = unstated.accounts["i"]["unit"] = None
-    for book in (None, rest.book):
-      overview, *_ = await gnucash.assess(
-        graph, unstated, options.model_copy(update={"book_id": book})
-      )
-      assert not overview["can_commit"]
-  # GnuCash does not require a party on receivables, and history cannot gain one.
-  [voucher] = (await rest("GET", "/transactions"))["rows"]
-  await rest.reverse(voucher["id"])
+    account = await graph.block(rest.accounts["cash"], "account")
+    await graph.write(account, {**content(account), "cash": False, "open_items": True})
+  reversal = await rest.reverse(sale["id"])
+  assert reversal["lines"][0]["value"] == "-1/3"
 
 
 def test_definitions_reject_rows_a_statement_cannot_calculate():

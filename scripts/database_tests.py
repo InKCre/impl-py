@@ -10,7 +10,7 @@ pdm run test:database --isolated --with-offline
 pdm run test:mail
   验收邮件采集、回填和附件。需要 Dovecot 2.4。
 pdm run test:accounting
-  验收会计全年流程和 GnuCash 导入。
+  验收会计全年流程和报表导出。
 pdm run test:bill-scale
   在独占库测量 3500 条模拟流水的导入、复核和过账。
 pdm run test:database

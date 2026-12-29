@@ -104,16 +104,7 @@ docker run --rm --pull never "$(jq -er .image "$receipt")" python scripts/contai
 
 在 Python 工作树根目录运行 `pdm run test:accounting`。命令每次启动新的隔离库，在本机临时端口加载当前会计扩展源码。无需手工安装扩展或指定 Peer 凭据。加 `-s` 可看分步结果与请求日志。
 
-这项验收单独运行。它从 [GnuCash 仓库](https://github.com/Gnucash/gnucash)下载三份固定版本的公开样本，先核对文件摘要，再检查 300 组余额和[全年账例](../../scripts/accounting/annual-example.md)。离线时，设置 `INKCRE_TEST_GNUCASH_DIR` 指向含[这三份原文件](../../tests/extensions/accounting/annual.py)的目录。脚本只读取指定文件，校验失败会在上传前停止。
-
-余额不符时，按断言中的样本名、截止日和科目 GUID 查原账。用[独立核算脚本](../../scripts/accounting/gnucash_totals.py)只读 XML v2 或 gzip 文件，不需要安装依赖、启动 Peer 或连接数据库。以下命令核对公开样本的两个期末，结果仅输出到本机终端。
-
-```bash
-python3 scripts/accounting/gnucash_totals.py "$INKCRE_TEST_GNUCASH_DIR/sample1.gnucash" \
-  --as-of 2010-12-31 --as-of 2018-02-28
-```
-
-`--as-of` 包含当日，省略时取最后一个未作废的过账日。按 `accounts` 中的 GUID 查 `quantity_by_account` 的份额，再按同一 GUID 和币种查 `value_by_account_and_currency` 的金额。两者都保留精确分数。报表断言会标出报表名和期间，溯源金额不符时还会给出行号或行键。加 `-vv` 可以展开完整差异。
+这项验收单独运行，无需下载外部样本。它按[全年手算账例](../../scripts/accounting/annual-example.md)核对凭证、对账、核销、结账、四张报表的逐行溯源与导出，并发记账时检查连续编号和幂等冲销。
 
 ## 隔离性能基准
 
@@ -121,21 +112,19 @@ python3 scripts/accounting/gnucash_totals.py "$INKCRE_TEST_GNUCASH_DIR/sample1.g
 
 ```bash
 pdm run bench:graph --nodes 100 --iterations 30 --concurrency 4
-pdm run bench:accounting --postings 2000 --accounts 100
 pdm run bench:aggregate --postings 2000 --repetitions 5
 ```
 
 - **图读写**测每次提交一条链和批量回读所有块的耗时。预热一次后记录中位数、P95 和错误率，不含 HTTP。可用 `--output graph.json` 另存结果。
-- **账务导入**生成临时 GnuCash 文件，测量暂存、预览、提交、试算平衡和其余三张报表。分录数与科目数均为正偶数。位置参数是**要新建的样本文件**，不能指向已有账本。
 - **图聚合**用精确分数独立计算预期余额，核对全科目和单科目聚合。默认在 `.runtime/benchmarks/aggregate/` 更新两份执行计划，保留对照时每次指定不同的 `--plan-dir`。也可用 [synthetic_ledger.py](../../scripts/accounting/synthetic_ledger.py) 生成 JSONL，作为位置参数代替 `--postings`。
 
-两项账务基准固定使用一个连接，禁用并行查询。比较改动前后时固定数据库主机、输入和参数，记录是否经过 SSH 隧道。隔离库有 1 GiB 临时盘上限。大样本可直接运行对应脚本并手动指定已迁移的本机专用库，执行后自行回收。图读写用 `DATABASE_URL` 和 `inkcre_bench_*` 库，账务导入用 `DATABASE_URL` 和 `inkcre_stage2_bench*` 或 `inkcre_stage3_bench*` 库，图聚合用 `STAGE1_BENCH_DATABASE_URL` 和空的 `inkcre_stage1_*` 库。直连的主机、端口和库名写在 URL 主体中。
+图聚合基准固定使用一个连接，禁用并行查询。比较改动前后时固定数据库主机、输入和参数，记录是否经过 SSH 隧道。隔离库有 1 GiB 临时盘上限。大样本可直接运行对应脚本并手动指定已迁移的本机专用库，执行后自行回收。图读写用 `DATABASE_URL` 和 `inkcre_bench_*` 库，图聚合用 `STAGE1_BENCH_DATABASE_URL` 和空的 `inkcre_stage1_*` 库。直连的主机、端口和库名写在 URL 主体中。
 
 ## 账单批量测量
 
 账务数据库用例使用上文的 [empty_graph](#编写数据库测试)。单独重跑也会在用例前后清空图、任务和关联数据，避免沿用上一次的账簿和凭证。调试单个用例时把完整 pytest 节点 ID 传给 `pdm run test:database --isolated`，不要指定保有联调数据的数据库。
 
-运行 `pdm run test:bill-scale`，在独占库导入两份合成账单，预览后分批生成并过账 3,500 笔凭证。无需下载 GnuCash 样本。要把这项测量纳入整套数据库回归，可用 `INKCRE_MEASURE_BILLS=1 pdm run test:database --isolated`。
+运行 `pdm run test:bill-scale`，在独占库导入两份合成账单，预览后分批生成并过账 3,500 笔凭证。要把这项测量纳入整套数据库回归，可用 `INKCRE_MEASURE_BILLS=1 pdm run test:database --isolated`。
 
 在输出中查找 `BILL_MEASURE`。`SQL` 是驱动执行次数，`local` 是实测耗时，`projected` 是在实测基础上按每次执行另加 200 毫秒的估算。验收要求每个操作或批次的估算低于 15 秒，复核和生成回执的 JSON 合计小于 300,000 字节，并核对连续的凭证编号。详见[批量用例](../../tests/extensions/accounting/test_bills.py)。
 

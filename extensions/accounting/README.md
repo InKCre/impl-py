@@ -4,7 +4,7 @@
 
 ## 安装和启用
 
-**开发验收**可以直接运行源码。在仓库根目录用 `pdm run test:accounting` 核对[全年账例与 GnuCash 迁入](../../docs/40-deployment/development-environment.md#会计全年验收)，或用 `pdm run test:bill-scale` 测量[批量入账](../../docs/40-deployment/development-environment.md#账单批量测量)。检查扩展打包用 `pdm run check:extension-wheels`。
+**开发验收**可以直接运行源码。在仓库根目录用 `pdm run test:accounting` 核对[全年账例](../../docs/40-deployment/development-environment.md#会计全年验收)，或用 `pdm run test:bill-scale` 测量[批量入账](../../docs/40-deployment/development-environment.md#账单批量测量)。检查扩展打包用 `pdm run check:extension-wheels`。
 
 **首次在 Python Peer 上启用**时，先从该 Peer 的 Registry 确认要安装的准确发行版本，使用该 Peer 的 JWT 发出请求。
 
@@ -20,7 +20,7 @@
 
 对于可访问整个信息库的客户端，在 `core.mcp.v1` Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 
-授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。反结账、维护科目和报表定义，以及 GnuCash 导入通过 REST 操作。
+授权方法见 [MCP 部署说明](../../docs/40-deployment/mcp-sink.md)，下载链接需要先配置[公网地址](../../docs/40-deployment/downloads.md)。反结账、维护科目和报表定义，以及查看历史迁账回执通过 REST 操作。
 
 ### 月结和报表定稿
 
@@ -72,33 +72,22 @@ accounting_bill_preview(args)
 
 创建账簿时提供 `name`、`entity` 和 `base_currency`，可选 `fiscal_start_month` 及 `template`。省略 `template` 即从空账簿开始。模板里的科目和定义会复制到本账簿，可独立修改。已有账簿通过 `POST /accounting/books/{book}/templates/{template}` 补装缺失的报表定义，可使用 `PUT /accounting/books/{book}/report-definitions/{id}` 更新既有定义及科目映射。
 
-- `general` 按科目类别取数，适合 GnuCash 导入账簿和个人账簿。为收支或对方科目设置 `cash_flow` 后可以完成现金流量分类。
+- `general` 按科目类别取数，适合从 GnuCash 迁来的旧账簿和个人账簿。为收支或对方科目设置 `cash_flow` 后可以完成现金流量分类。
 - `personal-cn` 提供现金、银行卡、零钱、支付宝余额、信用卡、月付和常用收支科目。
 - `small-enterprise-cn` 包含 66 个科目及三张主表定义。资产负债表列示期末和年初余额，利润表、现金流量表的月报和季报分别列示本月或本季金额，并列本年累计金额。年报列示本年与上年金额。官方附录也给出部分行业增列及分析填列方法。到期重分类和行业增列项目须按实际账簿配置，附注和其他附表由业务另行编制。报表导出采用扩展的行列布局。科目表见附录第 1–3 页，主表和填列说明见第 68–84 页。[财会〔2011〕17 号通知](https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm) · [准则正文](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf) · [科目和报表附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
 
 在 `templates/` 增加 JSON 文件即可增加模板。公式仅能对本表前序行做加减。报表定义可按科目类别、编码、前缀、范围匹配，并可拆分往来借方和贷方余额。
 
-## GnuCash 导入
+## 从 GnuCash 迁来的账簿
 
-以原始请求体上传 XML v2 或 gzip。新原件以 Core 文件块保存，可从凭证的 `evidence` 直接打开。旧回执继续支持原件下载端点。压缩请求最多 64 MiB，解压后最多 128 MiB。XML 深度上限为 48。
+升级前，在已发布的 Accounting 0.4.0 中完成仍需处理的上传、预览、提交和失败重试，等任务结束后核对账簿与余额。保留原文件和回执 ID。升级后没有新的迁入入口，也不再执行此类任务。升级不会取消旧任务，也不会自动提交预览。同一资料库的旧版 Peer 仍可能运行这些任务。旧库的任务目录可能仍列出 `inkcre.accounting.gnucash-import.v1`。请勿从通用任务接口或定时计划新建该任务。没有旧版执行器时，它会一直等待。
 
-```text
-POST /accounting/imports/gnucash?name=示例&base_currency=CURRENCY:CNY
-POST /accounting/imports/gnucash/{id}/commit
-POST /accounting/imports/gnucash/{id}/retry
-GET  /accounting/imports/gnucash/{id}
-GET  /accounting/imports/gnucash/{id}/source
-```
+已有账簿可继续记账、冲销、对账和出报表。历史回执和保留的原文件仍可用 Peer 凭据访问。
 
-上传和提交均返回 `202 Accepted`。按 `Location` 和 `Retry-After` 查询同一导入回执，读取 `id`、`phase`、`job_id`、`status` 和 `issues`。预览任务为 `finished` 时可读科目、期间、币种、未导入内容和问题，也可发出提交请求。提交任务为 `finished` 时可读 `book_id` 和导入计数。
+- `GET /accounting/imports/gnucash/{id}` 查看当时的预览或提交结果与任务状态。
+- `GET /accounting/imports/gnucash/{id}/source` 下载留存文件。未保留或已丢失的文件返回 `404`。
 
-`book_id` 可指定已有账簿。对需要换算的凭证，在提交 JSON 中传 `{"rates":{"交易GUID":"7.125"}}`。汇率始终表示一单位交易币种对应的本位币金额。新账簿缺少可判断的本位币时，重新上传并指定 `base_currency`。后台提交在一个事务中完成，跳过已经导入的相同凭证，报告已记账 GUID 内容冲突。
-
-上传重发时复用 `Idempotency-Key`。重复的提交请求复用当前任务。省略 `rates` 时沿用该次提交已提供的汇率，显式传 `{"rates":{}}` 表示提交空表。复用同一键时须保持原写法，否则新回执返回 `409`。旧版提交回执未区分两种写法，仍按原规则重放。
-
-同一个回执可在任务失败、取消、超时或执行进程中断后调用 `/retry`，继续当前阶段。提交重试可在请求体中提供修正后的 `rates`。待执行任务由 Core 在启动后继续发现。校验失败的原因见 `issues`，后台运行异常可用 `job_id` 查询 Core Job 记录。
-
-原始文件默认以资料块保留，导入凭证可以回查原件。上传时传 `retain_source=false` 可在提交后删除该上传文件。发票、计划交易和预算只统计，账务凭证照常导入。作废凭证留痕并排除出账表，模板交易只统计，GnuCash 结账凭证计入资产负债表并排除出利润表。
+日常账单用下方 `/bills/import` 导入。
 
 ## REST API
 
@@ -127,7 +116,7 @@ GET  /accounting/imports/gnucash/{id}/source
 | `/books/{book}/reports/{definition}` | `?period=2026-12&format=json` 预览，期间也可为会计季度 `2026-Q4` 或会计年度 `2026` |
 | `…/reports/{definition}/issue`、`…/issued-reports/{id}` | 检查通过后定稿，按原定义版本和数据取回。导出支持 `json`、`csv`、`xlsx` |
 
-凭证可填写来源编号 `reference`，例如 `wechat:4200001234`。同一账簿内每个编号只能录入一次，重复时返回 `409` 和已有凭证的 ID。建议以来源名称作前缀，避免不同机构的编号相同。凭证作废或被冲销、草稿被删除后，编号可以重新使用。修改草稿时省略 `reference` 会保留原编号，传 `null` 可清除。GnuCash 导入按交易 GUID 判重，不填写来源编号。
+凭证可填写来源编号 `reference`，例如 `wechat:4200001234`。同一账簿内每个编号只能录入一次，重复时返回 `409` 和已有凭证的 ID。建议以来源名称作前缀，避免不同机构的编号相同。凭证作废或被冲销、草稿被删除后，编号可以重新使用。修改草稿时省略 `reference` 会保留原编号，传 `null` 可清除。从 GnuCash 迁来的旧凭证使用交易 GUID，没有该来源编号。
 
 草稿请求的 `lines` 至少包含 `account_id`、`side`（`debit` 或 `credit`）、`value`。同币种、同计量单位时其他金额由扩展填充。金额以字符串传递，例如 `"123.45"` 或 `"1/3"`。外币和证券须按校验提供计量数量、本位币转换条件及可选的指定差额行。辅助核算用 `dimensions` 中的角色与块 ID 表示。负金额保留原借贷方向。CSV 带 UTF-8 BOM。XLSX 将 Excel 精度范围内的金额保存为可求和的数值。超出 15 位有效数字、Excel 数值范围或无法用有限小数表达的金额以黄色标记的精确文本保存，位置列在「精度说明」工作表。
 

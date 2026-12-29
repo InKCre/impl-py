@@ -9,7 +9,6 @@ description = "Graph-backed bookkeeping and financial reporting"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 dependencies = [
-  "defusedxml>=0.7.1,<0.8",
   "fastapi>=0.139.2,<0.140.0",
   "openpyxl>=3.1.5,<4",
   "xlrd>=2.0.2,<3",

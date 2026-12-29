@@ -478,7 +478,7 @@ PROGRAM = ExtensionProgram(
   "Bookkeeping, open items, financial statements and report exports.",
   'The last expression is the script result. Use strings for amounts ("12.34", "1/3") '
   "and YYYY-MM-DD for dates. Use REST for general book setup, account or report "
-  "definition changes, reopening periods and GnuCash import.\n\n"
+  "definition changes and reopening periods.\n\n"
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
   "reversals. New vouchers reach the search index later.\n\n"
