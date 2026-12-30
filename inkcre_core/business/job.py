@@ -230,6 +230,14 @@ class JobManager:
       return await uow.jobs.get_type(type_)
 
   @classmethod
+  async def recent_by_type(
+    cls, types: tuple[JobTypeID, ...]
+  ) -> dict[JobTypeID, list[JobModel]]:
+    """Installed types mapped to their latest and most recent pending/running Jobs."""
+    async with job_uow() as uow:
+      return await uow.jobs.recent_by_type(types)
+
+  @classmethod
   async def list_types(
     cls, *, limit: int | None = None, cursor: str | None = None
   ) -> tuple[list[JobTypeModel], str | None]:

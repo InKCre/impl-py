@@ -10,6 +10,7 @@ def create_core() -> Core:
   return Core(
     settings.database_url,
     pool_pre_ping=settings.database_scale_0,
+    pool_limit=settings.database_pool_limit,
     options=CoreOptions(
       peer_id=settings.peer_id,
       peer_name=settings.peer_name,
