@@ -1,4 +1,4 @@
-"""Upgrade a personal Heroku/Neon deployment to the current stable Core release."""
+"""Upgrade a personal Heroku deployment to the current stable Core release."""
 
 import argparse
 from datetime import UTC, datetime, timedelta
@@ -121,7 +121,7 @@ def now():
   return datetime.now(UTC)
 
 
-def database_identity(value):
+def database_identity(value, *, neon=False):
   url = urlsplit(value)
   require(
     url.scheme in {"postgres", "postgresql", "postgresql+psycopg"}
@@ -132,11 +132,11 @@ def database_identity(value):
     and not {"host", "hostaddr", "port", "dbname", "service", "user"}.intersection(
       key for key, _ in parse_qsl(url.query, keep_blank_values=True)
     ),
-    "Expected a PostgreSQL URL with an explicit Neon host and database.",
+    "Expected a PostgreSQL URL with an explicit host and database.",
   )
   first, dot, remainder = url.hostname.partition(".")
   return (
-    first.removesuffix("-pooler") + dot + remainder,
+    first.removesuffix("-pooler") + dot + remainder if neon else url.hostname,
     url.port or 5432,
     unquote(url.path[1:]),
   )
@@ -198,7 +198,8 @@ class Upgrade:
       INKCRE_ENV_FILE="",
     )
     self.registry = f"registry.heroku.com/{args.app}/web"
-    self.neon = f"/projects/{args.neon_project}"
+    self.target = args.neon_project or f"postgresql://{args.postgres_target}"
+    self.neon = f"/projects/{args.neon_project}" if args.neon_project else None
     self.stage = "initialization"
     self.completed = "none"
     self.registry_status = "unchanged"
@@ -412,17 +413,26 @@ class Upgrade:
 
   def database_parent(self, checkout):
     app_url = self.heroku("config:get", "DATABASE_URL")
-    identity = database_identity(self.owner_url)
+    identity = database_identity(self.owner_url, neon=bool(self.neon))
     require(
-      identity == database_identity(app_url),
+      identity == database_identity(app_url, neon=bool(self.neon)),
       "The local owner URL and the Heroku runtime URL target different databases.",
     )
-    endpoints = self.read_json("neonctl", "api", f"{self.neon}/endpoints")["endpoints"]
-    parents = {item["branch_id"] for item in endpoints if item["host"] == identity[0]}
-    require(
-      len(parents) == 1,
-      "The target database endpoint is not uniquely in this Neon project.",
-    )
+    if self.neon:
+      endpoints = self.read_json("neonctl", "api", f"{self.neon}/endpoints")["endpoints"]
+      parents = {item["branch_id"] for item in endpoints if item["host"] == identity[0]}
+      require(
+        len(parents) == 1,
+        "The target database endpoint is not uniquely in this Neon project.",
+      )
+      parent = parents.pop()
+    else:
+      host, port, name = identity
+      require(
+        self.args.postgres_target == f"{host}:{port}/{name}",
+        "Expected PostgreSQL target does not match the owner and runtime URLs.",
+      )
+      parent = None
     probe = self.run(
       "pdm",
       "run",
@@ -437,7 +447,7 @@ class Upgrade:
       probe.returncode == 0 and probe.stdout.strip() == "ok",
       "Heroku runtime database login or current_user verification failed.",
     )
-    return parents.pop()
+    return parent
 
   def readiness(self, checkout):
     result = self.run(
@@ -614,7 +624,7 @@ class Upgrade:
         if version is None:
           source = self.output("git", "show", f"{receipt['revision']}:pyproject.toml")
           version = tomllib.loads(source)["project"]["version"]
-        if version == self.args.version and receipt["project"] == self.args.neon_project:
+        if version == self.args.version and receipt["project"] == self.target:
           self.start("ChatGPT verification")
           self.verify(active)
           self.complete()
@@ -684,12 +694,13 @@ class Upgrade:
       self.gate(checkout)
       self.complete()
 
-      self.start("Neon recovery branch")
-      self.backup(parent)
-      self.complete()
+      if self.neon:
+        self.start("Neon recovery branch")
+        self.backup(parent)
+        self.complete()
 
       self.start("Heroku release")
-      # Recheck after the Neon API round trips, which can enter the protected window.
+      # Preflight can run into the protected window.
       require(self.release_state() == state, "Heroku release changed before switching.")
       require(self.digest(self.registry) == registry_digest, "Heroku registry tag changed.")
       self.gate(checkout)
@@ -697,7 +708,7 @@ class Upgrade:
       receipt = {
         "revision": revision,
         "version": self.args.version,
-        "project": self.args.neon_project,
+        "project": self.target,
         "expected": latest + 1,
         "before": previous,
         "after": None,
@@ -760,7 +771,12 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("version", help="Stable Core version, e.g. 0.30.0")
   parser.add_argument("--app", required=True, help="Heroku app name")
-  parser.add_argument("--neon-project", required=True, help="Neon project ID")
+  target = parser.add_mutually_exclusive_group(required=True)
+  target.add_argument("--neon-project", help="Neon project ID")
+  target.add_argument(
+    "--postgres-target",
+    help="Direct PostgreSQL host:port/database, without a recovery branch",
+  )
   parser.add_argument(
     "--plan",
     "--dry-run",
@@ -807,7 +823,13 @@ def main(argv=None):
   if not (
     re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version)
     and re.fullmatch(r"[a-z][a-z0-9-]*", args.app)
-    and re.fullmatch(r"[a-z0-9-]+", args.neon_project)
+    and (
+      re.fullmatch(r"[a-z0-9-]+", args.neon_project)
+      if args.neon_project
+      else re.fullmatch(
+        r"[a-zA-Z0-9_.-]+:[0-9]+/[a-zA-Z0-9_.-]+", args.postgres_target or ""
+      )
+    )
     and 1 <= args.block_minutes < 360
   ):
     parser.error(
@@ -815,6 +837,16 @@ def main(argv=None):
     )
 
   if args.plan:
+    destination = (
+      f"Neon project {args.neon_project}"
+      if args.neon_project
+      else f"PostgreSQL {args.postgres_target}"
+    )
+    recovery = (
+      "Create and read back a compute-free Neon branch expiring in seven days."
+      if args.neon_project
+      else "Direct PostgreSQL, no automatic recovery branch."
+    )
     transfer = (
       "verify pushed composition"
       if args.skip_push
@@ -826,12 +858,12 @@ def main(argv=None):
       else "read-only contract"
     )
     print(
-      f"Plan for {args.app}, Core {args.version}, Neon project {args.neon_project}:\n"
+      f"Plan for {args.app}, Core {args.version}, {destination}:\n"
       f"1. Match version/stable/source SHA manifests and OCI revision.\n"
       f"2. {transfer}.\n"
       f"3. Preflight the matching local source and database ({catalog}).\n"
       f"4. Require no active Jobs and avoid 00:00/12:00 UTC by {args.block_minutes} min.\n"
-      "5. Create and read back a compute-free Neon branch expiring in seven days.\n"
+      f"5. {recovery}\n"
       "6. Release web, verify ChatGPT and print recovery information."
     )
     return 0

@@ -73,6 +73,8 @@ elif tool == "heroku":
   assert owner is None
   if event == "config:get":
     value = "postgres://core:runtime-secret@ep-test-pooler.region.neon.tech/db"
+    if case == "direct":
+      value = "postgres://core:runtime-secret@db.example:11274/inkcre"
     if case == "wrong-db":
       value += "-other"
   elif event == "releases":
@@ -122,7 +124,7 @@ elif tool == "pdm":
     assert "SET TRANSACTION READ ONLY" in args[3]
     assert "CORE_RUNTIME_ROLE" in args[3]
     assert "runtime-secret" in owner and "owner-secret" not in owner
-    assert "PGOPTIONS" not in os.environ, "Neon's pooler rejects startup options"
+    assert ("PGOPTIONS" in os.environ) == (case == "direct")
     event, value = "runtime-login", "wrong role" if case == "runtime-role" else "ok"
   else:
     assert "owner-secret" in owner
@@ -265,6 +267,39 @@ def test_upgrade_orders_transfer_contract_and_recent_backup(fake_services, capsy
   out = capsys.readouterr().out
   assert "released v8" in out
   assert "heroku releases:rollback v7 --app example-app" in out
+
+
+def test_direct_postgres_checks_identity_and_reuses_verification(
+  fake_services, monkeypatch
+):
+  tmp = fake_services
+  monkeypatch.setenv("FAKE_CASE", "direct")
+  target = "db.example:11274/inkcre"
+  monkeypatch.setenv("MIGRATION_DATABASE_URL", f"postgres://owner:owner-secret@{target}")
+  args = [
+    "0.30.0",
+    "--app",
+    "example-app",
+    "--state-dir",
+    str(tmp / "receipts"),
+    "--postgres-target",
+  ]
+  assert upgrade.main([*args, "other.example:11274/inkcre"]) == 1
+  assert "container:release" not in events(tmp)
+  assert upgrade.main([*args, target]) == 0
+  assert upgrade.main([*args, target]) == 0
+  log = events(tmp)
+  assert "runtime-login" in log
+  assert "project-endpoints" not in log and "backup" not in log
+  assert log.count("container:release") == 1
+  assert log.count("verify") == 2
+
+
+def test_direct_postgres_keeps_pooler_suffix():
+  assert (
+    upgrade.database_identity("postgres://user@db-pooler.example/test")[0]
+    == "db-pooler.example"
+  )
 
 
 def test_plan_runs_no_external_commands_and_creates_no_state(fake_services, monkeypatch):

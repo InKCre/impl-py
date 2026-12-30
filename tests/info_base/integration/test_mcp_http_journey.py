@@ -1196,7 +1196,10 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             created = response["job"]
             assert created["status"] == "pending"
             assert (await read_job(created["id"]))["status"] == "pending"
-            assert (await call("lexical_index_status"))["maintain"]["pending"] == created
+            pending = (await call("lexical_index_status"))["maintain"]
+            assert pending["latest"] == pending["pending"] == created
+            assert pending["running"] is None
+            assert pending["job_type_installed"] is True
             JobManager.start()
             try:
               assert await JobManager.run(created["id"])

@@ -77,14 +77,19 @@ class Core:
     *,
     options: CoreOptions | None = None,
     pool_pre_ping: bool = False,
+    pool_limit: int | None = None,
   ) -> None:
     self.options = options or CoreOptions()
     self._owns_engine = isinstance(database, str)
-    self.engine = (
-      create_async_engine(database, pool_pre_ping=pool_pre_ping, hide_parameters=True)
-      if isinstance(database, str)
-      else database
-    )
+    if pool_limit is not None and (pool_limit < 1 or not self._owns_engine):
+      raise ValueError("pool_limit requires a positive limit and a Core-owned engine")
+    if isinstance(database, str):
+      pool = {} if pool_limit is None else {"pool_size": pool_limit, "max_overflow": 0}
+      self.engine = create_async_engine(
+        database, pool_pre_ping=pool_pre_ping, hide_parameters=True, **pool
+      )
+    else:
+      self.engine = database
     self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
     self.on_transaction: Callable[[AsyncSession], None] | None = None
     self.statement_sessions = (

@@ -142,3 +142,18 @@ def test_job_execution_keeps_logging_when_woken_by_a_quiet_poll(async_runner, mo
       ENABLE_LOG_BACKEND.reset(token)
 
   async_runner.run(run())
+
+
+def test_owned_connection_limit_prevents_temporary_overflow(async_runner):
+  url = "postgresql+psycopg://owned:x@127.0.0.1:1/test"
+  with pytest.raises(ValueError, match="positive"):
+    Core(url, pool_limit=0)
+  with patch(
+    "inkcre_core.context.create_async_engine", wraps=create_async_engine
+  ) as create:
+    core = Core(url, pool_limit=4)
+    assert create.call_args.kwargs["pool_size"] == 4
+    assert create.call_args.kwargs["max_overflow"] == 0
+    with pytest.raises(ValueError, match="Core-owned"):
+      Core(core.engine, pool_limit=4)
+    async_runner.run(core.aclose())

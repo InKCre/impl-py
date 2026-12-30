@@ -359,34 +359,27 @@ async def read_system_resources(
 
 
 async def lexical_job_status() -> dict:
-  async def latest(job_type: str, status: JobStatus | None = None) -> dict | None:
-    rows, _ = await JobManager.list_jobs(type_=job_type, status=status, limit=1)
-    return job_view(rows[0]) if rows else None
-
-  async def by_operation(job_type: str) -> dict:
-    newest, pending, running, installed = await asyncio.gather(
-      latest(job_type),
-      latest(job_type, JobStatus.PENDING),
-      latest(job_type, JobStatus.RUNNING),
-      JobManager.get_type(job_type),
-    )
-    return {
-      "latest": newest,
-      "pending": pending,
-      "running": running,
-      "job_type_installed": installed is not None,
-    }
-
-  maintain, rebuild, automatic, coverage = await asyncio.gather(
-    by_operation(LEXICAL_MAINTAIN_JOB_TYPE),
-    by_operation(LEXICAL_REBUILD_JOB_TYPE),
-    by_operation(LEXICAL_AUTO_MAINTAIN_JOB_TYPE),
+  operations = {**LEXICAL_JOB_TYPES, "automatic": LEXICAL_AUTO_MAINTAIN_JOB_TYPE}
+  jobs, coverage = await asyncio.gather(
+    JobManager.recent_by_type(tuple(operations.values())),
     LexicalRetrievalManager.projection_coverage(),
   )
+
+  def by_operation(job_type: str) -> dict:
+    rows = jobs.get(job_type, [])
+    return {
+      "latest": job_view(rows[0]) if rows else None,
+      "pending": next(
+        (job_view(row) for row in rows if row.status == JobStatus.PENDING), None
+      ),
+      "running": next(
+        (job_view(row) for row in rows if row.status == JobStatus.RUNNING), None
+      ),
+      "job_type_installed": job_type in jobs,
+    }
+
   return {
-    "maintain": maintain,
-    "rebuild": rebuild,
-    "automatic": automatic,
+    **{name: by_operation(job_type) for name, job_type in operations.items()},
     "coverage": coverage.model_dump(mode="json"),
     "has_missing_or_stale_projection": coverage.missing or coverage.stale,
   }

@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     ...,
     description="PostgreSQL database connection URL",
   )
+  database_pool_limit: int | None = Field(
+    default=None,
+    gt=0,
+    description="Maximum simultaneous SQLAlchemy pool connections per Core process.",
+  )
   database_scale_0: bool = Field(
     default=False,
     description=(

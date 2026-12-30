@@ -28,6 +28,36 @@ class JobRepository(Repository):
   async def get_type(self, type_: str) -> JobTypeModel | None:
     return await self._session.get(JobTypeModel, type_)
 
+  async def recent_by_type(self, types: Sequence[str]) -> dict[str, list[JobModel]]:
+    """Return each installed type's latest, pending and running Jobs, newest first."""
+    latest = sqlalchemy.func.max(_JOBS.c.id)
+    ids = (
+      sqlalchemy.select(
+        _JOBS.c.type,
+        latest.label("latest"),
+        latest.filter(_JOBS.c.status == JobStatus.PENDING).label("pending"),
+        latest.filter(_JOBS.c.status == JobStatus.RUNNING).label("running"),
+      )
+      .where(_JOBS.c.type.in_(types))
+      .group_by(_JOBS.c.type)
+      .subquery()
+    )
+    type_id = sqlmodel.col(JobTypeModel.id)
+    statement = (
+      sqlalchemy.select(type_id, JobModel)
+      .select_from(JobTypeModel)
+      .outerjoin(ids, ids.c.type == type_id)
+      .outerjoin(JobModel, _JOBS.c.id.in_([ids.c.latest, ids.c.pending, ids.c.running]))
+      .where(type_id.in_(types))
+      .order_by(_JOBS.c.id.desc())
+    )
+    result: dict[str, list[JobModel]] = {}
+    for type_, job in await self._session.execute(statement):
+      jobs = result.setdefault(type_, [])
+      if job is not None:
+        jobs.append(job)
+    return result
+
   async def try_admission_lock(self, name: str) -> bool:
     return bool(
       await self._session.scalar(
