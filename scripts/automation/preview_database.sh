@@ -3,7 +3,15 @@
 source "$(dirname "$0")/_common.sh"
 
 case "${1:-}" in
-  expiration)
+  prepare)
+    for name in NEON_API_KEY NEON_PROJECT_ID NEON_BRANCH_NAME; do require_env "$name"; done
+    source "$(dirname "$0")/_neon.sh"
+    load_neon_inventory "https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID"
+    if [ "$branch_count" -ge "$((branch_limit - NEON_RECOVERY_SLOTS))" ] &&
+      ! jq -e --arg name "$NEON_BRANCH_NAME" 'any(.[]; .name == $name)' <<<"$branches" >/dev/null; then
+      echo "Neon uses $branch_count/$branch_limit branches. Keep $NEON_RECOVERY_SLOTS slots for maintenance and restore. Reuse an existing preview or wait for a branch to expire." >&2
+      exit 1
+    fi
     expires_at="$(
       python3 -c 'from datetime import UTC, datetime, timedelta; print((datetime.now(UTC) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))'
     )"
@@ -49,5 +57,5 @@ EOF
     "${cli[@]}" branches delete "$branch_id" --project-id "$NEON_PROJECT_ID" \
       --no-analytics --no-color
     ;;
-  *) echo "usage: $0 expiration|summarize|cleanup" >&2; exit 2 ;;
+  *) echo "usage: $0 prepare|summarize|cleanup" >&2; exit 2 ;;
 esac

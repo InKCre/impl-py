@@ -2,14 +2,7 @@
 
 source "$(dirname "$0")/_common.sh"
 
-neon_get() {
-  if ! curl --fail --silent --show-error --max-time 30 \
-    --header "Authorization: Bearer $NEON_API_KEY" \
-    --header 'Accept: application/json' "$1"; then
-    printf 'Could not read Neon state at %s; check the HTTP error and project access.\n' "$1" >&2
-    return 1
-  fi
-}
+source "$(dirname "$0")/_neon.sh"
 
 neon_write() (
   local method="$1" url="$2" body="$3" action="$4" response_file http_status provider_error
@@ -44,22 +37,6 @@ neon_write() (
       ;;
   esac
 )
-
-list_neon_branches() {
-  local url="$1/branches?limit=100" page cursor="" next
-  while :; do
-    page="$(neon_get "$url")"
-    jq -ce '.branches | arrays' <<<"$page"
-    next="$(jq -er '(.pagination.next // "") | strings | @uri' <<<"$page")"
-    [ -n "$next" ] || break
-    if [ "$next" = "$cursor" ]; then
-      echo 'Neon repeated its branch pagination cursor; the inventory is incomplete.' >&2
-      return 1
-    fi
-    cursor="$next"
-    url="$1/branches?limit=100&cursor=$cursor"
-  done
-}
 
 wait_for_neon_operations() {
   local api="$1" response="$2" operation_ids operation_id operation operation_status
@@ -224,11 +201,7 @@ case "${1:-}" in
 
     branch_name="core-py-maintenance-$GITHUB_RUN_ID"
     api="https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID"
-    project="$(neon_get "$api")"
-    branch_pages="$(list_neon_branches "$api")"
-    branches="$(jq -cs 'add' <<<"$branch_pages")"
-    branch_count="$(jq -er 'length' <<<"$branches")"
-    branch_limit="$(jq -er '.project.owner.branches_limit | numbers' <<<"$project")"
+    load_neon_inventory "$api"
     {
       printf '### Existing Neon maintenance recovery branches\n\n'
       printf 'Neon branch usage: %s of %s.\n\n' "$branch_count" "$branch_limit"
@@ -240,7 +213,7 @@ case "${1:-}" in
       ' <<<"$branches"
       printf '\nReview the originating run and current recovery needs before changing a historical branch.\n'
     } | append_summary
-    if [ "$branch_count" -gt "$((branch_limit - 2))" ]; then
+    if [ "$branch_count" -gt "$((branch_limit - NEON_RECOVERY_SLOTS))" ]; then
       echo "Neon branch quota cannot reserve both the maintenance backup and a preserved recovery branch" >&2
       exit 1
     fi
