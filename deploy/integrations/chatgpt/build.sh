@@ -4,7 +4,7 @@ base="${1:?usage: build.sh CORE_IMAGE OUTPUT_IMAGE [CONTEXT]}"
 output="${2:?usage: build.sh CORE_IMAGE OUTPUT_IMAGE [CONTEXT]}"
 context="${3:-$(dirname "$0")}"
 if [ "$base" = "$output" ]; then
-  echo 'Core input and composition output must have distinct tags' >&2
+  echo 'Python App input and composition output must have distinct tags' >&2
   exit 2
 fi
 docker build --platform linux/amd64 --provenance=false \

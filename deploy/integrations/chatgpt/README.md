@@ -4,6 +4,9 @@
 
 ## 升级现有 Heroku 部署
 
+该命令专用于 Heroku。发布、验收与回滚由 `heroku_release.py` 处理。
+`database.py` 根据显式参数选择数据库，只有 Neon 模式识别池化端点别名、查询分支和创建恢复点。
+
 在本机从 impl-py 工作树运行。需要 Python 3.12、PDM、能构建 `linux/amd64` 的 Docker
 及 Buildx、已登录的 Heroku CLI 和 Heroku Container Registry，Neon 部署还需要支持 `neonctl api` 的 Neon CLI。现有 Heroku 应用应已配置 ChatGPT 集成。通过本机的凭据管理方式向进程提供
 `MIGRATION_DATABASE_URL`（数据库属主连接）。数据库命令和属主连接均留在本机。
@@ -19,7 +22,7 @@ python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
 对于 Aiven 等直连 PostgreSQL 部署，两条命令均将 `--neon-project <neon-project-id>`
 替换为 `--postgres-target db.example.org:11274/inkcre`，填写实际主机、端口和库名。
 此参数不包含凭据。属主连接和 Heroku 运行连接必须指向同一个明确指定的目标。
-直连模式不调用 Neon，也不会自动创建恢复点。若需要回退数据，请在升级前另行备份。
+直连模式无需 Neon CLI，按完整主机名核对目标，也不会自动创建恢复点。若需要回退数据，请在升级前另行备份。
 跨库切换后不要直接回滚到仍指向旧库的 Heroku release，否则将看不到切换后的新写入。
 
 用实际的 stable 版本替换示例版本。计划模式也可写作 `--dry-run`，仅打印顺序。
@@ -27,7 +30,7 @@ python3.12 -m deploy.integrations.chatgpt.upgrade 0.30.0 \
 PDM 依赖。构建、推送、读取镜像清单和拉取镜像遇到瞬时网络故障时，各子步骤从首次尝试起
 默认有 480 秒可启动重试。等待从 10 秒起逐次翻倍，最多 60 秒，每次等待前打印进度。
 用 `--transfer-retry-seconds` 调整预算，设为 `0` 可关闭重试。已启动的尝试仍按 Docker 命令的超时限制执行。
-若已用本命令或 `build.sh` 推送由同一 Core 摘要构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Core 输入需写作
+若已用本命令或 `build.sh` 推送由同一 Python App 摘要构建的组合镜像，可用 `--skip-push`。用 `build.sh` 单独构建时，Python App 输入需写作
 `ghcr.io/inkcre/impl-py@sha256:…`。命令会从 registry 读回并检查组合镜像和启动命令。
 
 默认要求完整数据库契约通过。仅当内置目录单项失败时，显式传入
@@ -36,7 +39,7 @@ PDM 依赖。构建、推送、读取镜像清单和拉取镜像遇到瞬时网�
 30 分钟。发布前两次核对窗口及 pending/running Job。升级期间请让此命令独占该应用的
 镜像推送及发布，并避免另行启动 Job。
 
-切换前用 Heroku 的运行连接在本机执行只读登录核验，确认 `current_user` 为 Core 运行角色。
+切换前用 Heroku 的运行连接在本机执行只读登录核验，确认 `current_user` 为 Python App 运行角色。
 Heroku 有待处理 release 时会等待。新的升级和回滚以仍生效的成功 release 为基准。
 
 运行会逐步报告已完成阶段、registry、目录和 Heroku 发布状态。发布结果写至
@@ -51,5 +54,5 @@ Heroku 有待处理 release 时会等待。新的升级和回滚以仍生效的�
 扩展未恢复且等待超时时，会列出仍待恢复的扩展及其版本。核验从同一应用读取 `JWT_SECRET`，仅用于签发短时状态查询令牌。
 
 输出中的 Heroku 回滚命令会恢复先前 release 的镜像和配置，运行前应检查之后的配置改动。
-若同步过内置目录，回退旧 Core 前还需用旧提交核对其数据库契约。Neon 恢复分支无计算
+若同步过内置目录，回退旧 Python App 前还需用旧提交核对其数据库契约。Neon 恢复分支无计算
 端点且七天到期，恢复数据需另行决定，恢复点之后的写入会丢失。
