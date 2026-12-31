@@ -1,12 +1,12 @@
 # 会计扩展
 
-`inkcre/accounting` 是 Python Peer 的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.24 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
+`inkcre/accounting` 是 InKCre Python 实现中的第一方会计扩展，默认停用。它在同一个 InKCre 信息库中保存账簿、凭证、独立分录和原始资料关系。运行需要兼容的 `core-py`（`>=0.3.24 <0.4.0`）。扩展使用 `openpyxl` 和 `xlrd` 读取账单。
 
 ## 安装和启用
 
-将扩展 wheel 安装到 Peer 使用的 Python 环境。Peer 需要从配置的扩展 Registry 解析同一个版本的 Python 分发元数据。选定版本后，扩展保持停用，直至执行启用操作。
+Python 服务需要从配置的扩展 Registry 解析与已安装 wheel 版本一致的 Python 分发元数据。选定版本后，扩展保持停用，直至执行启用操作。
 
-1. 在 Peer 使用的 Python 环境安装带分发元数据的 `inkcre-ext-accounting` wheel。
+1. 在运行 InKCre 服务的 Python 环境中安装带分发元数据的 `inkcre-ext-accounting` wheel。
 2. 使用 Peer JWT 请求 `POST /extensions/inkcre/accounting/selection`，请求体为 `{"version":"0.1.0","distribution":"python"}`。使用 Registry 中实际可用的版本。
 3. 请求 `POST /extensions/inkcre/accounting/enable`。状态返回 `running: true` 后，请求 `GET /accounting/templates` 验证。
 

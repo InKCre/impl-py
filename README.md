@@ -1,4 +1,4 @@
-# InKCre · Python server, CLI and MCP server
+# InKCre · Python SDK, MCP server and CLI
 
 [InKCre](https://github.com/InKCre) is a self-hosted personal knowledge base for people, apps and AI agents.
 Collect email, RSS feeds, notes and bookmarks. Connect what you learn across sources, keep the evidence behind a conclusion, and use it in another app or a new conversation.
@@ -33,6 +33,8 @@ pdm run python -m extensions.mail.import_archive /path/to/message.eml
 
 ## 运行与开发
 
-这个仓库维护 Python 核心库、数据库迁移、HTTP 服务、`inkcre-cli` 和[第一方扩展](extensions)。每个例子都需要启用相应扩展，并授予相应权限。
+InKCre 的 Python 实现包括 [Core SDK](inkcre_core)、支持 MCP 的 [HTTP 服务](app)和 [`inkcre-cli`](cli)。你可以在自己的 Python 程序中直接使用 `inkcre_core`，也可以部署现成的服务。
+
+这个仓库还维护共享数据库的迁移和[第一方扩展](extensions)。试用上面的例子前，请启用相应扩展并授予所需权限。
 
 [自部署与维护](docs/40-deployment/README.md) · [CLI](cli/README.md) · [MCP 授权与排查](docs/40-deployment/mcp-sink.md) · [实现文档](docs/index.md) · [参与贡献](CONTRIBUTING.md)
