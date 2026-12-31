@@ -181,11 +181,12 @@ def imap_server(mode, delays=None):
       worker.join()
 
 
-async def query_mail(
+async def query_mail(  # noqa: PLR0913
   server,
   query,
   *,
   source_id=1,
+  source_block=None,
   password=TEST_SECRET,
   exclude=False,
   **options,
@@ -193,6 +194,7 @@ async def query_mail(
   port = server.server_address[1]
   source = SourceModel(
     id=source_id,
+    block=source_block,
     type="mail",
     config={
       "parameters": {
@@ -772,3 +774,85 @@ def test_idle_capacity_evicts_oldest_source(async_runner, monkeypatch):
     for source_id in (1, 2, 2, 1):
       search(async_runner, server, "账单", source_id=source_id)
     assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 3
+
+
+@pytest.mark.database
+def test_search_links_only_collected_exact_occurrences(async_runner):
+  from extensions.mail.reconcile import MailGraphReconciler
+  from extensions.mail.schema import (
+    CanonicalEmail,
+    CanonicalMailbox,
+    MailboxFact,
+    MessageFact,
+  )
+  from inkcre_core.persistence.source.uow import source_uow
+  from inkcre_core.schemas.info_base.block import BlockForm
+
+  async def exercise(server):
+    async with source_uow() as uow:
+      anchor, unrelated = await uow.graph.blocks.create_many(
+        BlockForm(resolver="core.text.v1", content=name)
+        for name in ("search source", "other source")
+      )
+      assert anchor.id is not None
+      other_graph = MailGraphReconciler(uow, unrelated)
+      other_box = await other_graph.ensure_mailbox(
+        MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=server.validity)
+      )
+      await other_graph.reconcile_message(
+        other_box,
+        MessageFact(
+          uid=1,
+          uid_validity=server.validity,
+          root=CanonicalEmail(message_id="other@example.test"),
+        ),
+      )
+
+    async def hits():
+      page = await query_mail(server, "账单", source_block=anchor.id)
+      return {hit.locator["uid"]: hit.block for hit in page.hits}
+
+    assert await hits() == {3: None, 1: None}
+    async with source_uow() as uow:
+      mail = MailGraphReconciler(uow, anchor)
+      mailbox = await mail.ensure_mailbox(
+        MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=server.validity)
+      )
+      email = await mail.reconcile_message(
+        mailbox,
+        MessageFact(
+          uid=1,
+          uid_validity=server.validity,
+          root=CanonicalEmail(message_id="same@example.test", subject="12 月账单"),
+        ),
+      )
+      await mail.reconcile_message(
+        mailbox,
+        MessageFact(
+          uid=3,
+          uid_validity=server.validity - 1,
+          root=CanonicalEmail(message_id="stale@example.test"),
+        ),
+      )
+    assert email.id is not None
+    assert await hits() == {3: None, 1: email.id}
+
+  with imap_server("normal") as server:
+    async_runner.run(exercise(server))
+
+
+def test_fetch_part_checks_uid_validity_before_fetch(monkeypatch):
+  from unittest.mock import MagicMock
+  from extensions.mail.adapter import IMAPAdapter, MailAdapterError
+  from extensions.mail.schema import IMAPParameters
+
+  adapter = IMAPAdapter(
+    IMAPParameters(host="mail.invalid", username="test", password="test")
+  )
+  client = MagicMock()
+  client.select_folder.return_value = {b"UIDVALIDITY": 43}
+  monkeypatch.setattr(adapter, "_connected", lambda: client)
+  with pytest.raises(MailAdapterError, match="UIDVALIDITY changed"):
+    adapter._fetch_part("INBOX", 42, 1, "2")
+  client.select_folder.assert_called_once_with("INBOX", readonly=True)
+  client.fetch.assert_not_called()

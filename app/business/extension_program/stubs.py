@@ -49,7 +49,14 @@ def _definition(name: str, schema: dict[str, Any]) -> str:
   return f"class {name}(TypedDict):\n{body}"
 
 
-def extension_stub(name: str, program: ExtensionProgram, *, writable: bool) -> str:
+def extension_stub(
+  name: str,
+  program: ExtensionProgram,
+  *,
+  writable: bool,
+  overview: bool = False,
+) -> str:
+  prefix = name.replace("-", "_")
   definitions: dict[str, dict] = {}
   reads = []
   writes = []
@@ -69,17 +76,22 @@ def extension_stub(name: str, program: ExtensionProgram, *, writable: bool) -> s
       output_name = _type(output_schema)
     default = "" if input_schema.get("required") else " = ..."
     signature = (
-      f"def {name}_{function.name}(args: {input_name}{default}) -> {output_name}: ..."
+      f"def {prefix}_{function.name}(args: {input_name}{default}) -> {output_name}: ..."
     )
     if function.description:
       signature += f"  # {function.description}"
     (writes if function.writes else reads).append(signature)
+  signatures = "\n".join(
+    [*reads, *(["", "# run_extension_action only", *writes] if writes else [])]
+  )
+  types = "\n".join(_definition(key, value) for key, value in definitions.items())
+  # Keep small extensions self-contained. For large schemas, list every callable
+  # and let the caller select its complete input and output definitions.
+  if overview and len(types) > 6000:
+    return (
+      f'Use help("{name}", "function_name") for the types of one function '
+      f'or help("{name}", "*") for all types.\n\n{signatures}'
+    )
   return "\n".join(
-    [
-      "from typing import Any, Literal, NotRequired, TypedDict",
-      *(_definition(key, value) for key, value in definitions.items()),
-      "",
-      *reads,
-      *(["", "# run_extension_action only", *writes] if writes else []),
-    ]
+    ["from typing import Any, Literal, NotRequired, TypedDict", types, "", signatures]
   )

@@ -20,7 +20,7 @@ from libs.obsrv.main import get_logger
 from . import Extension
 from .adapter import create_mail_adapter
 from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_session
-from .reconcile import MailGraphReconciler
+from .reconcile import MailGraphReconciler, associate_collected_hits
 from .schema import (
   IMAPCheckpoint,
   MailBackfillConfig,
@@ -78,12 +78,16 @@ class Source(
         with search_session(
           Extension.search_sessions, self._id, setup.parameters, deadline=timeout.when()
         ) as session:
-          return await adapter.search_mailbox(session, self._id, options, exclusions)
+          page = await adapter.search_mailbox(session, self._id, options, exclusions)
     except TimeoutError as error:
       LOGGER.warning("Mail search failed: %s (timeout)", type(error).__qualname__)
       raise SourceSearchError(
         "timeout", "Mail search timed out. Retry or check Source and IMAP latency."
       ) from None
+    if source.block is not None and page.hits:
+      async with source_uow() as uow:
+        page = await associate_collected_hits(uow, source.block, page)
+    return page
 
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:
     source, setup = await self._load_effective_source()
