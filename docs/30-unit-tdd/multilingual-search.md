@@ -65,13 +65,13 @@ GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5;
 
 SELECT account, provider, purpose, count(*) AS requests, sum(input_tokens) AS tokens,
        count(*) FILTER (WHERE released_at IS NOT NULL) AS rejected,
-       coalesce(sum(settled_nusd), 0) / 1000000000.0 AS settled_usd,
-       coalesce(sum(reserved_nusd) FILTER (
-         WHERE settled_nusd IS NULL AND released_at IS NULL
+       coalesce(sum(settled_nano), 0) / 1000000000.0 AS settled_usd,
+       coalesce(sum(reserved_nano) FILTER (
+         WHERE settled_nano IS NULL AND released_at IS NULL
        ), 0) / 1000000000.0 AS held_usd
 FROM inkcre_internal.ai_cost_reservations
 WHERE currency = 'USD' AND (period = date_trunc('month', now() AT TIME ZONE 'UTC')::date
-   OR (released_at IS NULL AND settled_nusd IS NULL))
+   OR (released_at IS NULL AND settled_nano IS NULL))
 GROUP BY account, provider, purpose;
 ```
 
