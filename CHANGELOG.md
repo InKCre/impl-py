@@ -4,6 +4,14 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.0 - 2026-12-31
+
+### Added
+
+- MCP 扩展帮助支持按函数查看参数和返回类型。类型较多时默认先列出全部可用函数，可按需展开完整定义。 (#extension-help)
+- 文件支持按页读取 Unicode 文本、查看编码和行数。识别 ZIP 时会核对目录，避免将普通压缩包认作 Office 文档。 (#file-text)
+
+
 ## 0.39.2 - 2026-12-30
 
 ### Fixed

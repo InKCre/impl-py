@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkcre-ext-webdav"
-version = "0.0.0"
+version = "0.1.0"
 description = "Read existing files from a configured WebDAV collection"
 requires-python = ">=3.12,<3.13"
 license = "MIT"

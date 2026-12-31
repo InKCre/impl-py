@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.10.1 - 2026-12-31
+
+### Fixed
+
+- 实时邮件检索会返回同一来源、邮箱和 UID 有效期内已收集的邮件块。读取附件前核对 UID 有效期，避免邮箱重建后取错原件。 (#collected-message)
+
+
 ## 0.10.0 - 2026-12-29
 
 ### Added
