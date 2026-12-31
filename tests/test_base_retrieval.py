@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.ai import AIManager
+from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.schemas.graph_retrieval import PropagationOptions
 from inkcre_core.business.graph_retrieval import propagation as graph, semantic
@@ -117,7 +118,7 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
     {"weights": [{"relation": "relation:21", "weight": 0.5}], "stop": False},
   )
   read_records = semantic.get_entity_records
-  get_resolver = semantic.ResolverManager.get
+  get_resolver = ResolverManager.get
   chat = AIManager.chat
 
   async def records(nodes, relations):
@@ -131,7 +132,7 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
   def resolver(block):
     if block.id == 1 and failure == "label":
 
-      async def label():
+      async def label(*, refresh=False):
         raise RuntimeError("candidate label failed")
 
       return SimpleNamespace(get_label=label)
@@ -143,7 +144,7 @@ def test_model_failure_uses_rules_and_continues_to_next_node(monkeypatch, failur
     return await chat(model, messages, **kwargs)
 
   monkeypatch.setattr(semantic, "get_entity_records", records)
-  monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
+  monkeypatch.setattr(ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", dispatch)
   result, strategy = asyncio.run(_run_model())
   assert calls == ["block:2"]
@@ -254,7 +255,7 @@ def _configure_model(monkeypatch, output, *, requests=None):
     }, {}
 
   def resolver(block):
-    async def label():
+    async def label(*, refresh=False):
       return block.content
 
     return SimpleNamespace(get_label=label)
@@ -276,7 +277,7 @@ def _configure_model(monkeypatch, output, *, requests=None):
   monkeypatch.setattr(semantic, "configured_decision_model", config)
   monkeypatch.setattr(graph, "_edges", edges)
   monkeypatch.setattr(semantic, "get_entity_records", records)
-  monkeypatch.setattr(semantic.ResolverManager, "get", resolver)
+  monkeypatch.setattr(ResolverManager, "get", resolver)
   monkeypatch.setattr(AIManager, "chat", chat)
   return calls
 

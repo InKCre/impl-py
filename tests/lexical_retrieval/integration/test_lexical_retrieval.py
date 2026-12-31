@@ -226,11 +226,9 @@ async def _finish_automatic_batch(job_id: int) -> JobModel:
 def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   async_runner,
   job_execution,
-  monkeypatch,
 ):
   _reset()
   register_core_resolvers()
-  monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
   with TestSession() as db, db.begin():
     unavailable = seed_blocks(
       [
@@ -267,6 +265,7 @@ def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
     finished = await _finish_automatic_batch(followup.id)
     assert finished.state["next_after_block"] is None
     assert finished.state["indexed"] == finished.state["unavailable"] == 1
+    assert await lexical_job.schedule_automatic_lexical_maintenance() is None
     indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
     assert [match.block.id for match in indexed.matches] == [block.id]
 
@@ -671,3 +670,96 @@ def test_feature_evidence_has_references_without_copying_block_content(async_run
       }
 
   async_runner.run(compare())
+
+
+def test_lexical_terms_can_be_substrings_of_separate_chinese_words(async_runner):
+  _reset()
+  register_core_resolvers()
+  phrase = _text("检索 向量")
+  scattered = _text("特征检索与图导航\n向量也是一种特征")
+  _text("只包含特征检索")
+  _text("仅有向量表示")
+  escaped = _text(r"时间分配 50%_\详细表")
+  _text("时间分配 5099详细表")
+  async_runner.run(LexicalRetrievalManager.maintain())
+
+  def hits(query):
+    return async_runner.run(LexicalRetrievalManager.retrieve_local(query)).matches
+
+  assert [m.block.id for m in hits("检索 向量")] == [phrase, scattered]
+  assert [m.block.id for m in hits("向量  检索\t也是")] == [scattered]
+  assert [m.block.id for m in hits(r"时间 50%_\详")] == [escaped]
+  assert not hits("检索 不存在的特征")
+  assert hits("检索 向量")[1].evidence == "terms"
+  result = async_runner.run(LexicalRetrievalManager.retrieve_targets("向量 检索"))
+  assert {g.block.id for g in result.groups} == {phrase, scattered}
+
+
+def test_filename_survives_a_failed_read_and_content_recovers_automatically(
+  async_runner, monkeypatch, request
+):
+  from unittest.mock import AsyncMock
+  from inkcre_core.business.info_base.labels import read_labels
+  from inkcre_core.business.info_base.services import RelationService
+  from types import SimpleNamespace
+  from tests.database import seed_relation
+
+  _reset()
+  request.addfinalizer(_reset)
+  register_core_resolvers()
+  async_runner.run(StorageManager.setup_builtin_storages_async())
+  file = seed_block(
+    BlockForm(
+      storage=-4,
+      resolver="core.file.v1",
+      content=FileMetadata(filename="观测报表.csv", origin="private-origin").wrap(
+        "private-pointer"
+      ),
+    )
+  )
+  assert file.id is not None
+  companion = _text("相关记录")
+  edge = seed_relation(companion, file.id, "凭据")
+  content = AsyncMock(side_effect=TimeoutError)
+  storage = SimpleNamespace(get_raw_content=content)
+  monkeypatch.setattr(StorageManager, "get_storage_async", AsyncMock(return_value=storage))
+
+  def automatic():
+    return async_runner.run(LexicalRetrievalManager.maintain(materialize_missing=False))
+
+  def ids(query):
+    return [
+      m.block.id
+      for m in async_runner.run(LexicalRetrievalManager.retrieve_local(query)).matches
+    ]
+
+  def coverage():
+    return async_runner.run(LexicalRetrievalManager.projection_coverage())
+
+  report = automatic()
+  assert report.failed == report.indexed == 1
+  assert coverage().content_pending_count == 1
+  assert ids("观测报表") == [file.id]
+  assert not ids("private")
+  assert not ids("星间链路")
+  assert "观测报表.csv" in async_runner.run(RelationService.get_text(edge))
+  content.assert_awaited_once()
+  content.side_effect = None
+  content.return_value = "主题,描述\n星间链路,中文正文".encode()
+  assert automatic().indexed == 1
+  assert content.await_count == 2
+  assert coverage().content_pending_count == 0
+  assert ids("报表 中文") == [file.id]
+  assert ids("星间链路") == [file.id]
+  assert automatic().indexed == 0
+  assert content.await_count == 2
+  content.side_effect = TimeoutError
+  assert async_runner.run(LexicalRetrievalManager.rebuild()).failed == 1
+  assert ids("星间链路") == [file.id]
+  assert coverage().content_pending_count == 0
+
+  # Without file metadata, projected labels must still be version-safe.
+  snapshot = file.model_copy(update={"content": "private-pointer"})
+  assert async_runner.run(read_labels([snapshot])) == {file.id: "观测报表.csv"}
+  snapshot.updated_at += datetime.timedelta(seconds=1)
+  assert async_runner.run(read_labels([snapshot])) == {}

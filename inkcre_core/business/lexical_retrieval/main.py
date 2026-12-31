@@ -282,6 +282,7 @@ class LexicalRetrievalManager:
         )
       cursor = next_cursor
       projections: list[LexicalProjection] = []
+      filenames: list[LexicalProjection] = []
       for block, shallow in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
@@ -294,6 +295,7 @@ class LexicalRetrievalManager:
             projections.append(
               await cls._project(block, materialize_missing=materialize_missing)
             )
+          continue
         except _ProjectionUnavailable as error:
           report.record(block_id, "unavailable", str(error))
         except ClientResponseError as error:
@@ -302,6 +304,23 @@ class LexicalRetrievalManager:
         except Exception as error:
           logger.exception("Lexical projection failed", extra={"block": block_id})
           report.record(block_id, "failed", type(error).__name__)
+        finally:
+          # A candidate page holds every Block until it is fully consumed.
+          block.release_hydrated_content()
+        if filename := block.filename:
+          filenames.append(
+            LexicalProjection(block_id, block.updated_at, filename, None, False)
+          )
+      if filenames:
+        try:
+          async with lexical_uow() as repository:
+            await repository.upsert(
+              filenames, replace_current=False, rebuild_cutoff=None, content_pending=True
+            )
+        except Exception:
+          logger.exception(
+            "File name indexing failed", extra={"batch_size": len(filenames)}
+          )
       if projections:
         try:
           async with lexical_uow() as repository:
@@ -370,9 +389,7 @@ class LexicalRetrievalManager:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
     try:
       resolver = ResolverManager.get(block)
-      metadata = block.file_metadata
-      filename = metadata.filename if metadata else None
-      label = (filename or "").strip() or await resolver.get_label()
+      label = block.filename or await resolver.get_label()
       text = await resolver.get_text(
         context="lexical",
         materialize_missing=materialize_missing

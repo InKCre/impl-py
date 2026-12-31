@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from inkcre_core.business.ai import AIManager
-from inkcre_core.business.feature_retrieval import read_label, retrieve_features
+from inkcre_core.business.feature_retrieval import retrieve_features
 from inkcre_core.business.graph_retrieval import expand, propagate, seed_blocks
 from inkcre_core.business.graph_retrieval.decision import configured_decision_model
 from inkcre_core.business.graph_retrieval.propagation import (
@@ -21,7 +21,7 @@ from inkcre_core.business.graph_retrieval.propagation import (
 )
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.info_base.services import RelationService, get_entity_records
-from inkcre_core.business.retrieval import fuse, ranked, split_ref
+from inkcre_core.business.retrieval import fill_labels, fuse, ranked, split_ref
 from inkcre_core.business.retrieval_program.paths import match_paths
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.persistence.info_base.uow import graph_read_uow
@@ -206,18 +206,14 @@ class RetrievalHost:
   async def _pack(self, items: list[RetrievalItem]) -> list[HitRow]:
     refs = [split_ref(item.entity) for item in items]
     await self._load({identity for kind, identity in refs if kind == "block"})
+    await fill_labels(items, self.blocks, self.titles)
     packed = []
     for item, (kind, identity) in zip(items, refs, strict=True):
       block = self.blocks.get(identity) if kind == "block" else None
-      label = item.label
-      if block is not None and label is None:
-        if identity not in self.titles:
-          self.titles[identity] = await read_label(block) or item.entity
-        label = self.titles[identity]
       packed.append(
         (
           item.entity,
-          (label or item.entity)[:1024],
+          (item.label or item.entity)[:1024],
           block.resolver if block else "",
           block.created_at.isoformat() if block else "",
           item.score,
