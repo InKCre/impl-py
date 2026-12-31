@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.10.2 - 2026-12-31
+
+### Fixed
+
+- 实时检索命中已收集的邮件时，显示本地正文片段和已有附件的文件名与部件标识。读取说明补充了如何核对搜索范围和批量查看正文。 (#collected-snippet)
+
+
 ## 0.10.1 - 2026-12-31
 
 ### Fixed
