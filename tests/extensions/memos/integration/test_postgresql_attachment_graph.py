@@ -40,9 +40,7 @@ from extensions.memos.family import (
 from extensions.memos.family.graph import (
   ATTACHMENT_RESOLVER,
   MEMO_RESOLVER,
-  owned_deletion_plan,
 )
-from app.persistence.info_base.uow import graph_uow
 from tests.extensions.runtime_support import publish_extension
 
 
@@ -718,21 +716,20 @@ async def test_comment_visibility_and_owned_delete_preserve_shared_reference_tar
     assert read_block(sibling.block_id, db_session) is None
     assert read_block(parent.block_id, db_session) is not None
 
+  cited = await MemoApplicationService.create_comment(parent.block_id, canonical("cited"))
   disputed = await MemoApplicationService.create(canonical("two parents"))
   with TestSession() as db_session:
     seed_relation(parent.block_id, target.block_id, "reference", db_session)
+    seed_relation(target.block_id, cited.block_id, "reference", db_session)
     seed_relation(target.block_id, shared.block_id, "attachment:0", db_session)
     seed_relation(disputed.block_id, parent.block_id, "parent", db_session)
     seed_relation(disputed.block_id, target.block_id, "parent", db_session)
     seed_relation(parent.block_id, nested.block_id, "parent", db_session)
     db_session.commit()
 
-  async with graph_uow() as uow:
-    plan = await owned_deletion_plan(parent.block_id, uow)
-  assert plan.comment_ids == (nested.block_id, comment.block_id)
-  assert set(plan.attachment_ids) == {exclusive.block_id, comment_owned.block_id}
   await MemoApplicationService.delete(parent.block_id)
   with TestSession() as db_session:
+    assert read_block(cited.block_id, db_session) is not None
     assert read_block(disputed.block_id, db_session) is not None
     assert read_block(parent.block_id, db_session) is None
     assert read_block(comment.block_id, db_session) is None
@@ -863,47 +860,44 @@ async def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails
     assert db_session.get(StorageBlobModel, blob_id) is not None
 
 
-def test_missing_raw_bytes_are_404_without_fabricating_attachment_success(client):
+def test_download_needs_the_original_but_not_its_media_decoder(client):
   created = _upload(client, "missing.png", b"raw")
   assert created.status_code == 200
   attachment_id = int(created.json()["name"].removeprefix("attachments/"))
 
-  with TestSession() as db_session:
+  url = f"/memos/file/attachments/{attachment_id}/missing.png"
+  with TestSession.begin() as db_session:
     content_block = read_block(attachment_id, db_session)
     assert content_block is not None
+    content_block.resolver = "extensions.uninstalled.image"
     pointer = PostgreSQLBlobPointer.model_validate_json(content_block.storage_pointer)
+
+  assert client.get(url).content == b"raw"
+  with TestSession.begin() as db_session:
     blob = db_session.get(StorageBlobModel, pointer.blob_id)
     assert blob is not None
     db_session.delete(blob)
-    db_session.commit()
 
-  missing = client.get(f"/memos/file/attachments/{attachment_id}/missing.png")
-  assert missing.status_code == 404
-  with TestSession() as db_session:
-    assert read_block(attachment_id, db_session) is not None
+  assert client.get(url).status_code == 404
+  assert read_block(attachment_id) is not None
 
 
-def test_unknown_component_resolver_returns_500_instead_of_partial_memo_success(client):
-  assert client.portal is not None
-  memo = client.portal.call(
-    MemoApplicationService.create,
-    CanonicalMemo(
-      body="unknown resolver proof",
-      created_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-      updated_at=datetime.datetime(2026, 8, 1, 8, tzinfo=datetime.UTC),
-    ),
-  )
+def test_opaque_component_blocks_partial_save_but_can_be_unlinked(client):
+  base = "/memos/api/v1/memos"
+  saved = client.post(base, json={"content": "before"})
+  key = int(saved.json()["name"].split("/")[-1])
   with TestSession.begin() as db:
     unknown = seed_block_id(
       BlockForm(resolver="extensions.memos.unknown.future", content="opaque"), db
     )
-    seed_relation(memo.block_id, unknown, "attachment:0", db)
+    seed_relation(key, unknown, "attachment:0", db)
 
-  response = client.get(
-    "/memos/api/v1/memos",
-    params={"filter": 'creator == "users/inkcre"'},
-  )
-  assert response.status_code == 500
+  assert client.get(base, params={"filter": 'creator == "users/inkcre"'}).status_code == 500
+  url = f"{base}/{key}"
+  assert client.patch(url, json={"content": "after"}).status_code == 500
+  repaired = client.patch(url, json={"attachments": []})
+  assert repaired.json()["content"] == "before"
+  assert read_block(unknown) is not None
 
 
 async def test_concurrent_memos_cannot_claim_the_same_attachment():

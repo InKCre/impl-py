@@ -1,13 +1,12 @@
 import datetime
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from heapq import nlargest
 
 import sqlalchemy as sa
 import sqlmodel
 
-from app.business.info_base.resolver import Resolver, ResolverManager
 from app.persistence.info_base.uow import GraphUnitOfWork
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
@@ -28,14 +27,6 @@ class MemoLinks:
   attachment_ids: tuple[int, ...]
   parent_id: int | None
   reference_ids: tuple[int, ...]
-
-
-@dataclass(frozen=True)
-class OwnedDeletionPlan:
-  """Exclusively-owned descendants eligible for best-effort cleanup."""
-
-  comment_ids: tuple[int, ...]
-  attachment_ids: tuple[int, ...]
 
 
 def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[RelationModel, ...]:
@@ -91,59 +82,6 @@ async def attachment_owners(
   return owners
 
 
-class MemoRead:
-  """Rows for one read, shared only by the resolvers created for that page."""
-
-  def __init__(self) -> None:
-    self.links: dict[int, MemoLinks] = {}
-    self.blocks: dict[int, BlockModel] = {}
-    self.relations: defaultdict[int, list[RelationModel]] = defaultdict(list)
-
-  def resolver(self, block: BlockModel) -> Resolver:
-    resolver = ResolverManager.get(block)
-    # These imports register classes. Look up the live decoder before loading them.
-    from .attachment_resolver import AttachmentResolver
-    from .resolver import MemoResolver
-
-    if isinstance(resolver, AttachmentResolver) or (
-      isinstance(resolver, MemoResolver) and block.id in self.links
-    ):
-      resolver._page = self
-    return resolver
-
-  @classmethod
-  async def memos(cls, uow: GraphUnitOfWork, roots: tuple[BlockModel, ...]) -> "MemoRead":
-    rows = cls()
-    ids = tuple(block.id for block in roots if block.id is not None)
-    outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
-    for edge in await uow.relations.get_outgoing_many(ids):
-      outgoing[edge.from_block_id].append(edge)
-    rows.links = {key: solve_memo_links(key, tuple(outgoing[key])) for key in ids}
-    await rows.load_attachments(
-      uow, {key for links in rows.links.values() for key in links.attachment_ids}
-    )
-    return rows
-
-  async def load_attachments(self, uow: GraphUnitOfWork, ids: set[int]) -> None:
-    await self.load_attachment_blocks(uow, await uow.blocks.get_many(ids))
-
-  async def load_attachment_blocks(
-    self, uow: GraphUnitOfWork, blocks: Iterable[BlockModel]
-  ) -> None:
-    self.blocks = {block.id: block for block in blocks if block.id is not None}
-    self.relations = await attachment_owners(uow, set(self.blocks))
-    legacy_ids = tuple(
-      key
-      for key, block in self.blocks.items()
-      if block.file_metadata is None and block.resolver == ATTACHMENT_RESOLVER
-    )
-    for edge, target in await uow.relations.get_outgoing_blocks(
-      legacy_ids, CONTENT_RELATION
-    ):
-      self.relations[edge.from_block_id].append(edge)
-      self.blocks[edge.to_block_id] = target
-
-
 class MemoNotFoundError(LookupError):
   pass
 
@@ -186,18 +124,15 @@ async def list_comment_roots(
   return selected, selected[-1].id if len(roots) > limit else None, total
 
 
-async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeletionPlan:
-  """Traverse only exclusive parent/attachment ownership, never references."""
+async def delete_tree(root_id: int, uow: GraphUnitOfWork) -> tuple[int, ...]:
+  """Delete the memo and its owned comments. Check files again after commit."""
   if await uow.blocks.lock_resolver(root_id) != MEMO_RESOLVER:
     raise MemoNotFoundError(f"Memo memos/{root_id} not found")
   tree, candidates = await uow.relations.exclusive_tree(
     root_id, MEMO_RESOLVER, PARENT_RELATION, ATTACHMENT_RELATION_PREFIX
   )
-  blocks = await uow.blocks.get_many_indexed(candidates)
-  return OwnedDeletionPlan(
-    comment_ids=tree[:0:-1],
-    attachment_ids=tuple(key for key, block in blocks.items() if is_attachment(block)),
-  )
+  await uow.blocks.delete_many(tree)
+  return tuple(sorted(candidates))
 
 
 _MINIMUM = datetime.datetime.min.replace(tzinfo=datetime.UTC)

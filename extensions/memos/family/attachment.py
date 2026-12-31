@@ -1,3 +1,5 @@
+from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import suppress
 import datetime
 
@@ -6,6 +8,7 @@ from sqlalchemy.exc import NoResultFound
 from app.business.info_base.resolver import ResolverManager
 from app.business.info_base.storage import StorageManager, WritableStorage
 from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from app.schemas.info_base import row_id
 from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from inkcre_core.business.info_base.storage.external import ExternalWritableStorage
@@ -16,7 +19,6 @@ from .graph import (
   ATTACHMENT_RELATION_PREFIX,
   ATTACHMENT_RESOLVER,
   CONTENT_RELATION,
-  MemoRead,
   attachment_owners,
   attachment_positions,
   find_root,
@@ -58,27 +60,49 @@ async def _attachment(
   return block if block and is_attachment(block) else None
 
 
-async def solve_attachment(
-  block: BlockModel, page: MemoRead, *, refresh: bool = False
-) -> SolvedAttachment:
-  if block.id is None or not is_attachment(block):
-    raise TypeError(f"Block {block.id} is not a Memos attachment")
-  metadata = block.file_metadata
-  if metadata is None:
-    solved = await page.resolver(block).get_solved_content(refresh=refresh)
-    if not isinstance(solved, SolvedAttachment):
-      raise TypeError("Attachment resolver returned an unexpected solved value")
-    return solved
+async def read_attachments(
+  uow: GraphUnitOfWork, blocks: Iterable[BlockModel]
+) -> dict[int, tuple[SolvedAttachment, BlockModel]]:
+  """Read the Memos directory and original pointers, without fetching file bytes."""
+  files = {row_id(block): block for block in blocks}
+  owners = await attachment_owners(uow, set(files))
+  legacy = [key for key, block in files.items() if block.file_metadata is None]
+  targets: defaultdict[int, list[BlockModel]] = defaultdict(list)
+  for edge, target in await uow.relations.get_outgoing_blocks(legacy, CONTENT_RELATION):
+    targets[edge.from_block_id].append(target)
 
-  ResolverManager.get(block)
-  return SolvedAttachment(
-    block_id=block.id,
-    content_block_id=block.id,
-    canonical=CanonicalAttachment.model_validate(
-      metadata.model_dump(include=set(CanonicalAttachment.model_fields))
-    ),
-    owner_memo_id=_single_owner(block.id, page.relations[block.id]),
-  )
+  entries = {}
+  for key, block in files.items():
+    if not is_attachment(block):
+      raise TypeError(f"Block {key} is not a Memos attachment")
+    metadata = block.file_metadata
+    if metadata is None:
+      if len(targets[key]) != 1:
+        raise ValueError(
+          f"Attachment attachments/{key} must have exactly one content relation"
+        )
+      content = targets[key][0]
+      if (
+        meta := content.file_metadata
+      ) is not None and meta.origin != ATTACHMENT_FILE_ORIGIN:
+        raise ValueError(f"Attachment content block {content.id} belongs to another source")
+      ResolverManager.get(content)
+      canonical = CanonicalAttachment.from_block_content(block.content)
+    else:
+      content = block
+      canonical = CanonicalAttachment.model_validate(
+        metadata.model_dump(include=set(CanonicalAttachment.model_fields))
+      )
+    entries[key] = (
+      SolvedAttachment(
+        block_id=key,
+        content_block_id=row_id(content),
+        canonical=canonical,
+        owner_memo_id=_single_owner(key, owners[key]),
+      ),
+      content,
+    )
+  return entries
 
 
 async def memo_attachments(memo_id: int, uow: GraphUnitOfWork) -> tuple[RelationModel, ...]:
@@ -93,14 +117,12 @@ async def _check_claims(
   memo_id: int,
   ids: tuple[int, ...],
   uow: GraphUnitOfWork,
-  current: tuple[RelationModel, ...] = (),
-) -> dict[int, BlockModel]:
-  """Lock all affected attachments together and return only exclusive removals."""
+) -> None:
+  """Serialize competing claims by locking the requested files in ID order."""
   requested = set(ids)
   if len(requested) != len(ids):
     raise AttachmentOwnershipError("Attachment list contains duplicate identities")
-  affected = requested | {edge.to_block_id for edge in current}
-  blocks = await uow.blocks.get_many_indexed(affected, lock=True)
+  blocks = await uow.blocks.get_many_indexed(requested, lock=True)
   valid = {key for key, block in blocks.items() if is_attachment(block)}
   owners = await attachment_owners(uow, valid)
   for key in sorted(requested):
@@ -109,11 +131,6 @@ async def _check_claims(
     owner = _single_owner(key, owners[key])
     if owner is not None and owner != memo_id:
       raise AttachmentOwnershipError(f"Attachment attachments/{key} already has an owner")
-  return {
-    key: blocks[key]
-    for key in valid - requested
-    if all(edge.from_block_id == memo_id for edge in owners[key])
-  }
 
 
 async def set_memo_attachments(
@@ -124,7 +141,8 @@ async def set_memo_attachments(
   current: tuple[RelationModel, ...],
 ) -> tuple[int, ...]:
   """The caller owns the new or locked memo. Preserve the identity of each shared slot."""
-  removed = await _check_claims(memo_id, ids, uow, current)
+  await _check_claims(memo_id, ids, uow)
+  removed = {edge.to_block_id for edge in current}.difference(ids)
   for edge, key in zip(current, ids, strict=False):
     edge.to_block_id = key
   for edge in current[len(ids) :]:
@@ -135,30 +153,20 @@ async def set_memo_attachments(
     )
     for i, key in enumerate(ids[len(current) :], start=len(current))
   )
-  deferred = []
-  for key in sorted(removed):
-    if not await _delete_component(removed[key], uow, defer_external=True):
-      deferred.append(key)
-  return tuple(deferred)
+  return tuple(sorted(removed))
 
 
 async def _delete_component(
-  block: BlockModel,
-  uow: GraphUnitOfWork,
-  *,
-  defer_external: bool = False,
-  explicit: bool = False,
-) -> bool:
-  """Clean up a verified, locked attachment. False defers an external delete."""
-  attachment_id = block.id
-  if attachment_id is None:
-    raise ValueError("Attachment block has no identity")
+  block: BlockModel, uow: GraphUnitOfWork, *, explicit: bool = False
+) -> None:
+  """After locking the file, respect any reference acquired since detachment."""
+  attachment_id = row_id(block)
   if await uow.relations.get(attachment_id, include_out=False):
     if explicit:
       raise AttachmentOwnershipError(
         f"Attachment attachments/{attachment_id} is referenced"
       )
-    return True
+    return
 
   content_block = block
   content_id = attachment_id
@@ -177,25 +185,21 @@ async def _delete_component(
       edge.id != link.id for edge in references
     ):
       await uow.blocks.delete(attachment_id)
-      return True
+      return
 
-  ResolverManager.get(content_block)
+    ResolverManager.get(content_block)
   if content_block.storage is None:
     raise TypeError("Attachment semantic content must use writable storage")
   record = await uow.storage.get(content_block.storage)
   storage = StorageManager.from_record(record)
   if not isinstance(storage, WritableStorage):
     raise TypeError("Attachment semantic content storage is not writable")
-  external = isinstance(storage, ExternalWritableStorage)
-  if external and defer_external:
-    return False
   await uow.blocks.delete(attachment_id)
   removed = await storage.delete_content(content_block.storage_pointer, uow.storage)
-  if not removed and external:
+  if not removed and isinstance(storage, ExternalWritableStorage):
     raise OSError("Attachment storage declined to delete the object")
   if content_id != attachment_id:
     await uow.blocks.delete(content_id)
-  return True
 
 
 class AttachmentApplicationService:
@@ -260,9 +264,8 @@ class AttachmentApplicationService:
         key=lambda block: (block.created_at, block.id or 0),
         reverse=True,
       )
-      page = MemoRead()
-      await page.load_attachment_blocks(uow, blocks)
-    return tuple([await solve_attachment(block, page) for block in blocks])
+      entries = await read_attachments(uow, blocks)
+    return tuple(item for item, _ in entries.values())
 
   @classmethod
   async def download(cls, attachment_id: int, filename: str) -> tuple[str, bytes]:
@@ -270,16 +273,16 @@ class AttachmentApplicationService:
       block = await _attachment(attachment_id, uow)
       if block is None:
         raise AttachmentNotFoundError(f"Attachment attachments/{attachment_id} not found")
-      page = MemoRead()
-      await page.load_attachment_blocks(uow, (block,))
-    solved = await solve_attachment(block, page)
+      solved, content_block = (await read_attachments(uow, (block,)))[attachment_id]
     if solved.canonical.filename != filename:
       raise AttachmentNotFoundError(
         f"Attachment filename does not match attachments/{attachment_id}"
       )
-    content_block = page.blocks[solved.content_block_id]
     try:
-      content = await ResolverManager.get(content_block).get_raw_content()
+      if solved.block_id == solved.content_block_id:
+        content = await content_block.get_hydrated_content()
+      else:
+        content = await ResolverManager.get(content_block).get_raw_content()
     except LookupError as error:
       raise AttachmentNotFoundError(
         f"Attachment attachments/{attachment_id} not found"

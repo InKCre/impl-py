@@ -1197,39 +1197,36 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
 
   async def exclusive_tree(
     self, root: BlockID, resolver: ResolverType, parent: str, target_prefix: str
-  ) -> tuple[tuple[BlockID, ...], set[BlockID]]:
-    """Breadth-first nodes and their exclusive targets, in one statement snapshot."""
-    # With one parent per child, a reachable cycle must pass through the root.
-    # OFFSET 1 tests for a second claim, including a duplicate from the same owner.
+  ) -> tuple[set[BlockID], set[BlockID]]:
+    """Descend through single-parent rows, stopping at independent references."""
+    # UNION visits each id once, including when the root has a cyclic parent.
     statement = sa.text(f"""
-      WITH RECURSIVE tree(id, depth) AS (
-        SELECT CAST(:root AS integer), 0
-        UNION ALL
-        SELECT b.id, t.depth + 1
-          FROM tree t
+      WITH RECURSIVE tree(id) AS (
+        SELECT CAST(:root AS integer)
+        UNION
+        SELECT b.id FROM tree t
           JOIN {PROTOCOL_SCHEMA}.relations r ON r.to_ = t.id AND r.content = :parent
           JOIN {PROTOCOL_SCHEMA}.blocks b ON b.id = r.from_
-         WHERE b.id <> :root AND b.resolver = :resolver
+         WHERE b.resolver = :resolver
            AND NOT EXISTS (
              SELECT FROM {PROTOCOL_SCHEMA}.relations
-              WHERE from_ = b.id AND content = :parent OFFSET 1
+              WHERE from_ = b.id AND content = :parent AND id <> r.id
+           )
+           AND NOT EXISTS (
+             SELECT FROM {PROTOCOL_SCHEMA}.relations
+              WHERE to_ = b.id AND content IS DISTINCT FROM :parent
            )
       )
-      SELECT array_agg(t.id ORDER BY t.id), array_remove(array_agg(a.to_), NULL)
-        FROM tree t LEFT JOIN {PROTOCOL_SCHEMA}.relations a
+      SELECT t.id, a.to_ FROM tree t
+        LEFT JOIN {PROTOCOL_SCHEMA}.relations a
           ON a.from_ = t.id AND starts_with(a.content, :prefix)
          AND NOT EXISTS (
-           SELECT FROM {PROTOCOL_SCHEMA}.relations
-            WHERE to_ = a.to_ AND starts_with(content, :prefix) OFFSET 1
+           SELECT FROM {PROTOCOL_SCHEMA}.relations WHERE to_ = a.to_ AND id <> a.id
          )
-       GROUP BY t.depth ORDER BY t.depth
     """)
     params = dict(root=root, resolver=resolver, parent=parent, prefix=target_prefix)
-    levels = (await self._session.execute(statement, params)).all()
-    return (
-      tuple(node for nodes, _ in levels for node in set(nodes)),
-      {key for _, targets in levels for key in targets},
-    )
+    rows = (await self._session.execute(statement, params)).all()
+    return {node for node, _ in rows}, {key for _, key in rows if key is not None}
 
   async def delete_outgoing_prefix(
     self, from_block_id: BlockID, to_block_id: BlockID, prefix: str
