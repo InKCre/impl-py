@@ -5,7 +5,7 @@ import typing
 
 import pydantic
 
-from app.schemas.info_base import BlockModel
+from app.schemas.info_base.block import BlockLink
 
 
 MailProtocol = typing.Literal["imap"]
@@ -251,7 +251,7 @@ class EmbeddedReferenceRelation(pydantic.BaseModel, extra="forbid"):
 
 
 class LinkedBlock(pydantic.BaseModel):
-  block: BlockModel
+  block: BlockLink
 
 
 class SolvedBlock(LinkedBlock):
@@ -262,17 +262,16 @@ class SolvedBody(SolvedBlock):
   relation: ComponentRelation
 
 
-class SolvedMimePart(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
-
+class MimeHeader(pydantic.BaseModel):
   root: CanonicalMimePart
+
+
+class SolvedMimePart(MimeHeader):
   content: LinkedBlock | None = None
 
 
 class SolvedEmail(pydantic.BaseModel):
   """Graph-aware use projection assembled by the Email Resolver."""
-
-  model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
 
   root: CanonicalEmail
   bodies: tuple[SolvedBody, ...] = ()

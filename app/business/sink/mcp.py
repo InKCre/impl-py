@@ -18,11 +18,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
   CallToolResult,
   ContentBlock,
-  EmbeddedResource,
   InputRequiredResult,
   ResourceLink,
   TextContent,
-  TextResourceContents,
   Tool as MCPTool,
   ToolAnnotations,
 )
@@ -235,12 +233,13 @@ def _error(code: str, message: str) -> dict[str, object]:
 
 def _tool_result(
   payload: dict[str, object],
-  content: list[ContentBlock] | None = None,
+  links: typing.Iterable[ResourceLink] = (),
   *,
   is_error: bool = False,
 ) -> CallToolResult:
-  if not content:
-    content = [TextContent(text=json.dumps(payload, ensure_ascii=False, default=str))]
+  # Hosts that consume only content must see the same ordered successes and errors.
+  text = TextContent(text=json.dumps(payload, ensure_ascii=False, default=str))
+  content: list[ContentBlock] = [text, *links]
   return CallToolResult(content=content, structured_content=payload, is_error=is_error)
 
 
@@ -300,8 +299,7 @@ async def _text_resource(read: Read, selector: str) -> str:
   value = await _selected(read, selector)
   if isinstance(value, str):
     return value
-  prefix, _ = resource_info(read)
-  projected, _ = project_value(value, prefix=prefix)
+  projected, _ = project_value(value, read=read)
   return json.dumps(projected, ensure_ascii=False)
 
 
@@ -313,44 +311,32 @@ async def _blob_resource(read: Read, selector: str) -> bytes:
   return value
 
 
-def _content_delivery(
-  value: object, read: Read
-) -> tuple[pydantic.JsonValue, list[ContentBlock], str]:
+type _Delivery = tuple[pydantic.JsonValue, list[ResourceLink], str]
+
+
+def _stored_delivery(read: Read) -> _Delivery:
   prefix, title = resource_info(read)
-  projected, resources = project_value(value, prefix=prefix)
+  uri = f"{prefix}/blob/root"
+  return {"resource": uri}, [ResourceLink(name=title, uri=uri)], uri
+
+
+def _content_delivery(value: object, read: Read, block: BlockModel) -> _Delivery:
+  prefix, title = resource_info(read)
+  projected, links = project_value(value, read=read, block=block)
   if isinstance(value, bytes):
-    (blob,) = resources
-    links: list[ContentBlock] = (
-      [] if isinstance(read, BlockRead) else [ResourceLink(name=title, **blob)]
-    )
-    return projected, links, blob["uri"]
+    return projected, links, f"{prefix}/blob/root"
 
   uri = f"{prefix}/text/root"
   text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
   size = text_size(text)
-  if size > INLINE_BUDGET:
-    reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
-    if isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str):
-      files: dict[int, pydantic.JsonValue] = {}
-      compact, _ = project_value(value, prefix=prefix, compact_files=files)
-      if text_size(json.dumps(compact, ensure_ascii=False)) <= INLINE_BUDGET:
-        return compact, [], uri
-      if files:
-        reference["files"] = list(files.values())
-    projected = reference
-  if isinstance(read, BlockRead):
-    return projected, [], uri
-
-  root: ContentBlock
-  if size > INLINE_BUDGET:
-    root = ResourceLink(name=title, uri=uri, size=size)
-  else:
-    mime = "text/plain" if isinstance(value, str) else "application/json"
-    root = EmbeddedResource(
-      resource=TextResourceContents(uri=uri, text=text, mime_type=mime)
-    )
-  parts = [ResourceLink(name=f"{title} part", **part) for part in resources]
-  return projected, [root, *parts], uri
+  if size <= INLINE_BUDGET:
+    return projected, links, uri
+  if isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str):
+    # The link reads the complete document, even when its preview had text links.
+    full, _ = project_value(value, read=read)
+    size = text_size(json.dumps(full, ensure_ascii=False))
+  reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
+  return reference, [ResourceLink(name=title, uri=uri, size=size), *links], uri
 
 
 async def _external_read(
@@ -371,7 +357,7 @@ async def _external_read(
     return _error("failed", "External method failed")
 
 
-type _ReadResult = tuple[dict[str, object], list[ContentBlock]]
+type _ReadResult = tuple[dict[str, object], list[ResourceLink]]
 
 
 async def _query_sources(
@@ -880,7 +866,8 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       description=(
         "Read Blocks at one content layer: raw persisted content, hydrated actual "
         "content, or Resolver-solved use-facing content. File bytes are referenced by "
-        "URI for explicit resources/read. To fetch missing mail attachments, use "
+        "URI for explicit resources/read. Use hydrated to link a stored file without "
+        "downloading or inspecting it. To fetch missing mail attachments, use "
         "invoke_resolver_methods with get_solved_content and materialize_missing=true."
       ),
       annotations=open_world_read,
@@ -893,8 +880,13 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
       async def read(key: int, block: BlockModel) -> dict[str, object]:
         try:
-          value = await read_content(block, content)
-          projected, _, uri = _content_delivery(value, BlockRead(key, content))
+          request = BlockRead(key, content)
+          if content == "hydrated" and block.storage is not None:
+            projected, _, uri = _stored_delivery(request)
+          else:
+            projected, _, uri = _content_delivery(
+              await read_content(block, content), request, block
+            )
         except (UnknownResolverError, UnsupportedResolverCapability) as error:
           return _error("unavailable", str(error))
         except Exception as error:
@@ -1104,8 +1096,12 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           method = ResolverManager.get_method_contract(block.resolver, call.method)
           if method is None:
             return {**ref, **await _external_read(block, call, len(calls))}, []
-          value = await method.invoke(block, call.arguments)
-          result, parts, uri = _content_delivery(value, call)
+          if method.returns_stored_bytes(block, call.arguments):
+            result, parts, uri = _stored_delivery(call)
+          else:
+            result, parts, uri = _content_delivery(
+              await method.invoke(block, call.arguments), call, block
+            )
           return {**ref, "result": result, "resource": uri}, parts
         except UnsupportedResolverCapability as error:
           return {**ref, **_error("unavailable", str(error))}, []

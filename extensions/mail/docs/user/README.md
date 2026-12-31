@@ -18,7 +18,9 @@
 
 在 MCP 中查询 Mail Source 时，每条外部命中都带有邮箱名、UIDVALIDITY 和 UID。已经收集的邮件会同时返回该邮件的本地 `block` ID，可直接打开邮件。若 `block` 为 `null`，先执行普通采集或覆盖该邮件时间的历史回填，完成后重新查询同一来源。
 
-用 `read_blocks` 的 `solved` 模式读取邮件块，在 `mime_parts` 中选择所需附件块，再以该附件块 ID 读取 `solved` 内容。首次读取会按邮件的精确投递定位取回文件，并返回关联文件块的 ID。邮箱的 UIDVALIDITY 已变化时会报告取件失败，重新收集对应邮件后再读取。
+1. 用 `read_blocks` 打开邮件。在 `mime_parts` 里看 `solved_content.root.filename` 和 `media_type`，选中附件的 `block.id`。此时只列目录。
+2. 再用 `read_blocks` 打开选中的附件块。若 `results[0].content.content` 有值，按其中的 `block.id` 打开已保存的文件。旧脚本请将检查保存状态的步骤移到这里。
+3. 若该字段为 `null`，需要下载时才[明确补取](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块)。邮箱的 UIDVALIDITY 变化时，请重新收集对应邮件，确认投递后再补取。
 
 ZIP 文件可以交给 [Core 文件工具](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块) 解压。有了成员文件块 ID，TXT 和 CSV 等纯文本可在 MCP 中通过 `get_text_page` 分页读取。
 
@@ -205,4 +207,4 @@ inkcre-cli config replace core.organization.reference-expansion \
 
 实时搜索的 `scope` 标明邮箱及服务端搜索范围；`coverage=partial` 表示服务端范围可能漏掉邮件。结果若对应已采集邮件，会优先用本地正文命中片段补充摘要，并列出已有文件名和 MIME 部件 Block ID，不会为摘要额外取回邮件或附件。
 
-同主题邮件可先用 `resolver_methods` 查看邮件 Resolver 能力，再按需批量调用 `get_text` 获取简洁正文，或一次 `read_blocks` 请求多个邮件的 `solved` 内容取得完整正文及 `mime_parts[].block.id`。需要附件时，再沿对应部件入口读取；已 materialize 的内容可直接使用，未取回的部件由邮件部件 Resolver 按需处理。
+同主题邮件可先用 `resolver_methods` 查看可用方法，再批量调用 `get_text` 获取简洁正文，或一次 `read_blocks` 打开多封信。`bodies[].solved_content` 提供正文，`bodies[].block.id` 可用于单独查看原文。附件按[目录中的 ID](#从实时检索取回附件)另开。

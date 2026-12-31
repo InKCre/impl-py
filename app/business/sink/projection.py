@@ -7,10 +7,11 @@ import json
 import typing
 
 import pydantic
+from mcp_types import ResourceLink
 
-from inkcre_core.business.agent.projection import projection_fields
 from inkcre_core.business.info_base.resolver import ResolverManager
-from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
+from inkcre_core.business.info_base.resolver.inspection import ByteContentFacts
+from inkcre_core.schemas.info_base.block import CONTENT_VALUE, BlockMetadata, BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 from .contracts import ContentMode, ResolverMethodCall
@@ -26,12 +27,6 @@ class BlockRead(typing.NamedTuple):
 
 
 type Read = BlockRead | ResolverMethodCall
-
-
-class Resource(typing.TypedDict):
-  uri: str
-  size: int
-  mime_type: typing.NotRequired[str]
 
 
 def block_preview(block: BlockMetadata | BlockModel) -> dict[str, pydantic.JsonValue]:
@@ -115,13 +110,14 @@ async def read_content(block: BlockModel, mode: ContentMode) -> object:
 
 
 def select_value(value: object, path: Selector) -> object:
+  value = CONTENT_VALUE.dump_python(value)
   for part in path:
-    if isinstance(part, int) and isinstance(value, list | tuple):
+    if isinstance(value, dict):
       value = value[part]
-    elif (fields := projection_fields(value)) is not None:
-      value = fields[part]
-    else:
+      continue
+    if not isinstance(part, int) or not isinstance(value, list | tuple):
       raise ValueError("Content selector no longer matches the live value")
+    value = value[part]
   return value
 
 
@@ -132,24 +128,35 @@ def text_size(text: str) -> int:
 def project_value(
   value: object,
   *,
-  prefix: str,
-  compact_files: dict[int, pydantic.JsonValue] | None = None,
-) -> tuple[pydantic.JsonValue, list[Resource]]:
-  """Collect binary resources in traversal order. Compact reads also index files."""
-  resources: list[Resource] = []
+  read: Read,
+  block: BlockModel | None = None,
+) -> tuple[pydantic.JsonValue, list[ResourceLink]]:
+  """Link binary values and long fields. A resource read delivers the full text."""
+  prefix, title = resource_info(read)
+  resources: list[ResourceLink] = []
+  compact = block is not None and isinstance(read, BlockRead) and read.mode == "solved"
   text_bytes = 0
 
   def project(item: object, path: Selector, mime: str | None) -> pydantic.JsonValue:
     nonlocal text_bytes
     if isinstance(item, bytes):
-      uri = f"{prefix}/blob/{encode_selector(path)}"
-      link: Resource = {"uri": uri, "size": len(item)}
+      # Only the inspector's actual source bytes can bypass a second solve.
+      if (
+        path == ("content",)
+        and isinstance(value, ByteContentFacts)
+        and block is not None
+        and item is block.cached_hydrated_content
+      ):
+        uri = f"inkcre://blocks/{read.block}/content/hydrated/blob/root"
+      else:
+        uri = f"{prefix}/blob/{encode_selector(path)}"
       descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": len(item)}
       if mime is not None:
-        link["mime_type"] = descriptor["mime_type"] = mime
-      resources.append(link)
+        descriptor["mime_type"] = mime
+      name = f"{title} part" if path else title
+      resources.append(ResourceLink(name=name, uri=uri, size=len(item), mime_type=mime))
       return descriptor
-    if compact_files is not None and isinstance(item, str):
+    if compact and path and isinstance(item, str):
       size = text_size(item)
       if text_bytes + size > INLINE_BUDGET:
         uri = f"{prefix}/text/{encode_selector(path)}"
@@ -163,26 +170,17 @@ def project_value(
       return item.isoformat()
     if isinstance(item, enum.Enum):
       return project(item.value, path, mime)
-    if (fields := projection_fields(item)) is not None:
-      types = (
-        fields.get(key) for key in ("detected_media_type", "media_type", "mime_type")
-      )
+    if isinstance(item, dict):
+      types = (item.get(key) for key in ("detected_media_type", "media_type", "mime_type"))
       mime = next((value for value in types if isinstance(value, str)), mime)
       result: dict[str, pydantic.JsonValue] = {}
-      for key, child in fields.items():
+      for key, child in item.items():
         if not isinstance(key, str):
           raise TypeError("Projected mappings must have string keys")
         result[key] = project(child, (*path, key), mime)
-      if isinstance(item, BlockModel) and item.storage is not None:
-        attributes = {}
-        if (metadata := item.file_metadata) is not None:
-          attributes["file_metadata"] = metadata.model_dump(mode="json")
-          result.update(attributes)
-        if compact_files is not None and item.id is not None:
-          compact_files[item.id] = {**block_preview(item), **attributes}
       return result
     if isinstance(item, list | tuple):
       return [project(child, (*path, i), mime) for i, child in enumerate(item)]
     raise TypeError(f"Unsupported projected content type: {type(item).__name__}")
 
-  return project(value, (), None), resources
+  return project(CONTENT_VALUE.dump_python(value), (), None), resources

@@ -1,6 +1,7 @@
 import pytest
 
 from tests.asgi import peer_headers, router_client
+from tests.mcp_support import call_tool
 
 
 @pytest.fixture
@@ -146,22 +147,22 @@ def test_encrypted_zip_signature_does_not_require_decryption():
 
 @pytest.fixture
 async def file_tools():
-  from functools import partial
   from mcp.client import Client
   from app.business.sink.mcp import MCPSink
   from inkcre_core.schemas.sink import SinkModel
-  from tests.mcp_support import call_tool
 
   sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
   async with Client(sink._create_server(), mode="legacy") as client:
-    yield partial(call_tool, client)
+    yield client
 
 
 @pytest.mark.database
 async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
-  file_tools, empty_graph
+  file_tools, empty_graph, monkeypatch
 ):
+  from base64 import b64decode
   from io import BytesIO
+  from unittest.mock import AsyncMock
   from pyzipper import AESZipFile, WZ_AES, ZIP_DEFLATED
 
   from extensions.mail.resolver import MIME_PART_RESOLVER
@@ -170,7 +171,7 @@ async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
   from inkcre_core.business.info_base.resolver import ResolverManager
   from inkcre_core.business.info_base.resolver.file import FileSolvedContent
   from inkcre_core.persistence.info_base.uow import graph_uow
-  from inkcre_core.schemas.info_base.block import BlockForm
+  from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 
   output = BytesIO()
   with AESZipFile(output, "w", compression=ZIP_DEFLATED, encryption=WZ_AES) as archive:
@@ -202,7 +203,25 @@ async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
     await resolver.get_solved_content(refresh=True)
   ).detected_media_type == "application/zip"
 
-  result = await file_tools("read_blocks", blocks=[block.id, attachment.id])
+  with monkeypatch.context() as patch:
+    fetch = AsyncMock(side_effect=AssertionError("A link should not fetch the original"))
+    patch.setattr(BlockModel, "get_hydrated_content", fetch)
+    result = await call_tool(
+      file_tools, "read_blocks", blocks=[block.id], content="hydrated"
+    )
+    uri = result["results"][0]["content"]["resource"]
+    raw_read = {"block": block.id, "method": "get_raw_content"}
+    methods = await call_tool(
+      file_tools,
+      "invoke_resolver_methods",
+      calls=[raw_read, {**raw_read, "arguments": {"extra": True}}],
+    )
+    good, bad = methods["results"]
+    assert good["result"] == {"resource": good["resource"]}
+    assert bad["error"]["code"] == "invalid_arguments"
+    fetch.assert_not_awaited()
+
+  result = await call_tool(file_tools, "read_blocks", blocks=[block.id, attachment.id])
   file, mail = result["results"]
   part = mail["content"]["content"]
   assert part["block"]["id"] == block.id
@@ -211,6 +230,14 @@ async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
   assert file["resolver"] == "core.file.v1"
   assert file["content"]["detected_media_type"] == "application/zip"
   assert file["file_metadata"]["media_type"] == legacy_type
+  assert file["content"]["content"] == {
+    "resource": uri,
+    "mime_type": "application/zip",
+    "size": len(raw),
+  }
+  for resource in (uri, good["resource"]):
+    (original,) = (await file_tools.read_resource(resource)).contents
+    assert b64decode(original.blob) == raw
   async with graph_uow() as graph:
     persisted = await graph.blocks.get(block.id)
     assert persisted is not None
@@ -240,7 +267,8 @@ async def test_extracted_text_is_available_inline_through_resolver_reads(
 
   async def call(block, method, **arguments):
     assert block.id is not None
-    result = await file_tools(
+    result = await call_tool(
+      file_tools,
       "invoke_resolver_methods",
       calls=[{"block": block.id, "method": method, "arguments": arguments}],
     )

@@ -77,15 +77,23 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ## 解压 Core 文件块
 
-先打开邮件，用 `mime_parts` 中的文件名、类型和块 ID 确认附件。`read_blocks` 默认读已收入的内容。读取存储在远端的文件仍会访问对应的存储。打开邮件、重读资源 URI 都不会顺带向邮件源补取附件。
+先用 `read_blocks` 打开邮件。`mime_parts` 只列附件目录，文件名和类型在每项的 `solved_content.root` 中。选择其中的 `block.id`，再用 `read_blocks` 打开这个附件块。`results[0].content.content.block.id` 指向已经保存的文件。开信、读附件块和重读资源 URI 都不会向邮件源补取。
 
-若附件块的 `content.content` 为空，且你确实要从原邮箱下载并保存附件，用完整 MCP 入口的 `invoke_resolver_methods` 调用以下参数。这里的 `123` 是附件块 ID。仅授权账簿的入口不能读取邮箱。
+若打开附件块后 `results[0].content.content` 为 `null`，且你确实要从原邮箱下载并保存附件，用完整 MCP 入口的 `invoke_resolver_methods` 调用以下参数。这里的 `123` 是附件块 ID。仅授权账簿的入口不能读取邮箱。
 
 ```json
 {"calls":[{"block":123,"method":"get_solved_content","arguments":{"materialize_missing":true}}]}
 ```
 
-`results[0].result.content.block.id` 是文件块 ID。直接处理账单或解压时可以沿用附件块 ID。需要查看文件时，再把文件块 ID 交给 `read_blocks`。无法解析文件格式时，已保存的副本仍在。需要原始字节可用 `content="hydrated"`。
+`results[0].result.content.block.id` 是文件块 ID。直接处理账单或解压时可以沿用附件块 ID。需要查看文件时，再把文件块 ID 交给 `read_blocks`。无法解析文件格式时，已保存的副本仍在。按用途选择读取方式。
+
+| 目的 | 对文件块的操作 | 会发生什么 |
+| --- | --- | --- |
+| 查原始记录 | `read_blocks` 指定 `content="raw"` | 返回库中记录，可能是存储指针 |
+| 取原件 | `read_blocks` 指定 `content="hydrated"` | 存储型文件先返回 `content.resource`，用 `resources/read` 打开才下载。不可用的存储会在此时报告错误 |
+| 看格式与内容 | `read_blocks` 使用默认 `solved` | 解析器读取所需内容，可能访问远端存储。再打开原件会重新读取当前字节 |
+
+`file_metadata` 记录保存时的属性，不能证明当前文件的大小和类型。`invoke_resolver_methods` 调用标准 `get_raw_content` 同样只提供原件链接。扩展自定义的方法按各自定义执行。
 
 单项文字与 JSON 以 64 KiB 为内联上限。大段文字和二进制内容用资源 URI 表示，可通过 `resources/read` 打开。资源返回当前可读取的内容。即使 URI 中保留了旧调用的参数，也不会再次请求补取。若升级后旧链接指向邮件内嵌的附件内容，请改用文件块 ID 重新获取。
 

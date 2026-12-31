@@ -51,6 +51,7 @@ from .schema import (
   MailSourceState,
   PARTICIPANT_ROLES,
   SolvedBlock,
+  MimeHeader,
   SolvedBody,
   SolvedEmail,
   LinkedBlock,
@@ -293,7 +294,12 @@ class EmailResolver(
       if edge.from_block_id == self.block_id:
         role = value.get("role")
         if role in ("attachment", "inline") and block.resolver == MIME_PART_RESOLVER:
-          mime_parts.append(await _solve_block(block, refresh=refresh))
+          header = CanonicalMimePart.model_validate_json(
+            await block.get_hydrated_content(refresh=refresh)
+          )
+          mime_parts.append(
+            SolvedBlock(block=block, solved_content=MimeHeader(root=header))
+          )
         elif role in PARTICIPANT_ROLES and block.resolver == EMAIL_ADDRESS_RESOLVER:
           participants.append(
             {"relation": value, "address": await _solve_block(block, refresh=refresh)}

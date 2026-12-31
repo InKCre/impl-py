@@ -115,6 +115,19 @@ class _BoundRead(ResolverMethodContract):
     schema["title"] = self.title
     return schema
 
+  def returns_stored_bytes(
+    self, block: BlockModel, arguments: Mapping[str, object]
+  ) -> bool:
+    """Check the built-in pass-through read without downloading its result."""
+    if (
+      block.storage is None
+      or self.name != "get_raw_content"
+      or self.owner.get_raw_content is not Resolver.get_raw_content
+    ):
+      return False
+    self.validate(arguments)
+    return True
+
   async def invoke(self, block: BlockModel, arguments: Mapping[str, object]) -> object:
     validated = self.validate(arguments)
     resolver = self.owner(block)

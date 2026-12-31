@@ -10,7 +10,7 @@
 
 读取邮件文字时只选择本封信的正文，保留 MIME 备选组的顺序和偏好。读取邮件还会看到参与者、投递位置、标记和附件条目。`parents`、`references` 按信头顺序给出直接指向的邮件块与其信头。`solved_content` 直接是信头。要看前一封信，按 `block.id` 打开它。循环引用也能逐封阅读。
 
-附件条目的 `content` 为空时尚未保存文件。补取返回 `content.block.id`，文件内容由该块的解析器解释。损坏的 PDF 不会挡住同封信的正文。旧脚本如读取 `content.solved_content`，请改为[单独打开文件块](../40-deployment/mcp-sink.md#解压-core-文件块)。
+开信时，`mime_parts` 只列部件 ID 和 `solved_content.root` 中的信头资料。打开单个部件后才检查所关联的文件。此时 `content` 为空表示本地尚无文件。补取返回 `content.block.id`，文件格式由该块的解析器解释。损坏的 PDF 不会挡住同封信的正文。对外返回的关联块不重复携带原文和存储指针，见[分步读取](../40-deployment/mcp-sink.md#解压-core-文件块)。
 
 刊物块返回本刊的名称、List-ID 和阅读设置。要列出所有已归档期次，对刊物块调用 `read_issues`，返回邮件块与信头，仍按 List-ID 汇总各来源和历史重复刊物。
 

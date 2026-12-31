@@ -24,7 +24,7 @@ async def call_tool(client, tool, *, error=False, **arguments):
   response = await client.call_tool(tool, arguments)
   assert response.is_error == error, response
   assert response.structured_content is not None
-  if tool == "query" and not error:
+  if tool in {"query", "invoke_resolver_methods"} and not error:
     assert (
       json.loads(response.content[0].model_dump()["text"]) == response.structured_content
     )

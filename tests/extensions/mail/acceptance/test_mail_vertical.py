@@ -317,10 +317,12 @@ async def test_mail_collection_backfill_and_materialization(
   assert isinstance(solved, SolvedEmail)
   assert len(solved.bodies) == 2
   assert len(solved.mime_parts) == 2
-  assert all(
-    isinstance(part.solved_content, SolvedMimePart) and part.solved_content.content is None
-    for part in solved.mime_parts
-  )
+  index = solved.model_dump(mode="json")
+  assert all("content" not in entry["block"] for entry in index["bodies"])
+  assert all(set(part["solved_content"]) == {"root"} for part in index["mime_parts"])
+  assert "deep-module-field-note.pdf" in {
+    part["solved_content"]["root"]["filename"] for part in index["mime_parts"]
+  }
   with TestSession() as db:
     assert len(db.exec(sqlmodel.select(StorageBlobModel)).all()) == 0
 

@@ -15,6 +15,8 @@ Extension resolvers should follows `extensions.{extension_id}.{resolver_name}` p
 """
 BlockID: typing.TypeAlias = int
 HydratedContent: typing.TypeAlias = str | bytes
+# Use the declared serializers in every transport. Python mode retains nested bytes.
+CONTENT_VALUE = pydantic.TypeAdapter(object)
 MediaModality: typing.TypeAlias = typing.Literal["image", "audio", "video"]
 ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
@@ -136,18 +138,25 @@ class BlockModel(BlockForm, table=True):
     """Preserve nullable timestamps. Each call owns its ORM state and byte cache."""
     return BlockModel(**self.model_dump())
 
+  @property
+  def cached_hydrated_content(self) -> HydratedContent | None:
+    """Only the original for this exact pointer on this instance, without I/O."""
+    # SQLAlchemy loads rows without running the model initializer.
+    cached: _Hydration | None = (self.__pydantic_private__ or {}).get("_hydrated")
+    if cached is not None and cached[0] == (self.storage, self.storage_pointer):
+      return cached[1]
+    return None
+
   async def get_hydrated_content(self, *, refresh: bool = False) -> HydratedContent:
     """Return inline content or bytes loaded through the configured storage.
 
     The cache belongs only to this block instance. It is keyed by the persisted
     storage pointer fields and is replaced when ``refresh`` is requested.
     """
-    source = (self.storage, self.storage_pointer)
-    # SQLAlchemy loads rows without running the model initializer.
-    cached: _Hydration | None = (self.__pydantic_private__ or {}).get("_hydrated")
-    if not refresh and cached is not None and cached[0] == source:
-      return cached[1]
+    if not refresh and (cached := self.cached_hydrated_content) is not None:
+      return cached
 
+    source = (self.storage, self.storage_pointer)
     if self.storage is None:
       hydrated_content: HydratedContent = self.content
     else:
@@ -170,3 +179,14 @@ class BlockModel(BlockForm, table=True):
 
     resolver = ResolverManager.get(self)
     return await resolver.get_text(materialize_missing=False)
+
+
+def _block_link(block: BlockModel) -> dict[str, typing.Any]:
+  """Send a navigation target, keeping the actual Block available to local readers."""
+  link = block.model_dump(exclude={"content"})
+  if (metadata := block.file_metadata) is not None:
+    link["file_metadata"] = metadata.model_dump(mode="json")
+  return link
+
+
+BlockLink = typing.Annotated[BlockModel, pydantic.PlainSerializer(_block_link)]

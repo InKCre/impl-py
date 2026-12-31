@@ -4,7 +4,7 @@ import datetime
 import typing
 
 import pydantic
-from app.schemas.info_base.block import BlockModel
+from app.schemas.info_base.block import BlockLink
 
 
 class TelegramPendingFile(pydantic.BaseModel):
@@ -107,10 +107,8 @@ class TelegramAttachment(pydantic.BaseModel, extra="forbid"):
 
 
 class SolvedTelegramAttachment(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
-
   root: TelegramAttachment
-  content: BlockModel | None = None
+  content: BlockLink | None = None
 
 
 class TelegramAttachmentMaterializeRequest(pydantic.BaseModel, extra="forbid"):

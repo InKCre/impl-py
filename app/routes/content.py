@@ -3,11 +3,11 @@ import typing
 
 import aiohttp
 import fastapi
-import pydantic
 from pydantic_core import to_jsonable_python
 
+from inkcre_core.schemas.info_base.block import CONTENT_VALUE
 
-_VALUE = pydantic.TypeAdapter(object)
+
 CONTENT_RESPONSES: dict[int | str, dict[str, typing.Any]] = {
   200: {
     "content": {
@@ -37,7 +37,7 @@ async def content_response(value: object) -> fastapi.Response:
   cache or second Resolver call is involved; current producers already hold bytes
   in memory, so this adapter does not promise bounded-memory streaming.
   """
-  value = _VALUE.dump_python(value, mode="python", by_alias=True)
+  value = CONTENT_VALUE.dump_python(value, by_alias=True)
   if isinstance(value, bytes):
     return fastapi.Response(value, media_type="application/octet-stream")
   blobs: list[tuple[str, bytes]] = []

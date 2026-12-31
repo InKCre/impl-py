@@ -3,7 +3,7 @@ import typing
 import pydantic
 
 from inkcre_core.business.agent import AgentManager
-from inkcre_core.business.agent.projection import project_json
+from inkcre_core.business.agent.projection import BINARY_RESULT_ERROR, project_json
 from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE
@@ -69,6 +69,8 @@ async def _invoke(
       "available_methods": list[JSONValue](methods),
     }
   try:
+    if contract.returns_stored_bytes(block, call.arguments):
+      raise TypeError(BINARY_RESULT_ERROR)
     value = await contract.invoke(block.copy_for_read(), call.arguments)
     projected = project_json(value)
   except ResolverMethodInputError as error:
