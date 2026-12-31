@@ -99,7 +99,7 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 `file_metadata` 记录保存时的属性，不能证明当前文件的大小和类型。`invoke_resolver_methods` 调用标准 `get_raw_content` 同样只提供原件链接。扩展自定义的方法按各自定义执行。
 
-单项文字与 JSON 以 64 KiB 为内联上限。大段文字和二进制内容用资源 URI 表示，可通过 `resources/read` 打开。资源返回当前可读取的内容。即使 URI 中保留了旧调用的参数，也不会再次请求补取。若升级后旧链接指向邮件内嵌的附件内容，请改用文件块 ID 重新获取。
+单项文字与 JSON 以 64 KiB 为内联上限，批量读取时逐项计算。`read_blocks` 默认的 `solved` 模式会把放不下的文字字段替换为资源链接，优先保留其余内容。若剩余结构仍放不下，整项返回链接。通过 `resources/read` 打开文字或二进制资源。资源返回当前可读取的内容。即使 URI 中保留了旧调用的参数，也不会再次请求补取。若升级后旧链接指向邮件内嵌的附件内容，请改用文件块 ID 重新获取。
 
 在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，按上一步补取后重试。若发现多个文件，选定其中一个文件块 ID 后再试。
 

@@ -125,20 +125,45 @@ def text_size(text: str) -> int:
   return len(text) if text.isascii() else len(text.encode())
 
 
-def project_value(
+def _fit_text_fields(
+  projected: pydantic.JsonValue,
+  fields: list[tuple[Selector, str]],
+  prefix: str,
+  excess: int,
+) -> bool:
+  """Replace the fewest text fields that bring the serialized preview under budget."""
+  candidates = []
+  for path, text in fields:
+    size = text_size(json.dumps(text, ensure_ascii=False))
+    if size <= len(prefix):
+      continue
+    link = {"resource": f"{prefix}/text/{encode_selector(path)}", "size": text_size(text)}
+    saved = size - text_size(json.dumps(link, ensure_ascii=False))
+    if saved > 0:
+      candidates.append((saved, path, link))
+  for saved, path, link in sorted(candidates, key=lambda item: item[0], reverse=True):
+    target: typing.Any = projected
+    for key in path[:-1]:
+      target = target[key]
+    target[path[-1]] = link
+    excess -= saved
+    if excess <= 0:
+      return True
+  return False
+
+
+def _project_value(
   value: object,
   *,
   read: Read,
   block: BlockModel | None = None,
+  fields: list[tuple[Selector, str]] | None = None,
 ) -> tuple[pydantic.JsonValue, list[ResourceLink]]:
-  """Link binary values and long fields. A resource read delivers the full text."""
+  """Link binary values and optionally record addressable text in the source."""
   prefix, title = resource_info(read)
   resources: list[ResourceLink] = []
-  compact = block is not None and isinstance(read, BlockRead) and read.mode == "solved"
-  text_bytes = 0
 
   def project(item: object, path: Selector, mime: str | None) -> pydantic.JsonValue:
-    nonlocal text_bytes
     if isinstance(item, bytes):
       # Only the inspector's actual source bytes can bypass a second solve.
       if (
@@ -156,14 +181,14 @@ def project_value(
       name = f"{title} part" if path else title
       resources.append(ResourceLink(name=name, uri=uri, size=len(item), mime_type=mime))
       return descriptor
-    if compact and path and isinstance(item, str):
-      size = text_size(item)
-      if text_bytes + size > INLINE_BUDGET:
-        uri = f"{prefix}/text/{encode_selector(path)}"
-        descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
-        if len(json.dumps(descriptor)) < size:
-          return descriptor
-      text_bytes += size
+    if fields is not None and path and isinstance(item, str):
+      # A field bigger than the whole budget never needs JSON escaping for a preview.
+      if len(item) >= INLINE_BUDGET:
+        return {
+          "resource": f"{prefix}/text/{encode_selector(path)}",
+          "size": text_size(item),
+        }
+      fields.append((path, item))
     if item is None or isinstance(item, str | int | float | bool):
       return item
     if isinstance(item, datetime.datetime | datetime.date | datetime.time):
@@ -184,3 +209,43 @@ def project_value(
     raise TypeError(f"Unsupported projected content type: {type(item).__name__}")
 
   return project(CONTENT_VALUE.dump_python(value), (), None), resources
+
+
+def resource_text(value: object, read: Read) -> str:
+  if isinstance(value, str):
+    return value
+  projected, _ = _project_value(value, read=read)
+  return json.dumps(projected, ensure_ascii=False)
+
+
+type _Delivery = tuple[pydantic.JsonValue, list[ResourceLink], str]
+
+
+def stored_delivery(read: Read) -> _Delivery:
+  prefix, title = resource_info(read)
+  uri = f"{prefix}/blob/root"
+  return {"resource": uri}, [ResourceLink(name=title, uri=uri)], uri
+
+
+def content_delivery(value: object, read: Read, block: BlockModel) -> _Delivery:
+  prefix, title = resource_info(read)
+  compact = (
+    isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str)
+  )
+  fields: list[tuple[Selector, str]] | None = [] if compact else None
+  projected, links = _project_value(value, read=read, block=block, fields=fields)
+  if isinstance(value, bytes):
+    return projected, links, f"{prefix}/blob/root"
+
+  uri = f"{prefix}/text/root"
+  text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
+  size = text_size(text)
+  if size <= INLINE_BUDGET or (
+    fields and _fit_text_fields(projected, fields, prefix, size - INLINE_BUDGET)
+  ):
+    return projected, links, uri
+  if fields is not None:
+    # The full read keeps all strings and uses the original paths for binary parts.
+    size = text_size(resource_text(value, read))
+  reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
+  return reference, [ResourceLink(name=title, uri=uri, size=size), *links], uri

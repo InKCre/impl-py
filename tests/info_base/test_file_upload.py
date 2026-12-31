@@ -246,6 +246,38 @@ async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
 
 
 @pytest.mark.database
+async def test_long_email_keeps_its_attachment_directory(file_tools, empty_graph):
+  from extensions.mail.resolver import EMAIL_RESOLVER, MIME_PART_RESOLVER
+  from inkcre_core.schemas.info_base.block import BlockForm
+  from tests.database import seed_blocks, seed_relation
+
+  # The body fits by itself. Its escaped newlines do not fit the JSON preview.
+  text = "Statement\n" * 6300
+  email, body, attachment = seed_blocks(
+    [
+      BlockForm(resolver=EMAIL_RESOLVER, content="{}"),
+      text,
+      BlockForm(
+        resolver=MIME_PART_RESOLVER,
+        content='{"filename":"statement.zip","media_type":"application/zip"}',
+      ),
+    ]
+  )
+  assert email.id and body.id and attachment.id
+  seed_relation(email.id, body.id, '{"role":"body","part_id":"1"}')
+  seed_relation(email.id, attachment.id, '{"role":"attachment","part_id":"2"}')
+
+  result = await call_tool(file_tools, "read_blocks", blocks=[email.id])
+  view = result["results"][0]["content"]
+  part = view["mime_parts"][0]
+  assert part["solved_content"]["root"]["filename"] == "statement.zip"
+  assert part["block"]["id"] == attachment.id
+  link = view["bodies"][0]["solved_content"]
+  (resource,) = (await file_tools.read_resource(link["resource"])).contents
+  assert resource.model_dump()["text"] == text
+
+
+@pytest.mark.database
 async def test_extracted_text_is_available_inline_through_resolver_reads(
   file_tools, empty_graph
 ):

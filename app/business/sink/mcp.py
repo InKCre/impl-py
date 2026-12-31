@@ -112,11 +112,12 @@ from .projection import (
   block_preview,
   decode_selector,
   method_read,
-  project_value,
+  content_delivery,
+  resource_text,
+  stored_delivery,
   text_size,
   read_content,
   relation_preview,
-  resource_info,
   select_value,
 )
 from .skill import SKILL_CONTENT, SKILL_URI, InkCreSkillsExtension
@@ -297,10 +298,7 @@ async def _selected(read: Read, selector: str) -> object:
 
 async def _text_resource(read: Read, selector: str) -> str:
   value = await _selected(read, selector)
-  if isinstance(value, str):
-    return value
-  projected, _ = project_value(value, read=read)
-  return json.dumps(projected, ensure_ascii=False)
+  return resource_text(value, read)
 
 
 async def _blob_resource(read: Read, selector: str) -> bytes:
@@ -309,34 +307,6 @@ async def _blob_resource(read: Read, selector: str) -> bytes:
     subject = "Block content" if isinstance(read, BlockRead) else "Resolver method result"
     raise ValueError(f"{subject} is not binary")
   return value
-
-
-type _Delivery = tuple[pydantic.JsonValue, list[ResourceLink], str]
-
-
-def _stored_delivery(read: Read) -> _Delivery:
-  prefix, title = resource_info(read)
-  uri = f"{prefix}/blob/root"
-  return {"resource": uri}, [ResourceLink(name=title, uri=uri)], uri
-
-
-def _content_delivery(value: object, read: Read, block: BlockModel) -> _Delivery:
-  prefix, title = resource_info(read)
-  projected, links = project_value(value, read=read, block=block)
-  if isinstance(value, bytes):
-    return projected, links, f"{prefix}/blob/root"
-
-  uri = f"{prefix}/text/root"
-  text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
-  size = text_size(text)
-  if size <= INLINE_BUDGET:
-    return projected, links, uri
-  if isinstance(read, BlockRead) and read.mode == "solved" and not isinstance(value, str):
-    # The link reads the complete document, even when its preview had text links.
-    full, _ = project_value(value, read=read)
-    size = text_size(json.dumps(full, ensure_ascii=False))
-  reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
-  return reference, [ResourceLink(name=title, uri=uri, size=size), *links], uri
 
 
 async def _external_read(
@@ -867,7 +837,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       description=(
         "Read Blocks at one content layer: raw persisted content, hydrated actual "
         "content, or Resolver-solved use-facing content. File bytes are referenced by "
-        "URI for explicit resources/read. Use hydrated to link a stored file without "
+        "URI for explicit resources/read. Large content or individual solved fields "
+        "may be resource links. Use expand_entities to list related Blocks separately. "
+        "Use hydrated to link a stored file without "
         "downloading or inspecting it. To fetch missing mail attachments, use "
         "invoke_resolver_methods with get_solved_content and materialize_missing=true."
       ),
@@ -883,9 +855,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         try:
           request = BlockRead(key, content)
           if content == "hydrated" and block.storage is not None:
-            projected, _, uri = _stored_delivery(request)
+            projected, _, uri = stored_delivery(request)
           else:
-            projected, _, uri = _content_delivery(
+            projected, _, uri = content_delivery(
               await read_content(block, content), request, block
             )
         except (UnknownResolverError, UnsupportedResolverCapability) as error:
@@ -1098,9 +1070,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           if method is None:
             return {**ref, **await _external_read(block, call, len(calls))}, []
           if method.returns_stored_bytes(block, call.arguments):
-            result, parts, uri = _stored_delivery(call)
+            result, parts, uri = stored_delivery(call)
           else:
-            result, parts, uri = _content_delivery(
+            result, parts, uri = content_delivery(
               await method.invoke(block, call.arguments), call, block
             )
           return {**ref, "result": result, "resource": uri}, parts

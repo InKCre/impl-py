@@ -22,6 +22,8 @@
 2. 再用 `read_blocks` 打开选中的附件块。若 `results[0].content.content` 有值，按其中的 `block.id` 打开已保存的文件。旧脚本请将检查保存状态的步骤移到这里。
 3. 若该字段为 `null`，需要下载时才[明确补取](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块)。邮箱的 UIDVALIDITY 变化时，请重新收集对应邮件，确认投递后再补取。
 
+长正文可能单独返回资源链接。若整封信只返回链接，可用 `resources/read` 打开。只支持工具调用的客户端可用 `expand_entities` 查邮件的出向关系，例如 `{"entities":["block:123"],"direction":"out"}`。在 `graph.relations` 中找 `content` 表示 `role="attachment"` 的关系，把对应的 `to_block_id` 交给 `read_blocks`，按 `content.root.filename` 挑选附件。还有 `next_cursor` 时，在下次调用加上 `"cursors":{"block:123":"返回的游标"}` 继续。把 123 换成实际的邮件块 ID。
+
 ZIP 文件可以交给 [Core 文件工具](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块) 解压。有了成员文件块 ID，TXT 和 CSV 等纯文本可在 MCP 中通过 `get_text_page` 分页读取。
 
 ## 导入本地邮件归档
