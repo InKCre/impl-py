@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.1 - 2026-12-31
+
+### Fixed
+
+- 修复 Heroku Managed Inference 返回 Cohere 多语言模型的 Bedrock 标识时，文本向量索引和查询因回执校验失败而不可用的问题。 (#heroku-embedding-receipt)
+
+
 ## 0.40.0 - 2026-12-31
 
 ### Added
