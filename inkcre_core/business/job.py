@@ -7,10 +7,14 @@ import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 
 from inkcre_core.configuration import input_model
-from inkcre_core.database_contract.jobs import JobDefinition
+from inkcre_core.database_contract.jobs import (
+  JobDefinition,
+  SOURCE_COLLECT,
+  SOURCE_BACKFILL,
+)
 from inkcre_core.database_contract.profile import BUILTIN_JOB_TYPES_BY_ID, JobTypeProfile
 from inkcre_core.persistence.job.uow import JobUnitOfWork, job_uow
-from inkcre_core.context import current_core, execution_scope
+from inkcre_core.context import current_core, execution_scope, publishes, can_execute
 from inkcre_core.libs.obsrv.log_record import logging_scope
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
@@ -147,15 +151,15 @@ class JobManager:
 
   @classmethod
   async def sync_job_types(cls) -> None:
+    """Publish custom handlers. Built-ins belong to the deployment's database contract."""
     rows = [
-      dataclasses.asdict(
-        BUILTIN_JOB_TYPES_BY_ID.get(job_type)
-        or JobTypeProfile.from_definition(handler.contract())
-      )
+      dataclasses.asdict(JobTypeProfile.from_definition(handler.contract()))
       for job_type, handler in cls._handlers.items()
+      if job_type not in BUILTIN_JOB_TYPES_BY_ID and publishes(handler)
     ]
-    async with job_uow() as uow:
-      await uow.jobs.sync_types(rows)
+    if rows:
+      async with job_uow() as uow:
+        await uow.jobs.sync_types(rows)
 
   @classmethod
   async def normalize_parameters(
@@ -309,15 +313,30 @@ class JobManager:
       await asyncio.wait([item.task for item in executions])
 
   @classmethod
-  def _start(cls, job: JobModel) -> "_Execution | None":
+  async def _pending(cls, job_id: JobID | None = None):
+    types = [name for name, handler in cls._handlers.items() if can_execute(handler)]
+    if not types or not current_core().accepting_jobs:
+      return []
+    sources = []
+    if SOURCE_COLLECT.id in types or SOURCE_BACKFILL.id in types:
+      # Importing the Source SDK registers its handlers. Discovery must not do that.
+      from inkcre_core.business.source import SourceManager
+
+      sources = SourceManager.active_types()
+    async with job_uow() as uow:
+      return await uow.jobs.pending(types, sources, job_id)
+
+  @classmethod
+  def _start(
+    cls, job_id: JobID | None, kind: str, parameters: dict[str, object]
+  ) -> "_Execution | None":
     core = current_core()
-    job_id = job.id
     if not core.accepting_jobs or job_id is None or job_id in core.active_jobs:
       return None
-    handler = cls._handlers.get(job.type)
+    handler = cls._handlers.get(kind)
     if handler is None:
       return None
-    execution = _Execution(job_id, handler, job.parameters)
+    execution = _Execution(job_id, handler, parameters)
     core.active_jobs[job_id] = execution
     execution.task.add_done_callback(lambda _: core.active_jobs.pop(job_id))
     return execution
@@ -325,12 +344,10 @@ class JobManager:
   @classmethod
   async def run(cls, job_id: JobID) -> bool:
     """Await just this Job. Shutdown must never cancel or drain the caller's task."""
-    if not current_core().accepting_jobs:
+    pending = await cls._pending(job_id)
+    if not pending:
       return False
-    job = await cls.get(job_id)
-    if job is None or job.status != JobStatus.PENDING:
-      return False
-    execution = cls._start(job)
+    execution = cls._start(*pending[0])
     return execution is not None and await execution.wait()
 
   @classmethod
@@ -349,15 +366,12 @@ class JobManager:
   @classmethod
   async def check(cls) -> None:
     """Discovery already read the inputs. Only a successful claim permits execution."""
+    pending = await cls._pending()
     if not current_core().accepting_jobs:
       return
-    async with job_uow() as uow:
-      pending = await uow.jobs.pending()
-    if not current_core().accepting_jobs:
-      return
-    for job in pending:
-      with logging_scope(f"job.{job.id}", enable_backend=True):
-        if execution := cls._start(job):
+    for job_id, kind, parameters in pending:
+      with logging_scope(f"job.{job_id}", enable_backend=True):
+        if execution := cls._start(job_id, kind, parameters):
           execution.task.add_done_callback(_report_failure)
     await cls.expire_overdue()
 
@@ -404,10 +418,10 @@ class _Execution:
   ) -> bool:
     try:
       parameters = handler.validate_parameters(raw)
-      owner = await handler.execution_owner(parameters)
     except pydantic.ValidationError as error:
-      LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
-      return await self._execute(job_id, handler, error)
+      owner, parameters = handler, error
+    else:
+      owner = await handler.execution_owner(parameters)
     if owner is None:
       return False
     with execution_scope(owner) as admitted:
@@ -423,7 +437,12 @@ class _Execution:
       return False
     self.phase = "committing"
     async with job_uow() as uow:
-      job = await uow.jobs.claim(job_id)
+      job = await uow.jobs.claim(
+        job_id,
+        invalid_for=handler.contract().parameters_model.model_json_schema()
+        if isinstance(parameters, pydantic.ValidationError)
+        else None,
+      )
     if job is None:
       return False
     with (

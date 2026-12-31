@@ -14,7 +14,6 @@ import sqlmodel
 import typing
 from inkcre_core.persistence.info_base.storage import StorageRepository
 from inkcre_core.database_contract.profile import (
-  BUILTIN_STORAGES,
   BUILTIN_STORAGE_TYPES_BY_ID,
   WRITE_POOL_STORAGE_TYPE,
 )
@@ -48,8 +47,20 @@ class StorageManager:
     """Publish one extension type before making its handler available on this Peer."""
     from inkcre_core.persistence.info_base.uow import graph_uow
 
+    type_id = storage_cls.__stgtype__
+    if type_id in BUILTIN_STORAGE_TYPES_BY_ID:
+      raise ValueError(f"Storage type {type_id!r} is reserved for Core")
     async with graph_uow() as uow:
-      await uow.storage.sync_types([cls._type_record(storage_cls)])
+      await uow.storage.sync_types(
+        [
+          {
+            "id": type_id,
+            "description": storage_cls.__doc__ or "No description.",
+            "config_schema": storage_cls.__configschema__,
+            "writable": issubclass(storage_cls, WritableStorage),
+          }
+        ]
+      )
     cls.register_storage(storage_cls)
 
   @classmethod
@@ -112,34 +123,6 @@ class StorageManager:
           f"Storage type {record.type!r} is unavailable on this Peer"
         ) from error
     return storage_class(record)
-
-  @staticmethod
-  def _type_record(storage_cls: type["Storage"]) -> dict:
-    type_id = storage_cls.__stgtype__
-    builtin = BUILTIN_STORAGE_TYPES_BY_ID.get(type_id)
-    return {
-      "id": type_id,
-      "description": builtin.description
-      if builtin
-      else storage_cls.__doc__ or "No description.",
-      "config_schema": builtin.config_schema if builtin else storage_cls.__configschema__,
-      "writable": issubclass(storage_cls, WritableStorage),
-    }
-
-  @classmethod
-  async def setup_builtin_storages_async(cls) -> None:
-    from inkcre_core.persistence.info_base.uow import graph_uow
-
-    async with graph_uow() as uow:
-      await uow.storage.sync_types(
-        [cls._type_record(storage_cls) for storage_cls in cls._STORAGE_CLASSES.values()]
-      )
-      await uow.storage.sync_builtins(
-        [
-          {"id": row.id, "type": row.type, "nickname": row.nickname, "config": row.config}
-          for row in BUILTIN_STORAGES
-        ]
-      )
 
 
 class Storage(abc.ABC, typing.Generic[ConfigTV, ContentTV]):

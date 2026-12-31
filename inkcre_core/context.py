@@ -49,6 +49,33 @@ def current_core() -> Core:
   return core
 
 
+def extension_package(owner: type) -> str | None:
+  """Generated classes inherit the package of their nearest extension base."""
+  for base in owner.__mro__:
+    root, _, module = base.__module__.partition(".")
+    if root == "extensions":
+      return module.partition(".")[0]
+  return None
+
+
+_PUBLISHER = ContextVar[str]("catalog_publisher")
+
+
+@contextmanager
+def publishing_extension(package: str) -> Generator[None]:
+  token = _PUBLISHER.set(package)
+  try:
+    yield
+  finally:
+    _PUBLISHER.reset(token)
+
+
+def publishes(owner: type) -> bool:
+  """Loading old decoders leaves their classes registered even while disabled."""
+  package = _PUBLISHER.get(None)
+  return package is None or extension_package(owner) == package
+
+
 def execution_scope(owner: type) -> AbstractContextManager[bool]:
   """Let a hosted Core reserve work. Standalone SDKs own their registered classes."""
   core = _CURRENT.get(None)

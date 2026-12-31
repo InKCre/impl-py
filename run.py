@@ -58,7 +58,6 @@ from app.routes.sink import ROUTER as sink_router
 from app.routes.download import ROUTER as download_router
 from app.routes.telemetry import ROUTER as telemetry_router
 from app.routes.observability import ROUTER as observability_router
-from inkcre_core.business.source import SourceManager
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval.job import (
@@ -141,7 +140,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
   from inkcre_core.business.info_base.resolver import register_core_resolvers
   from inkcre_core.business.agent import register_core_agent_tools
   from inkcre_core.business.organization import register_core_organization_behaviors
-  from inkcre_core.business.info_base.storage import StorageManager
 
   with bootstrap_step("peer_registration"):
     await PeerManager.register_self()
@@ -160,23 +158,16 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     register_core_organization_behaviors()
     register_core_agent_tools()
 
-  with bootstrap_step("storages"):
-    await StorageManager.setup_builtin_storages_async()
-
   if not SKIP_EXTENSION_START:
     with bootstrap_step("extensions"):
       await EXTENSION_HOST.start_enabled(
         app, on_extension_completed=RUNTIME_STATUS.complete_extension
       )
-  with bootstrap_step("source_types"):
-    await SourceManager.sync_source_types_async()
 
   with bootstrap_step("sinks"):
     await SinkManager.startup(app, PeerManager.get_current_peer_ref())
 
-  with bootstrap_step("job_types"):
-    await JobManager.sync_job_types()
-    JobManager.start()
+  JobManager.start()
 
   with bootstrap_step("peer_publication"):
     await PeerManager.maintain_self(settings.peer_lease_ttl_seconds)

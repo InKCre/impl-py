@@ -72,6 +72,12 @@ class Source(
 - HTTP、MCP 和 Agent 按具体解析器发现参数能生成 JSON Schema 的 `get_*`、`read_*` 方法。仅供本地读取的方法用 `local_methods = Resolver.local_methods | {"get_text", "get_label"}` 声明，见[邮件扩展](../../extensions/mail/resolver.py)。保留父类的集合，避免重新公开内部操作。用 `ResolverManager.get_method_contracts(解析器ID)` 核对实际清单。不要靠省略类型注解控制公开范围。
 - 支持草拟图的 Resolver 声明 `Draftable[Input]`、`draft_description` 和 `create_graph`，也可继续用旧的 `draft_input_model` 指明输入。基类已移除返回 `None` 的 `create_block`、`create_graph` 占位方法。需要判断能否草拟时，请向 `ResolverManager` 查询当前能力，避免依赖基类属性是否存在。
 
+### 谁发布扩展目录
+
+冷启动和热启用使用同一个 `on_start_async`。在 `_init_sources` 中导入 Source，并等待 `super().on_start_async(app)` 发布本扩展的来源类型。自定义任务在导入处理器后等待 `JobManager.sync_job_types()`。启用挂钩内的同步只发布本包的类型，其他已导入但停用的扩展不会跟着更新。停用保留共享目录，其他 Peer 仍可能在使用。
+
+检查原来只注册处理器、等整个服务启动后补写目录的自制扩展。现在要在挂钩中显式同步自定义任务，验证全新库和停用后重新启用两条路径。自定义存储用 `StorageManager.enable_extension_storage_async` 发布独有类型，内置 ID 保留给 Core。原先在脚本或测试里用 `StorageManager.setup_builtin_storages_async` 准备内置记录的调用改用 `db:init`。在宿主挂钩之外直接调用 SDK 的同步方法会发布本进程注册的自定义类型。请勿用它替代[部署方对内置记录的维护](database-contract.md#多台-peer-共享同一个目录)。
+
 ## 配置写入和版本选择
 
 管理接口的 PUT 替换配置，PATCH 只浅合并提交的键。宿主锁定扩展记录后再合并并校验。运行中使用本机已加载的配置模型，未运行时使用该 Peer 已保存的 Schema（如有）。提交成功后更新本机运行实例的配置，其他 Peer 不会收到配置广播。

@@ -26,7 +26,7 @@ from typing_extensions import TypeVar
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.peer.delegation import PeerCall
 from inkcre_core.configuration import declared_models
-from inkcre_core.context import current_core
+from inkcre_core.context import current_core, extension_package, publishing_extension
 from inkcre_core.utils.threads import finish_in_thread
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import JSONValue
@@ -408,15 +408,9 @@ class ExtensionHost:
 
   def _admit(self, owner: type) -> contextlib.AbstractContextManager[bool]:
     """Reserve this exact instance from before claim until work has finished."""
-    # Generated classes in published wheels may belong to abc or types. Their
-    # nearest extension base still owns the work, even after a cold restore.
-    for base in owner.__mro__:
-      root, _, module = base.__module__.partition(".")
-      if root == "extensions":
-        break
-    else:
+    package = extension_package(owner)
+    if package is None:
       return contextlib.nullcontext(True)
-    package = module.partition(".")[0]
     running = next(
       (r for r in self.running.values() if r.association.entry_point.name == package), None
     )
@@ -990,7 +984,7 @@ class ExtensionHost:
       claim.release()
       raise
     try:
-      with _startup_step("hook"):
+      with _startup_step("hook"), publishing_extension(association.entry_point.name):
         await extension.on_start_async(app)
       modules.assert_origins()
     except BaseException as error:

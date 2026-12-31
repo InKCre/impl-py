@@ -12,7 +12,6 @@ from app.engine import ASYNC_DB_ENGINE
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.info_base.resolver import TextResolver, register_core_resolvers
 from inkcre_core.business.info_base.services import BlockService
-from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.organization import summary, synthesis
 from inkcre_core.business.organization._shared import behavior_resolvers
@@ -179,7 +178,6 @@ async def test_edit_after_final_read_prevents_publication(material, monkeypatch)
 
 
 async def test_linked_text_can_change_without_editing_source(material, monkeypatch):
-  await StorageManager.setup_builtin_storages_async()
   async with graph_uow() as uow:
     blob = await uow.storage.create_blob(SOURCE.encode())
     pointer = PostgreSQLBlobPointer(blob_id=blob).model_dump_json()

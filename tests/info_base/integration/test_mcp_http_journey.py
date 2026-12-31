@@ -235,10 +235,14 @@ async def _check_maintenance(client, owner, events, unavailable_label, unindexed
         await asyncio.sleep(0.02)
 
   with owner.begin() as connection:
-    connection.execute(
-      sqlalchemy.delete(JobTypeModel).where(
-        sqlmodel.col(JobTypeModel.id) == LEXICAL_REBUILD_JOB_TYPE
+    rebuild = (
+      connection.execute(
+        sqlalchemy.delete(JobTypeModel)
+        .where(sqlmodel.col(JobTypeModel.id) == LEXICAL_REBUILD_JOB_TYPE)
+        .returning(JobTypeModel)
       )
+      .mappings()
+      .one()
     )
   status = await call("lexical_index_status")
   assert status["rebuild"]["job_type_installed"] is False
@@ -248,9 +252,9 @@ async def _check_maintenance(client, owner, events, unavailable_label, unindexed
   assert unavailable.is_error
   assert events[-1]["reason"] == "missing_job_type"
   assert unavailable.structured_content["error"]["code"] == "unavailable"
-  await JobManager.sync_job_types()
 
   with owner.begin() as connection:
+    connection.execute(sqlalchemy.insert(JobTypeModel), rebuild)
     connection.execute(
       sqlalchemy.update(BlockModel)
       .where(sqlmodel.col(BlockModel.id) == unavailable_label)
@@ -1026,9 +1030,7 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
 
   async with mcp_database(read_only=False) as (owner, core):
     peer_id = core.options.peer_id
-    await StorageManager.setup_builtin_storages_async()
     await SourceManager.sync_source_types_async()
-    await JobManager.sync_job_types()
     peer = _seed_peer(owner, peer_id)
     pat = peer.pat
     await DeploymentConfigService.replace(

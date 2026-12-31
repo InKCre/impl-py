@@ -25,7 +25,6 @@ async def test_materialization_during_drain_serves_only_saved_blocks(
 ):
 
   register_core_resolvers()
-  await StorageManager.setup_builtin_storages_async()
   storage = await StorageManager.get_storage_async(-4)
   assert isinstance(storage, WritableStorage)
   async with graph_uow() as graph:

@@ -13,7 +13,6 @@ from inkcre_core.business.agent import register_core_agent_tools
 from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.graph_navigation_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
   DUPLICATES_ASSERTION_RELATION,
@@ -217,7 +216,6 @@ async def test_two_information_worlds_are_organized_for_human_review(
   register_core_agent_tools()
   register_core_resolvers()
   register_core_organization_behaviors()
-  await JobManager.sync_job_types()
   keys = [handler.behavior.agent_config.key for handler in _BEHAVIORS.values()]
   with isolated_config(*keys):
     aliases = _ingest(manifest)

@@ -179,7 +179,6 @@ async def test_blob_graph_transaction_and_hydration():
   from inkcre_core.business.info_base.services import BlockService
   from inkcre_core.schemas.info_base.storage import StorageBlobModel
 
-  await StorageManager.setup_builtin_storages_async()
   storage = await StorageManager.get_storage_async(-4)
   assert isinstance(storage, WritableStorage)
   origin = f"test/{uuid.uuid4().hex}"

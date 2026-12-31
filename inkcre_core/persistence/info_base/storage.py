@@ -52,9 +52,6 @@ class StorageRepository(Repository):
       StorageTypesModel, values, "description", "config_schema", "writable"
     )
 
-  async def sync_builtins(self, values: Sequence[Mapping[str, object]]) -> None:
-    await self._sync_catalog(StorageModel, values, "type", "nickname", "config")
-
   async def create(self, storage: StorageModel) -> StorageModel:
     self._session.add(storage)
     await self._session.flush()

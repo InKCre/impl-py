@@ -21,7 +21,7 @@ from tests.database import (
 import pytest
 from sqlalchemy import event
 
-from inkcre_core.business.info_base.storage import StorageManager, main as storage_manager
+from inkcre_core.business.info_base.storage import main as storage_manager
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from inkcre_core.schemas.extension import ExtensionModel
@@ -103,7 +103,6 @@ def public_client():
 @pytest.fixture
 def client(public_client):
   assert public_client.portal is not None
-  public_client.portal.call(StorageManager.setup_builtin_storages_async)
   public_client.headers["Authorization"] = f"Bearer {PAT}"
   return public_client
 
@@ -518,7 +517,6 @@ async def test_memos_declared_media_type_selects_exact_semantic_content(
   filename, media_type, resolver_id, semantic_content_assets: Path
 ):
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
 
   data = (semantic_content_assets / filename).read_bytes()
   solved = await AttachmentApplicationService.create(
@@ -548,7 +546,6 @@ async def test_memos_declared_media_type_selects_exact_semantic_content(
 
 async def test_orphan_attach_reorder_download_and_owned_removal_round_trip():
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
 
   first = await _png("first")
   second = await _png("second")
@@ -649,7 +646,6 @@ async def test_top_level_cursor_includes_legacy_rows_and_validates_off_page_data
 
 async def test_comment_visibility_and_owned_delete_preserve_shared_reference_targets():
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
 
   def canonical(body: str, visibility=MemoVisibility.PRIVATE):
     return CanonicalMemo(
@@ -759,7 +755,6 @@ async def test_comment_visibility_and_owned_delete_preserve_shared_reference_tar
 
 async def test_generic_reference_preserves_direct_attachment_when_detached():
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
   attachment = await _png("referenced")
   blob_id = _blob_id(attachment)
   memo = await MemoApplicationService.create(
@@ -845,7 +840,6 @@ async def test_primary_delete_succeeds_when_best_effort_attachment_cleanup_fails
   failed_log = Mock(side_effect=OSError("log sink closed"))
   monkeypatch.setattr(attachment, "logger", Mock(exception=failed_log))
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
 
   attachment_id, target_id, blob_id = _seed_legacy_attachment("residue.png", b"residue")
   memo = await MemoApplicationService.create(
@@ -916,7 +910,6 @@ async def test_concurrent_memos_cannot_claim_the_same_attachment():
   import asyncio
 
   Extension._init_resolvers()
-  await StorageManager.setup_builtin_storages_async()
 
   attachment = await AttachmentApplicationService.create(
     filename="ownership.txt", media_type="text/plain", content=b"exclusive"

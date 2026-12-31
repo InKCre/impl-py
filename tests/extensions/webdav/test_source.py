@@ -23,7 +23,6 @@ from extensions.webdav.schema import (
 )
 from extensions.webdav.source import Source
 from inkcre_core.business.info_base.files import read_file, resolve_file
-from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.source import SourceCollectJobHandler, SourceManager
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.job import JobModel
@@ -189,7 +188,6 @@ def test_collect_reuses_file_snapshots_and_preserves_old_revisions(
     Extension._init_sources()
     source_type = "extensions.webdav.source.Source"
     await SourceManager.sync_source_types_async({source_type: Source})
-    await StorageManager.setup_builtin_storages_async()
 
     async with _fixture_server(monkeypatch) as (config, remote, counts):
       record = await SourceManager.create(

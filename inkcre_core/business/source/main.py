@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from inkcre_core.context import can_execute
+from inkcre_core.context import can_execute, publishes
 from inkcre_core.configuration import declared_models
 
 import abc
@@ -178,13 +178,19 @@ class SourceManager:
         ),
       )
       for source_type, source_cls in registered.items()
+      if publishes(source_cls)
     ]
-    async with source_uow() as uow:
-      await uow.sources.sync_types(rows)
+    if rows:
+      async with source_uow() as uow:
+        await uow.sources.sync_types(rows)
 
   @classmethod
   def source_class(cls, source_type: str) -> type[RegisteredSource] | None:
     return cls._SOURCE_CLASSES.get(source_type)
+
+  @classmethod
+  def active_types(cls) -> list[str]:
+    return [name for name, owner in cls._SOURCE_CLASSES.items() if can_execute(owner)]
 
   @classmethod
   def reference_sources(cls, url: str) -> tuple[type[ReferenceSource], ...]:

@@ -291,6 +291,7 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
   from extensions.github import Extension
   from extensions.github.resolver import GitHubAccountResolver
   from extensions.github.stars import Source
+  from extensions.mail.source import Source as MailSource
   from inkcre_core.context import can_execute
   from inkcre_core.business.job import JobManager
   from inkcre_core.persistence.job.repository import JobRepository
@@ -312,6 +313,8 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
   monkeypatch.setattr(extension_main, "DistributionModules", lambda _: modules)
   collect = AsyncMock()
   monkeypatch.setattr(Source, "collect", collect)
+  inactive = f"extensions.mail.{uuid.uuid4().hex}"
+  monkeypatch.setitem(SourceManager._SOURCE_CLASSES, inactive, MailSource)
   jobs: list[int] = []
 
   records = [PeerModel(id=peer, name="claim-drain-test") for peer in peers]
@@ -347,6 +350,7 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
         assert not await JobManager.run(before)
         pin = await first.enable(name, peer_id=peers[0])
         assert pin.config_schema
+        assert await SourceManager.get_type(inactive) is None
         # Published extensions also generate Resolver subclasses at runtime.
         generated = new_class("Reader", (GitHubAccountResolver,), {"rso_type": None})
         assert can_execute(generated)
@@ -354,10 +358,10 @@ async def test_stopping_source_drains_claim_and_leaves_new_work_for_another_peer
         entered, resume = asyncio.Event(), asyncio.Event()
         claim = JobRepository.claim
 
-        async def delayed_claim(repo, job_id):
+        async def delayed_claim(repo, job_id, **options):
           entered.set()
           await resume.wait()
-          return await claim(repo, job_id)
+          return await claim(repo, job_id, **options)
 
         with patch.object(JobRepository, "claim", delayed_claim):
           work = asyncio.create_task(JobManager.run(before))

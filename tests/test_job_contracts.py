@@ -98,6 +98,19 @@ async def test_submission_with_only_a_persisted_catalog(double, override, expect
   assert job.id is not None and job.timeout_seconds == expected
   assert not await JobManager.run(job.id)
 
+  class PreviousInput(pydantic.BaseModel):
+    old_field: str
+
+  class Previous(
+    JobHandler[PreviousInput],
+    job_type=kind,
+    description="Old worker",
+    default_timeout_seconds=37,
+  ): ...
+
+  # Its local model cannot invalidate a job accepted by another catalog version.
+  assert not await JobManager.run(job.id)
+  JobManager._handlers.clear()
   JobManager.register_handler(double)
   assert await JobManager.run(job.id)
   assert not await JobManager.run(job.id)

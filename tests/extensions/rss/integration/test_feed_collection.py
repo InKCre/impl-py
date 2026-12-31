@@ -16,7 +16,6 @@ import sqlmodel
 
 from tests.asgi import router_client
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
-from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
@@ -579,8 +578,6 @@ async def feed_runtime(job_execution):
   Extension._init_resolvers()
   Extension._init_sources()
   await SourceManager.sync_source_types_async()
-  await JobManager.sync_job_types()
-  await StorageManager.setup_builtin_storages_async()
 
 
 async def test_late_not_modified_response_preserves_newer_checkpoint(feed_runtime):

@@ -44,7 +44,6 @@ def resolvers():
 
 async def test_original_filename_and_body_find_the_same_block():
 
-  await StorageManager.setup_builtin_storages_async()
   storage = await StorageManager.get_storage_async(-4)
   assert isinstance(storage, WritableStorage)
   async with graph_uow() as uow:
@@ -131,7 +130,6 @@ async def test_direct_and_cron_created_jobs_share_exact_handler_path(
   job_execution,
 ):
   seed_block_id("scheduled lexical maintenance clue")
-  await JobManager.sync_job_types()
 
   direct = await JobManager.create(
     LEXICAL_MAINTAIN_JOB_TYPE,
@@ -191,7 +189,6 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   )
   first_unavailable = unavailable[0]
 
-  await JobManager.sync_job_types()
   block = await BlockService.create(
     BlockForm(resolver="core.text.v1", content="ordinary lexical sweep example")
   )
@@ -262,7 +259,6 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
     assert scheduled is not None and scheduled.id is not None
     return (await _finish_automatic_batch(scheduled.id)).state
 
-  await JobManager.sync_job_types()
   assert (await sweep())["diagnostics"] == [
     {"block": blocked, "outcome": "failed", "reason": "http_403"}
   ]

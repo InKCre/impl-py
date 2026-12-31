@@ -27,7 +27,6 @@ CONFIG_KEYS = (
 async def media_graph(empty_graph):
   register_core_resolvers()
   register_core_organization_behaviors()
-  await StorageManager.setup_builtin_storages_async()
   with isolated_config(*CONFIG_KEYS):
     yield
 

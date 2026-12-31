@@ -22,7 +22,6 @@ from inkcre_core.business.deployment_config import DeploymentConfigService
 from inkcre_core.business.info_base.commands import submit_stars
 from inkcre_core.business.info_base.resolver import register_core_resolvers
 from inkcre_core.business.info_base.resolver.html import HTMLResolver
-from inkcre_core.business.info_base.storage import StorageManager
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
   GET_DRAFT_GRAPH_SCHEMA_TOOL,
@@ -32,7 +31,6 @@ from inkcre_core.business.organization import (
   RuminationBehaviorResolver,
 )
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.source import SOURCE_COLLECT_JOB_TYPE, SourceManager
 from tests.jobs import run_source_job
@@ -289,12 +287,10 @@ async def _ingest_corpus() -> AsyncGenerator[CorpusRun, None]:
   manifest = load_manifest()
   verify_document_digests(manifest)
   register_core_resolvers()
-  await StorageManager.setup_builtin_storages_async()
   MemosExtension._init_resolvers()
   RSSExtension._init_resolvers()
   RSSExtension._init_sources()
   await SourceManager.sync_source_types_async()
-  await JobManager.sync_job_types()
 
   server = CorpusHTTPDouble(manifest)
   run = CorpusRun(manifest=manifest)

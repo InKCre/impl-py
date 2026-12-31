@@ -508,7 +508,6 @@ async def test_automatic_index_and_grouped_representation(
   segmented_profile, job_execution, monkeypatch
 ):
   import asyncio
-  from inkcre_core.business.job import JobManager
   from inkcre_core.business.semantic_retrieval.job import (
     schedule_automatic_semantic_maintenance,
   )
@@ -534,7 +533,6 @@ async def test_automatic_index_and_grouped_representation(
 
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
 
-  await JobManager.sync_job_types()
   await LexicalRetrievalManager.maintain(materialize_missing=False)
   cold = await retrieve_features(
     FeatureQuery(query=ALPHA, features=("lexical", "semantic"))

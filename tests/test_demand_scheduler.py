@@ -114,7 +114,6 @@ async def test_cron_revalidates_current_minute_and_jobs_get_deadlines(empty_grap
   from inkcre_core.schemas.cron import CronForm
   from inkcre_core.persistence.job.uow import job_uow
 
-  await JobManager.sync_job_types()
   changes = []
   with watch_changes(CORE, changes.append):
     form = CronForm(
@@ -130,9 +129,9 @@ async def test_cron_revalidates_current_minute_and_jobs_get_deadlines(empty_grap
     assert "jobs" in changes
     await CronManager.check_and_plan()
     async with job_uow() as uow:
-      (job,) = await uow.jobs.pending()
-      assert job.id
-      assert await uow.jobs.claim(job.id)
+      ((job_id, _, _),) = await uow.jobs.pending([LEXICAL_MAINTAIN_JOB_TYPE], [])
+      assert job_id
+      assert await uow.jobs.claim(job_id)
     async with job_uow() as uow:
       remaining = await uow.jobs.next_timeout_seconds()
       assert remaining and 3500 < remaining <= 3600
@@ -144,7 +143,6 @@ async def test_cron_revalidates_current_minute_and_jobs_get_deadlines(empty_grap
 async def test_job_created_in_graph_wakes_worker_only_after_outer_commit(empty_graph):
   from inkcre_core.business.lexical_retrieval.job import LEXICAL_MAINTAIN_JOB_TYPE
 
-  await JobManager.sync_job_types()
   reasons = []
   with watch_changes(CORE, reasons.append):
     with pytest.raises(ValueError):
@@ -257,7 +255,6 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
 
   monkeypatch.setattr(runtime, "tick", observe)
 
-  await JobManager.sync_job_types()
   task = asyncio.create_task(runtime.serve())
   try:
     assert await asyncio.wait_for(settled.get(), timeout=5) == 1200

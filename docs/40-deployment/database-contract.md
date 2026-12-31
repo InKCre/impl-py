@@ -4,6 +4,12 @@
 
 变更历史 schema 按[迁移纪律](../../migrations/README.md)增加修订。生产事故中先确认真实数据库、迁移位置及失败阶段，再决定前进修复或恢复可读备份。持有错误或不可逆状态时保留原始恢复材料。
 
+## 多台 Peer 共享同一个目录
+
+由部署方选定版本。新库用 `pdm run db:init --profile <profile>` 建立内置任务、存储和存储类型。已升级到对应迁移版本、只有内置记录不符时，在同一份部署配置下运行 `pdm run db:reconcile-builtins`，再运行 `pdm run db:ready --profile <profile>`。重启普通 Peer 不再重写这些记录。
+
+先停掉仍会回写目录的旧 Peer，再用目标版本校准并升级整个部署。隔离库里，0.26 的启动逻辑把 0.40 的三种任务参数定义写回了旧版。只升级一台仍有风险。旧执行器还可能把它读不懂的合法任务判成失败。升级不会重试已经结束的任务。检查任务状态与已产生的结果后，再决定是否重提。
+
 ## 升级至移除 AI 协议目录的版本
 
 此迁移移除 `inkcre.ai_providers.dialect` 到 `inkcre.ai_dialects.id` 的外键及 `inkcre.ai_dialects` 表。Provider 的协议文本、配置、模型和引用关系原样保留。执行 Peer 以本地适配器定义校验配置，未知协议仍可保存和读取，需要具备相应适配器的 Peer 执行。

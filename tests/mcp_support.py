@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, AsyncExitStack
+from dataclasses import asdict
 import json
 import os
 import uuid
@@ -16,6 +17,11 @@ from sqlalchemy.pool import NullPool
 from app.database_contract import INTERNAL_SCHEMA
 from app.database_contract.connection import normalized_database_url
 from inkcre_core import Core
+from inkcre_core.database_contract.profile import (
+  BUILTIN_JOB_TYPES,
+  BUILTIN_STORAGE_TYPES,
+  BUILTIN_STORAGES,
+)
 from inkcre_core.schemas import Base
 from tests.database import TEST_ENGINE
 
@@ -97,6 +103,13 @@ async def mcp_database(*, read_only: bool) -> AsyncGenerator[tuple[sa.Engine, Co
         grants.append(f"SELECT ON ALL TABLES IN SCHEMA {quote(schema)}")
       else:
         Base.metadata.create_all(connection)
+        for name, catalog in (
+          ("storage_types", BUILTIN_STORAGE_TYPES),
+          ("storages", BUILTIN_STORAGES),
+          ("job_types", BUILTIN_JOB_TYPES),
+        ):
+          table = Base.metadata.tables[f"inkcre.{name}"]
+          connection.execute(table.insert(), [asdict(row) for row in catalog])
         connection.execute(
           sa.text(
             "CREATE TRIGGER set_jobs_lifecycle_timestamps BEFORE UPDATE "

@@ -28,7 +28,6 @@ from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.info_base.storage import (
   PostgreSQLBinaryStorage,
 )
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager as Lexical
 from inkcre_core.business.organization import (
   MediaInterpretationBehaviorResolver as Media,
@@ -236,7 +235,6 @@ async def test_media_textualization_interpretation_and_lexical_recall(
     assert ocr.await_count == speech.await_count == 1
     assert ocr.await_args_list[0].args[0] == speech.await_args_list[0].args[0] == model_id
 
-  await JobManager.sync_job_types()
   cron = await CronManager.create(
     CronForm(schedule="* * * * *", job_type=MEDIA_INTERPRETATION_JOB_TYPE)
   )
@@ -299,7 +297,6 @@ async def test_media_job_scan_advances_past_failed_first_batch(
   default = await media_interpretation._candidates(None)
   assert [block.id for block in default] == [video, *images[:-1]]
 
-  await JobManager.sync_job_types()
   first = (await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {"after_block": 0})).state
   assert first["selected"] == first["failed"] == 20
   assert first["next_after_block"] == images[-1]
@@ -359,7 +356,6 @@ async def test_automatic_media_job_defers_permanent_and_abstained_items(
 
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
 
-  await JobManager.sync_job_types()
   first = (await execute_job(MEDIA_INTERPRETATION_JOB_TYPE, {})).state
   assert first["selected"] == 4
   assert first["interpreted"] == 1

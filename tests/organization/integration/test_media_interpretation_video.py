@@ -16,7 +16,6 @@ from inkcre_core.business.info_base.resolver.video import (
   VIDEO_RESOLVER_CONFIG_KEY,
   VIDEO_RESOLVER_CONFIG_SCHEMA,
 )
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.organization import (
   DRAFT_GRAPH_TOOL,
@@ -178,7 +177,6 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
   monkeypatch.setattr(AlibabaModelStudioDialect, "transcribe", transcribe)
   monkeypatch.setattr(AlibabaModelStudioDialect, "ocr", ocr)
 
-  await JobManager.sync_job_types()
   with TestSession() as db:
     explicit_type = db.get(JobTypeModel, EXPLICIT)
     assert explicit_type is not None

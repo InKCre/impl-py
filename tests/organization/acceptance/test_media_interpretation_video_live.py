@@ -29,8 +29,6 @@ from inkcre_core.business.info_base.resolver.video_media import (
   parse_subtitles,
   SubtitleCue,
 )
-from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.business.job import JobManager
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.graph_navigation_retrieval.tools import (
   GET_ENTITY_NEIGHBORHOOD_TOOL,
@@ -231,8 +229,6 @@ def run_report(models) -> Iterator[dict[str, Any]]:
 async def video_agent(models, empty_graph, seed_record):
   register_core_resolvers()
   register_core_organization_behaviors()
-  await StorageManager.setup_builtin_storages_async()
-  await JobManager.sync_job_types()
   keys = (VIDEO_RESOLVER_CONFIG_KEY, MEDIA_INTERPRETATION_CONFIG_KEY)
   with TestSession() as db:
     assert all(db.get(DeploymentConfigModel, key) is None for key in keys)
