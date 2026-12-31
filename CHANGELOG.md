@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.3 - 2026-12-31
+
+### Fixed
+
+- 分段语义索引写回时跳过并发更新中的目标，避免与词法补检、块和关系更新相互等待，保留同批其余结果。 (#semantic-target-locks)
+
+
 ## 0.40.2 - 2026-12-31
 
 ### Fixed
