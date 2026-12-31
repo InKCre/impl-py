@@ -4,13 +4,19 @@ import asyncio
 import codecs
 from io import BytesIO
 import re
-from typing import Literal
+from typing import Protocol
 from zipfile import BadZipFile, ZipFile
 
 import puremagic
 
-from .contracts import ResolverContentError
-from .main import Resolver
+from inkcre_core.schemas.info_base.block import MediaModality
+
+from .contracts import (
+  ResolverContentError,
+  TextProjectionContext,
+  UnsupportedResolverCapability,
+)
+from .main import MEDIA_MODALITIES, Resolver
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,9 +27,10 @@ class ByteContentFacts:
   byte_size: int
   detected_media_type: str | None
 
-  def media_type(
-    self, family: Literal["audio", "image", "video"], subtype: str | None
-  ) -> str | None:
+  def lexical_facts(self, kind: str, *facts: tuple[str, str | float | None]) -> str:
+    return format_lexical_facts(kind, (("media type", self.detected_media_type), *facts))
+
+  def media_type(self, family: MediaModality, subtype: str | None) -> str | None:
     return self.detected_media_type or (
       f"{family}/{subtype}" if subtype is not None else None
     )
@@ -144,7 +151,7 @@ def inspect_bytes[T](inspect: Callable[[bytes], T]):
   """Adapt a synchronous format inspector to a storage-backed Resolver."""
 
   async def solve(
-    self: Resolver[T, bytes], *, refresh: bool = False, materialize_missing: bool = True
+    self: Resolver[T, bytes], *, refresh: bool = False, materialize_missing: bool = False
   ) -> T:
     content = require_bytes(await self.get_raw_content(refresh=refresh), self.__rsotype__)
     return await asyncio.to_thread(inspect, content)
@@ -157,12 +164,56 @@ def decode_text(decode: Callable[[bytes, str], str]):
     self: Resolver[str, str | bytes],
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     content = await self.get_raw_content(refresh=refresh)
     return content if isinstance(content, str) else decode(content, self.__rsotype__)
 
   return solve
+
+
+class _LexicalFacts(Protocol):
+  def lexical_text(self) -> str: ...
+
+
+async def lexical_text[T: _LexicalFacts](
+  self: Resolver[T, bytes],
+  *,
+  context: TextProjectionContext = "default",
+  refresh: bool = False,
+  materialize_missing: bool = False,
+) -> str:
+  if context == "default":
+    raise UnsupportedResolverCapability(self.__rsotype__, "text")
+  solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  return solved.lexical_text()
+
+
+async def file_text[T](
+  self: Resolver[T, bytes],
+  *,
+  context: TextProjectionContext = "default",
+  refresh: bool = False,
+  materialize_missing: bool = False,
+) -> str:
+  """Read saved file facts. Use get_faithful_text on media to request extraction."""
+  if context == "default":
+    raise UnsupportedResolverCapability(self.__rsotype__, "text")
+  if materialize_missing and self.materializes_lexical_children:
+    raise UnsupportedResolverCapability(
+      self.__rsotype__, "extraction via get_text. Use get_faithful_text"
+    )
+  kind = MEDIA_MODALITIES.get(self.__rsotype__, "file")
+  metadata = self._block.file_metadata
+  if metadata is None:
+    return kind
+  return format_lexical_facts(
+    kind, (("media type", metadata.media_type), ("bytes", metadata.size))
+  )
+
+
+# A module-level implementation does not inherit the method description for discovery.
+lexical_text.__doc__ = Resolver.get_text.__doc__
 
 
 def format_lexical_facts(

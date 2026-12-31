@@ -2,7 +2,9 @@ import base64
 import json
 import mimetypes
 import typing
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import pydantic
 from openai import AsyncOpenAI, omit
@@ -15,6 +17,7 @@ from openai.types.chat import (
   ChatCompletionToolParam,
 )
 
+from inkcre_core.libs.obsrv.telemetry import record_safely
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AssistantMessage,
@@ -27,6 +30,7 @@ from inkcre_core.schemas.ai import (
   OCRResult,
   SystemMessage,
   ToolCall,
+  ToolResult,
   ToolChoice,
   TranscriptionResult,
   TranscriptionSegment,
@@ -47,6 +51,27 @@ _OCR_INSTRUCTION = (
 )
 
 
+@dataclass
+class _ResponseObservation:
+  usage: object = None
+  finish_reasons: Sequence[str] = ()
+
+
+@asynccontextmanager
+async def openai_request(
+  client: AsyncOpenAI, capability: AICapabilityType
+) -> AsyncGenerator[_ResponseObservation, None]:
+  """Report the last available usage once, including on interrupted streams."""
+  async with client:
+    response = _ResponseObservation()
+    try:
+      yield response
+    finally:
+      record_safely(
+        record_response_usage, capability, response.usage, response.finish_reasons
+      )
+
+
 class _ToolOptions(typing.TypedDict, total=False):
   tools: list[ChatCompletionToolParam]
   tool_choice: ChatCompletionToolChoiceOptionParam
@@ -64,10 +89,8 @@ def parse_tool_call(call_id: str, name: str, arguments: str) -> ToolCall:
   return ToolCall(id=call_id, tool=name, arguments=parsed)
 
 
-class OpenAICompatibleConfig(pydantic.BaseModel):
+class OpenAICompatibleConfig(pydantic.BaseModel, extra="forbid"):
   """Connection values for one OpenAI-compatible provider instance."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   api_key: pydantic.SecretStr = pydantic.Field(min_length=1)
   base_url: str | None = pydantic.Field(default=None, min_length=1)
@@ -76,28 +99,138 @@ class OpenAICompatibleConfig(pydantic.BaseModel):
 OpenAIClientFactory: typing.TypeAlias = Callable[[OpenAICompatibleConfig], AsyncOpenAI]
 
 
-class _TranscriptionSegment(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(from_attributes=True)
-
+class _TranscriptionSegment(pydantic.BaseModel, from_attributes=True):
   start: pydantic.FiniteFloat = pydantic.Field(ge=0)
   end: pydantic.FiniteFloat = pydantic.Field(ge=0)
   text: str
 
 
-class _TranscriptionResponse(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(from_attributes=True)
-
+class _TranscriptionResponse(pydantic.BaseModel, from_attributes=True):
   text: str
   language: str | None = None
   segments: list[_TranscriptionSegment] | None = None
   usage: object = None
 
 
-@AIManager.register_dialect(
-  "core.openai-compatible.v1",
-  config_model=OpenAICompatibleConfig,
-)
-class OpenAICompatibleDialect(AIDialectAdapter):
+def tool_arguments(call: ToolCall) -> str:
+  return json.dumps(
+    call.arguments, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+  )
+
+
+def tool_output(result: ToolResult) -> str:
+  return json.dumps(
+    {"content": result.content, "is_error": result.is_error},
+    ensure_ascii=False,
+    separators=(",", ":"),
+    sort_keys=True,
+  )
+
+
+class _OpenAIClient[Config: OpenAICompatibleConfig]:
+  """Shared client construction, media transfer and audio transcription."""
+
+  def __init__(self, client_factory: Callable[[Config], AsyncOpenAI] | None = None) -> None:
+    self._client_factory = client_factory or self._create_client
+
+  @staticmethod
+  def _create_client(config: OpenAICompatibleConfig) -> AsyncOpenAI:
+    return AsyncOpenAI(api_key=config.api_key.get_secret_value(), base_url=config.base_url)
+
+  @staticmethod
+  def _url_or_inline_data(
+    part: ImageContentPart | AudioContentPart | VideoContentPart,
+  ) -> str:
+    if len(part.data) <= INLINE_MEDIA_MAX_BYTES:
+      return f"data:{part.mime_type};base64,{base64.b64encode(part.data).decode('ascii')}"
+    if part.transfer_url is not None:
+      return part.transfer_url
+    raise AIInputUnavailableError(
+      "Media exceeds the inline transfer bound and has no transfer URL"
+    )
+
+  def supports_tool_choice(self, tool_choice: ToolChoice) -> bool:
+    return isinstance(tool_choice, NamedToolChoice) or tool_choice in {
+      "none",
+      "auto",
+      "required",
+    }
+
+  @staticmethod
+  async def transcribe_audio(
+    client: AsyncOpenAI,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    async with openai_request(client, "transcription") as observation:
+      suffix = {
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/mp4": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/webm": ".webm",
+        "audio/ogg": ".ogg",
+        "audio/flac": ".flac",
+      }.get(audio.mime_type) or mimetypes.guess_extension(audio.mime_type)
+      try:
+        response = await client.audio.transcriptions.create(
+          model=native_model_id,
+          file=(f"audio{suffix or '.bin'}", audio.data, audio.mime_type),
+          response_format="verbose_json",
+          language=language if language is not None else omit,
+          prompt=prompt if prompt is not None else omit,
+        )
+        if isinstance(response, str):
+          return TranscriptionResult(text=response)
+        payload = _TranscriptionResponse.model_validate(response)
+        observation.usage = payload.usage
+        return TranscriptionResult(
+          text=payload.text,
+          language=payload.language,
+          segments=tuple(
+            TranscriptionSegment(
+              start_ms=round(segment.start * 1000),
+              end_ms=round(segment.end * 1000),
+              text=segment.text,
+            )
+            for segment in payload.segments or ()
+          ),
+        )
+      except (pydantic.ValidationError, OverflowError) as error:
+        raise AIOutputContractError("Invalid OpenAI-compatible transcription") from error
+
+  async def transcribe(
+    self,
+    config: Config,
+    native_model_id: str,
+    audio: AudioContentPart,
+    *,
+    language: str | None = None,
+    prompt: str | None = None,
+  ) -> TranscriptionResult:
+    return await self.transcribe_audio(
+      self._client_factory(config), native_model_id, audio, language=language, prompt=prompt
+    )
+
+  @staticmethod
+  def _ocr_messages(
+    image: ImageContentPart, prompt: str | None
+  ) -> tuple[SystemMessage, UserMessage]:
+    return (
+      SystemMessage(content=_OCR_INSTRUCTION if prompt is None else prompt),
+      UserMessage(content=(image,)),
+    )
+
+
+@AIManager.register_dialect("core.openai-compatible.v1")
+class OpenAICompatibleDialect(
+  _OpenAIClient[OpenAICompatibleConfig], AIDialectAdapter[OpenAICompatibleConfig]
+):
   """Translate canonical AI contracts through the OpenAI Python SDK."""
 
   supported_features: dict[AICapabilityType, frozenset[str]] = {
@@ -111,40 +244,22 @@ class OpenAICompatibleDialect(AIDialectAdapter):
     "ocr": frozenset({"image"}),
   }
 
-  def __init__(self, client_factory: OpenAIClientFactory | None = None) -> None:
-    self._client_factory = client_factory or self._create_client
-
-  @staticmethod
-  def _create_client(config: OpenAICompatibleConfig) -> AsyncOpenAI:
-    return AsyncOpenAI(
-      api_key=config.api_key.get_secret_value(),
-      base_url=config.base_url,
-    )
-
-  @staticmethod
-  def _config(config: pydantic.BaseModel) -> OpenAICompatibleConfig:
-    return typing.cast(OpenAICompatibleConfig, config)
-
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
   ) -> tuple[Vector, ...]:
-    client = self._client_factory(self._config(config))
-    usage = None
-    try:
+    client = self._client_factory(config)
+    async with openai_request(client, "embedding") as observation:
       response = await client.embeddings.create(
         model=native_model_id,
         input=tuple(inputs),
         dimensions=dimensions,
         encoding_format="float",
       )
-      usage = getattr(response, "usage", None)
-    finally:
-      record_response_usage("embeddings", usage)
-      await client.close()
+      observation.usage = getattr(response, "usage", None)
 
     by_index = {item.index: tuple(item.embedding) for item in response.data}
     expected = set(range(len(inputs)))
@@ -153,18 +268,6 @@ class OpenAICompatibleDialect(AIDialectAdapter):
         "OpenAI-compatible embedding response indices do not cover the input batch"
       )
     return tuple(by_index[index] for index in range(len(inputs)))
-
-  @staticmethod
-  def _url_or_inline_data(
-    part: ImageContentPart | AudioContentPart | VideoContentPart,
-  ) -> str:
-    if len(part.data) <= INLINE_MEDIA_MAX_BYTES:
-      return f"data:{part.mime_type};base64,{base64.b64encode(part.data).decode('ascii')}"
-    if part.transfer_url is not None:
-      return part.transfer_url
-    raise AIInputUnavailableError(
-      "Media exceeds the inline transfer bound and has no transfer URL"
-    )
 
   @staticmethod
   def _audio_format(mime_type: str) -> str:
@@ -232,11 +335,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
               "type": "function",
               "function": {
                 "name": call.tool,
-                "arguments": json.dumps(
-                  call.arguments,
-                  separators=(",", ":"),
-                  sort_keys=True,
-                ),
+                "arguments": tool_arguments(call),
               },
             }
             for call in message.tool_calls
@@ -247,14 +346,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
           {
             "role": "tool",
             "tool_call_id": tool_result.tool_call_id,
-            "content": json.dumps(
-              {
-                "content": tool_result.content,
-                "is_error": tool_result.is_error,
-              },
-              separators=(",", ":"),
-              sort_keys=True,
-            ),
+            "content": tool_output(tool_result),
           }
           for tool_result in message.results
         )
@@ -287,13 +379,6 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       )
     return options
 
-  def supports_tool_choice(self, tool_choice: ToolChoice) -> bool:
-    return isinstance(tool_choice, NamedToolChoice) or tool_choice in {
-      "none",
-      "auto",
-      "required",
-    }
-
   @staticmethod
   def _assistant_message(message: ChatCompletionMessage) -> AssistantMessage:
     calls: list[ToolCall] = []
@@ -307,7 +392,7 @@ class OpenAICompatibleDialect(AIDialectAdapter):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -317,121 +402,38 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       config,
       native_model_id,
       messages,
-      operation_name="chat",
+      capability="chat",
       **self._tool_options(tools, tool_choice),
     )
     return self._assistant_message(response.choices[0].message)
 
   async def _complete_chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
-    operation_name: str,
+    capability: typing.Literal["chat", "ocr"],
     **tool_options: typing.Unpack[_ToolOptions],
   ) -> ChatCompletion:
-    client = self._client_factory(self._config(config))
-    usage = None
-    finish_reasons: list[str] = []
-    try:
+    client = self._client_factory(config)
+    async with openai_request(client, capability) as observation:
       response = await client.chat.completions.create(
         model=native_model_id,
         messages=self._message_params(messages),
         stream=False,
         **tool_options,
       )
-      usage = response.usage
-      finish_reasons = [choice.finish_reason for choice in response.choices]
-    finally:
-      record_response_usage(operation_name, usage, finish_reasons)
-      await client.close()
+      observation.usage = response.usage
+      observation.finish_reasons = [choice.finish_reason for choice in response.choices]
 
     if not response.choices:
       raise AIOutputContractError("OpenAI-compatible chat response has no choices")
     return response
 
-  @staticmethod
-  async def transcribe_audio(
-    client: AsyncOpenAI,
-    native_model_id: str,
-    audio: AudioContentPart,
-    *,
-    language: str | None = None,
-    prompt: str | None = None,
-  ) -> TranscriptionResult:
-    suffix = {
-      "audio/mpeg": ".mp3",
-      "audio/mp3": ".mp3",
-      "audio/wav": ".wav",
-      "audio/x-wav": ".wav",
-      "audio/mp4": ".m4a",
-      "audio/x-m4a": ".m4a",
-      "audio/webm": ".webm",
-      "audio/ogg": ".ogg",
-      "audio/flac": ".flac",
-    }.get(audio.mime_type) or mimetypes.guess_extension(audio.mime_type)
-    usage = None
-    try:
-      response = await client.audio.transcriptions.create(
-        model=native_model_id,
-        file=(f"audio{suffix or '.bin'}", audio.data, audio.mime_type),
-        response_format="verbose_json",
-        language=language if language is not None else omit,
-        prompt=prompt if prompt is not None else omit,
-      )
-      if isinstance(response, str):
-        return TranscriptionResult(text=response)
-      payload = _TranscriptionResponse.model_validate(response)
-      usage = payload.usage
-      return TranscriptionResult(
-        text=payload.text,
-        language=payload.language,
-        segments=tuple(
-          TranscriptionSegment(
-            start_ms=round(segment.start * 1000),
-            end_ms=round(segment.end * 1000),
-            text=segment.text,
-          )
-          for segment in payload.segments or ()
-        ),
-      )
-    except (pydantic.ValidationError, OverflowError) as error:
-      raise AIOutputContractError("Invalid OpenAI-compatible transcription") from error
-    finally:
-      record_response_usage("transcription", usage)
-      await client.close()
-
-  async def transcribe(
-    self,
-    config: pydantic.BaseModel,
-    native_model_id: str,
-    audio: AudioContentPart,
-    *,
-    language: str | None = None,
-    prompt: str | None = None,
-  ) -> TranscriptionResult:
-    client = self._client_factory(self._config(config))
-    return await self.transcribe_audio(
-      client,
-      native_model_id,
-      audio,
-      language=language,
-      prompt=prompt,
-    )
-
-  @staticmethod
-  def _ocr_messages(
-    image: ImageContentPart, prompt: str | None
-  ) -> tuple[SystemMessage, UserMessage]:
-    return (
-      SystemMessage(content=_OCR_INSTRUCTION if prompt is None else prompt),
-      UserMessage(content=(image,)),
-    )
-
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,
@@ -441,6 +443,6 @@ class OpenAICompatibleDialect(AIDialectAdapter):
       config,
       native_model_id,
       self._ocr_messages(image, prompt),
-      operation_name="ocr",
+      capability="ocr",
     )
     return OCRResult(text=(response.choices[0].message.content or "").strip())

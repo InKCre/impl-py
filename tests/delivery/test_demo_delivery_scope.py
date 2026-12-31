@@ -1,21 +1,23 @@
 """Check automatic Demo decisions against real Git trees and isolated GitHub responses."""
 
 import json
-import os
 from pathlib import Path
 import subprocess
 
 import pytest
 
+from tests.delivery.command_stubs import isolated_env, run_script, stub
 
-ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "InKCre/impl-py"
 SERVER = "https://github.com"
 
 
 def _git(repository: Path, *args: str) -> str:
   return subprocess.check_output(  # noqa: S603 - fixed Git executable in a temporary repository.
-    ["git", *args], cwd=repository, text=True
+    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+    cwd=repository,
+    env=isolated_env(repository.parent),
+    text=True,
   ).strip()
 
 
@@ -36,9 +38,6 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
   repository = tmp_path / "source"
   repository.mkdir()
   _git(repository, "init", "--quiet")
-  _git(repository, "config", "user.name", "Test")
-  _git(repository, "config", "user.email", "test@example.com")
-  _git(repository, "config", "commit.gpgsign", "false")
   (repository / "docs").mkdir()
   (repository / "runtime.py").write_text("old runtime\n")
   _git(repository, "add", ".")
@@ -102,39 +101,39 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
     "2026-12-06T07:16:31.4061589Z ##[end-action id=delivery.__run_4;outcome=success]\n"
     f"2026-12-06T07:16:31.4095317Z   HEAD_SHA: {head}\n"
   )
-  gh = tmp_path / "gh"
-  gh.write_text(
-    "#!/bin/sh\n"
-    'test "$1" = api || exit 1\n'
-    'if [ "$2" = --help ]; then\n'
-    '  if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then\n'
-    "    echo --allow-escape-sequences\n"
-    "  fi\n"
-    "  exit 0\n"
-    "fi\n"
-    'if [ "$2" = "repos/InKCre/impl-py/actions/jobs/11/logs" ]; then\n'
-    '  test "$GH_LOGS_AVAILABLE" = true || exit 1\n'
-    '  if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then\n'
-    '    if [ "${3-}" != --allow-escape-sequences ]; then\n'
-    "      echo 'the response contains terminal escape sequences' >&2\n"
-    "      exit 1\n"
-    "    fi\n"
-    '  elif [ "$#" != 2 ]; then\n'
-    "    exit 2\n"
-    "  fi\n"
-    '  cat "$GH_FIXTURE/repos/InKCre/impl-py/actions/job-11-logs"\n'
-    "else\n"
-    '  cat "$GH_FIXTURE/$2"\n'
-    "fi\n"
+  stub(
+    tmp_path / "gh",
+    r"""
+    #!/bin/sh
+    test "$1" = api || exit 1
+    if [ "$2" = --help ]; then
+      if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then
+        echo --allow-escape-sequences
+      fi
+      exit 0
+    fi
+    if [ "$2" = "repos/InKCre/impl-py/actions/jobs/11/logs" ]; then
+      test "$GH_LOGS_AVAILABLE" = true || exit 1
+      if [ "$GH_ESCAPE_FLAG_AVAILABLE" = true ]; then
+        if [ "${3-}" != --allow-escape-sequences ]; then
+          echo 'the response contains terminal escape sequences' >&2
+          exit 1
+        fi
+      elif [ "$#" != 2 ]; then
+        exit 2
+      fi
+      cat "$GH_FIXTURE/repos/InKCre/impl-py/actions/job-11-logs"
+    else
+      cat "$GH_FIXTURE/$2"
+    fi
+  """,
   )
-  gh.chmod(0o700)
   output = tmp_path / "output"
-  result = subprocess.run(  # noqa: S603 - fixed repository script with an isolated GitHub API shim.
-    ["bash", str(ROOT / "scripts/automation/demo_delivery_scope.sh")],
+  result = run_script(
+    tmp_path,
+    "demo_delivery_scope.sh",
     cwd=repository,
     env={
-      **os.environ,
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
       "GH_FIXTURE": str(github),
       "GH_ESCAPE_FLAG_AVAILABLE": str(scenario != "legacy-gh").lower(),
       "GH_LOGS_AVAILABLE": str(scenario != "unverifiable-delivery").lower(),
@@ -145,9 +144,6 @@ def test_automatic_demo_uses_last_actual_delivery(tmp_path, scenario, required):
       "GITHUB_SERVER_URL": SERVER,
       "HEAD_SHA": head,
     },
-    capture_output=True,
-    check=False,
-    text=True,
   )
 
   assert result.returncode == 0, result.stderr

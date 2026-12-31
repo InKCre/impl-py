@@ -28,24 +28,21 @@ from inkcre_core.schemas.pagination import (
 ContentMode: typing.TypeAlias = typing.Literal["raw", "hydrated", "solved"]
 
 
-class ResolverMethodCall(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ResolverMethodCall(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
   method: str
   arguments: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
-class LexicalSourceScope(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalSourceScope(pydantic.BaseModel, extra="forbid", frozen=True):
   block: pydantic.StrictInt
   cursor: SearchCursor | None = None
   options: dict[str, object] = pydantic.Field(default_factory=dict)
 
 
-class QueryArguments(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+class QueryArguments(
+  pydantic.BaseModel, extra="forbid", frozen=True, hide_input_in_errors=True
+):
   reference: MediaReference | SkipJsonSchema[None] = None
   target: typing.Literal["media", "block"] | SkipJsonSchema[None] = None
 

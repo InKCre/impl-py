@@ -16,7 +16,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EXTENSIONS_DIRECTORY = PROJECT_ROOT / "extensions"
 CHANGELOG_NAME = "CHANGELOG.md"
 FRAGMENTS_NAME = ".changes"
-FRAGMENT_TYPES = ("added", "changed", "deprecated", "removed", "fixed", "security")
 BUMPS = {
   "added": "minor",
   "changed": "patch",
@@ -25,10 +24,7 @@ BUMPS = {
   "fixed": "patch",
   "security": "patch",
 }
-_BUMP_RANK = {"patch": 1, "minor": 2, "major": 3}
-_FRAGMENT_PATTERN = re.compile(
-  rf"^(?:[+][^.]+|[^+.][^.]*)[.]({'|'.join(FRAGMENT_TYPES)})[.]md$"
-)
+_FRAGMENT_PATTERN = re.compile(rf"^(?:[+][^.]+|[^+.][^.]*)[.]({'|'.join(BUMPS)})[.]md$")
 
 
 class ReleaseContractError(RuntimeError):
@@ -49,9 +45,9 @@ class SemanticVersion:
     return cls(*(int(part) for part in match.groups()))
 
   def bump(self, kind: str) -> SemanticVersion:
-    if kind == "major":
+    if kind == "major" or (kind == "breaking" and self.major):
       return SemanticVersion(self.major + 1, 0, 0)
-    if kind == "minor":
+    if kind in {"minor", "breaking"}:
       return SemanticVersion(self.major, self.minor + 1, 0)
     return SemanticVersion(self.major, self.minor, self.patch + 1)
 
@@ -76,45 +72,41 @@ class ReleaseProject:
     return self.directory / FRAGMENTS_NAME
 
 
-def _project_from_pyproject(
-  directory: Path, *, extension: bool, key: str | None = None
-) -> ReleaseProject:
-  value = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
-  project = value.get("project")
-  if not isinstance(project, dict):
-    raise ReleaseContractError(f"{directory / 'pyproject.toml'} omits [project]")
-  version = project.get("version")
-  if not isinstance(version, str):
-    raise ReleaseContractError(f"{directory / 'pyproject.toml'} omits project.version")
-  if extension:
-    producer = value.get("tool", {}).get("inkcre-extension")
-    if not isinstance(producer, dict) or not isinstance(producer.get("name"), str):
-      raise ReleaseContractError(f"{directory / 'pyproject.toml'} omits Extension identity")
-    key = directory.name
-    coordinate = producer["name"]
-  else:
-    if key is None:
-      raise ReleaseContractError("a non-Extension project requires an explicit key")
-    coordinate = project.get("name", "inkcre-core")
-  return ReleaseProject(
-    key, directory, coordinate, SemanticVersion.parse(version), extension
-  )
-
-
 def discover_projects(*, extensions_only: bool = False) -> tuple[ReleaseProject, ...]:
+  roots = {} if extensions_only else {PROJECT_ROOT: "core", PROJECT_ROOT / "cli": "cli"}
   projects: list[ReleaseProject] = []
-  if not extensions_only:
-    projects.append(_project_from_pyproject(PROJECT_ROOT, extension=False, key="core"))
-    projects.append(
-      _project_from_pyproject(PROJECT_ROOT / "cli", extension=False, key="cli")
-    )
-  for directory in sorted(EXTENSIONS_DIRECTORY.iterdir()):
-    pyproject = directory / "pyproject.toml"
-    if not pyproject.is_file():
+  for directory in (*roots, *sorted(EXTENSIONS_DIRECTORY.iterdir())):
+    file = directory / "pyproject.toml"
+    extension = directory not in roots
+    if extension and not file.is_file():
       continue
-    value = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    if isinstance(value.get("tool", {}).get("inkcre-extension"), dict):
-      projects.append(_project_from_pyproject(directory, extension=True))
+    value = tomllib.loads(file.read_text(encoding="utf-8"))
+    producer = value.get("tool", {}).get("inkcre-extension") if extension else None
+    if extension and not isinstance(producer, dict):
+      continue
+    project = value.get("project")
+    if not isinstance(project, dict):
+      raise ReleaseContractError(f"{file} omits [project]")
+    version = project.get("version")
+    if not isinstance(version, str):
+      raise ReleaseContractError(f"{file} omits project.version")
+    coordinate = (
+      producer.get("name")
+      if isinstance(producer, dict)
+      else project.get("name", "inkcre-core")
+    )
+    if not isinstance(coordinate, str):
+      missing = "Extension identity" if extension else "project.name"
+      raise ReleaseContractError(f"{file} omits {missing}")
+    projects.append(
+      ReleaseProject(
+        roots.get(directory, directory.name),
+        directory,
+        coordinate,
+        SemanticVersion.parse(version),
+        extension,
+      )
+    )
   if not projects:
     raise ReleaseContractError("no release projects were discovered")
   return tuple(projects)
@@ -141,47 +133,68 @@ def _git(*arguments: str, check: bool = True):
   return _run(["git", *arguments], check=check)
 
 
-def _towncrier(*arguments: str, cwd: Path = PROJECT_ROOT, check: bool = True):
-  return _run([sys.executable, "-m", "towncrier", *arguments], cwd=cwd, check=check)
-
-
-def _fragment_files(project: ReleaseProject) -> tuple[Path, ...]:
-  if not project.fragments.is_dir():
-    return ()
-  return tuple(
-    sorted(
-      path
-      for path in project.fragments.iterdir()
-      if path.is_file() and path.name != ".gitkeep"
-    )
+def _build(root: Path, project: ReleaseProject, version: SemanticVersion, *, draft: bool):
+  target = root / project.directory.relative_to(PROJECT_ROOT)
+  return _run(
+    [
+      sys.executable,
+      "-m",
+      "towncrier",
+      "build",
+      "--config",
+      str(root / "towncrier.toml"),
+      "--dir",
+      str(target),
+      "--version",
+      str(version),
+      "--draft" if draft else "--yes",
+    ],
+    cwd=root,
+    check=not draft,
   )
 
 
-def validate_fragments(project: ReleaseProject) -> list[str]:
-  if not project.changelog.is_file():
-    return [f"{project.key}: missing {CHANGELOG_NAME}"]
+def _plan(
+  projects: tuple[ReleaseProject, ...], *, pending_only: bool
+) -> tuple[dict[ReleaseProject, SemanticVersion], list[str]]:
+  plan: dict[ReleaseProject, SemanticVersion] = {}
   problems: list[str] = []
-  for path in _fragment_files(project):
-    match = _FRAGMENT_PATTERN.fullmatch(path.name)
-    if match is None:
-      problems.append(f"{project.key}: invalid fragment name {path.name!r}")
-    if not path.read_text(encoding="utf-8").strip():
-      problems.append(f"{project.key}: empty fragment {path.name!r}")
-  if not problems and _fragment_files(project):
-    result = _towncrier(
-      "build",
-      "--draft",
-      "--config",
-      str(PROJECT_ROOT / "towncrier.toml"),
-      "--dir",
-      str(project.directory),
-      "--version",
-      str(project.version),
-      check=False,
+  for project in projects:
+    fragments = project.fragments
+    files = (
+      sorted(p for p in fragments.iterdir() if p.name != ".gitkeep" and p.is_file())
+      if fragments.is_dir()
+      else []
     )
+    if pending_only and not files:
+      continue
+    if not project.changelog.is_file():
+      problems.append(f"{project.key}: missing {CHANGELOG_NAME}")
+      continue
+    changes: set[str] = set()
+    invalid: list[str] = []
+    for path in files:
+      match = _FRAGMENT_PATTERN.fullmatch(path.name)
+      if match:
+        changes.add(BUMPS[match.group(1)])
+      else:
+        invalid.append(f"{project.key}: invalid fragment name {path.name!r}")
+      if not path.read_text(encoding="utf-8").strip():
+        invalid.append(f"{project.key}: empty fragment {path.name!r}")
+    if invalid or not files:
+      problems.extend(invalid)
+      continue
+    result = _build(PROJECT_ROOT, project, project.version, draft=True)
     if result.returncode != 0:
       problems.append(f"{project.key}: {result.stderr.strip() or result.stdout.strip()}")
-  return problems
+    bump = max(changes, key=("patch", "minor", "breaking").index)
+    plan[project] = project.version.bump(bump)
+  return plan, problems
+
+
+def _raise_problems(problems: list[str]) -> None:
+  if problems:
+    raise ReleaseContractError("\n".join(f"- {problem}" for problem in problems))
 
 
 def _show(revision: str, path: Path) -> str | None:
@@ -191,35 +204,33 @@ def _show(revision: str, path: Path) -> str | None:
 
 
 def _changed_paths(base: str) -> tuple[str, ...]:
-  result = _git("diff", "--name-only", f"{base}...HEAD")
-  return tuple(line for line in result.stdout.splitlines() if line)
+  # Both projects are affected by a move. Git otherwise quotes non-ASCII filenames.
+  result = _git("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
+  return tuple(filter(None, result.stdout.split("\0")))
 
 
-def _production_dependencies_at(revision: str) -> tuple[str, ...] | None:
-  content = _show(revision, PROJECT_ROOT / "pyproject.toml")
-  if content is None:
-    return None
-  value = tomllib.loads(content).get("project", {}).get("dependencies")
-  return tuple(value) if isinstance(value, list) else None
-
-
-def _cli_packaging_at(revision: str) -> dict | None:
-  content = _show(revision, PROJECT_ROOT / "cli/pyproject.toml")
+def _packaging_at(revision: str, file: str) -> object:
+  content = _show(revision, PROJECT_ROOT / file)
   if content is None:
     return None
   value = tomllib.loads(content)
   project = value.get("project", {})
-  return {
-    "project": {key: item for key, item in project.items() if key not in {"version"}},
-    "build-system": value.get("build-system"),
-    "build": value.get("tool", {}).get("pdm", {}).get("build"),
-  }
+  if file == "pyproject.toml":
+    dependencies = project.get("dependencies")
+    return dependencies if isinstance(dependencies, list) else None
+  project.pop("version", None)
+  return (
+    project,
+    value.get("build-system"),
+    value.get("tool", {}).get("pdm", {}).get("build"),
+  )
 
 
-def affected_projects(base: str) -> set[str]:
-  paths = _changed_paths(base)
+def _affected(
+  base: str, paths: tuple[str, ...], projects: tuple[ReleaseProject, ...]
+) -> set[str]:
   affected: set[str] = set()
-  extension_keys = {project.key for project in discover_projects(extensions_only=True)}
+  extension_keys = {project.key for project in projects if project.extension}
   core_prefixes = ("inkcre_core/", "app/", "libs/", "migrations/", "utils/")
   core_files = {
     "run.py",
@@ -245,12 +256,9 @@ def affected_projects(base: str) -> set[str]:
       affected.add("core")
     elif path.startswith("cli/src/") or path in {"cli/README.md", "cli/LICENSE"}:
       affected.add("cli")
-  if "pyproject.toml" in paths and (
-    _production_dependencies_at(base) != _production_dependencies_at("HEAD")
-  ):
-    affected.add("core")
-  if "cli/pyproject.toml" in paths and _cli_packaging_at(base) != _cli_packaging_at("HEAD"):
-    affected.add("cli")
+  for file, key in (("pyproject.toml", "core"), ("cli/pyproject.toml", "cli")):
+    if file in paths and _packaging_at(base, file) != _packaging_at("HEAD", file):
+      affected.add(key)
   return affected
 
 
@@ -262,11 +270,8 @@ def _version_at(project: ReleaseProject, revision: str) -> SemanticVersion | Non
   return SemanticVersion.parse(value) if isinstance(value, str) else None
 
 
-def _file_changed(path: Path, base: str) -> bool:
-  relative = path.relative_to(PROJECT_ROOT).as_posix()
-  return (
-    _git("diff", "--quiet", f"{base}...HEAD", "--", relative, check=False).returncode == 1
-  )
+def affected_projects(base: str) -> set[str]:
+  return _affected(base, _changed_paths(base), discover_projects(extensions_only=True))
 
 
 def _fragment_changed(project: ReleaseProject, changed_paths: tuple[str, ...]) -> bool:
@@ -280,70 +285,51 @@ def check_release_contract(
   base: str | None = None, *, release_pr: bool = False, merged: bool = False
 ) -> None:
   projects = discover_projects()
-  problems = [problem for project in projects for problem in validate_fragments(project)]
-  if base is not None:
-    affected = affected_projects(base)
-    changed_paths = _changed_paths(base)
-    if merged:
-      release_pr = any(
-        _version_at(project, base) not in {None, project.version} for project in projects
-      )
+  _, problems = _plan(projects, pending_only=False)
+  if base is None:
+    _raise_problems(problems)
+    return
+
+  paths = _changed_paths(base)
+  previous = {project: _version_at(project, base) for project in projects}
+  bumped = {p for p, version in previous.items() if version not in {None, p.version}}
+  if merged:
+    release_pr = bool(bumped)
+  if release_pr:
+    allowed = {
+      (p.directory / name).relative_to(PROJECT_ROOT).as_posix()
+      for p in projects
+      for name in ("pyproject.toml", CHANGELOG_NAME)
+    }
+    prefixes = tuple(
+      p.fragments.relative_to(PROJECT_ROOT).as_posix() + "/" for p in projects
+    )
+    unexpected = [
+      path for path in paths if path not in allowed and not path.startswith(prefixes)
+    ]
+    if unexpected:
+      problems.append("Release PR contains non-preparation paths: " + ", ".join(unexpected))
+  affected = set() if release_pr else _affected(base, paths, projects)
+  for project in projects:
+    key = project.key
+    changelog_changed = (
+      previous[project] is not None
+      and project.changelog.relative_to(PROJECT_ROOT).as_posix() in paths
+    )
     if release_pr:
-      allowed = {
-        (project.directory / name).relative_to(PROJECT_ROOT).as_posix()
-        for project in projects
-        for name in ("pyproject.toml", CHANGELOG_NAME)
-      }
-      fragment_prefixes = tuple(
-        project.fragments.relative_to(PROJECT_ROOT).as_posix() + "/" for project in projects
-      )
-      unexpected = [
-        path
-        for path in changed_paths
-        if path not in allowed and not path.startswith(fragment_prefixes)
-      ]
-      if unexpected:
-        problems.append(
-          "Release PR contains non-preparation paths: " + ", ".join(unexpected)
-        )
-    for project in projects:
-      previous = _version_at(project, base)
-      version_changed = previous not in {None, project.version}
-      changelog_changed = previous is not None and _file_changed(project.changelog, base)
-      existing_changelog_changed = (
-        changelog_changed and _show(base, project.changelog) is not None
-      )
-      fragment_changed = _fragment_changed(project, changed_paths)
-      if not release_pr and project.key in affected and not fragment_changed:
-        problems.append(f"{project.key}: delivered behavior changed without a fragment")
-      if not release_pr and (version_changed or existing_changelog_changed):
-        problems.append(f"{project.key}: feature changes cannot prepare a release")
-      if not release_pr and project.key not in affected and fragment_changed:
-        problems.append(f"{project.key}: fragment has no delivered project change")
-      if release_pr and version_changed != changelog_changed:
-        problems.append(
-          f"{project.key}: prepared version and changelog must change together"
-        )
-  if problems:
-    raise ReleaseContractError("\n".join(f"- {problem}" for problem in problems))
-
-
-def _bump_for(project: ReleaseProject) -> str:
-  kinds = []
-  for fragment in _fragment_files(project):
-    match = _FRAGMENT_PATTERN.fullmatch(fragment.name)
-    if match is not None:
-      bump = BUMPS[match.group(1)]
-      kinds.append(
-        "minor"
-        if bump == "breaking" and project.version.major == 0
-        else "major"
-        if bump == "breaking"
-        else bump
-      )
-  if not kinds:
-    raise ReleaseContractError(f"{project.key}: no fragments to prepare")
-  return max(kinds, key=_BUMP_RANK.__getitem__)
+      if (project in bumped) != changelog_changed:
+        problems.append(f"{key}: prepared version and changelog must change together")
+      continue
+    fragment_changed = _fragment_changed(project, paths)
+    if key in affected and not fragment_changed:
+      problems.append(f"{key}: delivered behavior changed without a fragment")
+    if project in bumped or (
+      changelog_changed and _show(base, project.changelog) is not None
+    ):
+      problems.append(f"{key}: feature changes cannot prepare a release")
+    if key not in affected and fragment_changed:
+      problems.append(f"{key}: fragment has no delivered project change")
+  _raise_problems(problems)
 
 
 def _replace_version(path: Path, version: SemanticVersion) -> None:
@@ -351,60 +337,47 @@ def _replace_version(path: Path, version: SemanticVersion) -> None:
   updated, count = re.subn(
     r'(?m)^(version = ")[^"]+("\s*)$', rf"\g<1>{version}\g<2>", content, count=1
   )
-  if count != 1:
+  if count != 1 or tomllib.loads(updated)["project"]["version"] != str(version):
     raise ReleaseContractError(f"could not replace project.version in {path}")
   path.write_text(updated, encoding="utf-8")
 
 
-def prepare(project_keys: tuple[str, ...] = ()) -> tuple[str, ...]:
-  selected = tuple(
-    project
-    for project in discover_projects()
-    if (not project_keys or project.key in project_keys) and _fragment_files(project)
-  )
-  unknown = set(project_keys) - {project.key for project in discover_projects()}
+def _prepare(project_keys: tuple[str, ...]) -> dict[ReleaseProject, SemanticVersion]:
+  projects = discover_projects()
+  unknown = set(project_keys) - {p.key for p in projects}
   if unknown:
     raise ReleaseContractError(f"unknown release projects: {', '.join(sorted(unknown))}")
-  problems = [problem for project in selected for problem in validate_fragments(project)]
-  if problems:
-    raise ReleaseContractError("\n".join(f"- {problem}" for problem in problems))
-  if not selected:
-    return ()
+  selected = tuple(p for p in projects if not project_keys or p.key in project_keys)
+  plan, problems = _plan(selected, pending_only=True)
+  _raise_problems(problems)
+  if not plan:
+    return plan
 
   with tempfile.TemporaryDirectory(prefix="inkcre-release-") as temporary:
     root = Path(temporary)
     shutil.copy2(PROJECT_ROOT / "towncrier.toml", root / "towncrier.toml")
-    prepared: list[tuple[ReleaseProject, SemanticVersion, Path]] = []
-    for project in selected:
-      relative = project.directory.relative_to(PROJECT_ROOT)
-      target = root / relative
+    for project, version in plan.items():
+      target = root / project.directory.relative_to(PROJECT_ROOT)
       target.mkdir(parents=True, exist_ok=True)
-      shutil.copy2(project.directory / "pyproject.toml", target / "pyproject.toml")
-      shutil.copy2(project.changelog, target / CHANGELOG_NAME)
+      shutil.copy2(project.directory / "pyproject.toml", target)
+      shutil.copy2(project.changelog, target)
       shutil.copytree(project.fragments, target / FRAGMENTS_NAME)
-      next_version = project.version.bump(_bump_for(project))
-      _towncrier(
-        "build",
-        "--config",
-        str(root / "towncrier.toml"),
-        "--dir",
-        str(target),
-        "--version",
-        str(next_version),
-        "--yes",
-        cwd=root,
-      )
-      _replace_version(target / "pyproject.toml", next_version)
-      prepared.append((project, next_version, target))
+      _build(root, project, version, draft=False)
+      _replace_version(target / "pyproject.toml", version)
 
-    for project, _version, target in prepared:
-      shutil.copy2(target / "pyproject.toml", project.directory / "pyproject.toml")
-      shutil.copy2(target / CHANGELOG_NAME, project.changelog)
+    for project in plan:
+      target = root / project.directory.relative_to(PROJECT_ROOT)
+      shutil.copy2(target / "pyproject.toml", project.directory)
+      shutil.copy2(target / CHANGELOG_NAME, project.directory)
       shutil.rmtree(project.fragments)
       source_fragments = target / FRAGMENTS_NAME
       if source_fragments.exists():
         shutil.copytree(source_fragments, project.fragments)
-  return tuple(project.key for project, _version, _target in prepared)
+  return plan
+
+
+def prepare(project_keys: tuple[str, ...] = ()) -> tuple[str, ...]:
+  return tuple(p.key for p in _prepare(project_keys))
 
 
 def version_changed(project: ReleaseProject, base: str) -> bool:
@@ -483,26 +456,23 @@ def main() -> int:
     elif args.command == "check":
       check_release_contract(args.base, release_pr=args.release_pr, merged=args.merged)
     elif args.command == "prepare":
-      before = discover_projects() if args.json else ()
-      selected = prepare(tuple(args.projects))
+      plan = _prepare(tuple(args.projects))
       if args.json:
-        versions = {project.key: project.version for project in before}
         print(
           json.dumps(
             [
               {
-                "project": project.key,
-                "previous": str(versions[project.key]),
-                "version": str(project.version),
-                "changelog": project.changelog.relative_to(PROJECT_ROOT).as_posix(),
+                "project": p.key,
+                "previous": str(p.version),
+                "version": str(version),
+                "changelog": p.changelog.relative_to(PROJECT_ROOT).as_posix(),
               }
-              for project in discover_projects()
-              if project.key in selected
+              for p, version in plan.items()
             ]
           )
         )
       else:
-        print("\n".join(selected))
+        print("\n".join(p.key for p in plan))
     elif args.command == "core-release-version":
       version = core_release_version(args.base, args.source)
       if version is not None:

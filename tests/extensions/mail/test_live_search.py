@@ -1,20 +1,21 @@
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from email.header import Header
 import re
 import socketserver
 from threading import Thread
 import time
-from typing import cast
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientAbortError
 import pydantic
 import pytest
 
-from extensions.mail import Extension, live_search, source as mail_source
+from extensions.mail import Extension, adapter, live_search, source as mail_source
+from extensions.mail.schema import IMAPParameters
 from extensions.mail.source import MailSearchInput, Source
 from inkcre_core.business.source import SourceSearchError
+from inkcre_core.libs.obsrv import telemetry
+from inkcre_core.libs.obsrv.runtime import _METADATA
 from inkcre_core.schemas.source import SourceModel
 
 
@@ -43,21 +44,34 @@ class SearchServer(socketserver.ThreadingTCPServer):
     self.validity = 42
     self.drop_lists = 0
 
+  def count(self, prefix: bytes) -> int:
+    return sum(command.startswith(prefix) for command in self.commands)
+
+  def access(self, password=TEST_SECRET):
+    return IMAPParameters(
+      host=self.host,
+      port=self.server_address[1],
+      security="plain",
+      username=USERNAME,
+      password=password,
+    )
+
 
 class SearchHandler(socketserver.StreamRequestHandler):
   def handle(self):
-    try:
+    assert isinstance(self.server, SearchServer)
+    self.imap = self.server
+    with suppress(BrokenPipeError, ConnectionResetError):
       self.exchange()
-    except (BrokenPipeError, ConnectionResetError):
-      pass
 
   def exchange(self):
-    server = cast(SearchServer, self.server)
+    server = self.imap
     self.wfile.write(b"* OK fake IMAP ready\r\n")
     while request := self.rfile.readline():
       tag, command = request.rstrip(b"\r\n").split(b" ", 1)
       server.commands.append(command)
-      time.sleep(server.delays.get(command.split()[0], 0))
+      if delay := server.delays.get(command.split()[0]):
+        time.sleep(delay)
       reply = b"OK done"
       if command == b"CAPABILITY":
         self.wfile.write(b"* CAPABILITY IMAP4rev1\r\n")
@@ -87,7 +101,7 @@ class SearchHandler(socketserver.StreamRequestHandler):
       self.wfile.write(tag + b" " + reply + b"\r\n")
 
   def search(self, criteria):
-    server = cast(SearchServer, self.server)
+    server = self.imap
     combined = re.fullmatch(
       rb'(CHARSET UTF-8 )?OR BODY (".*") OR SUBJECT \2 FROM \2', criteria
     )
@@ -125,22 +139,21 @@ class SearchHandler(socketserver.StreamRequestHandler):
       else:
         word = re.sub(rb'\\(["\\])', rb"\1", quoted[1]).decode()
 
-    if (
-      server.mode == "broad-headers"
-      or (combined and server.mode == "ignore-combined")
-      or (
-        field == b"TEXT"
-        and (
-          server.mode in {"broken", "subject-only", "sender-only"}
-          or (
-            server.mode == "shape"
-            and not word.isascii()
-            and len(word) == 5
-            and word[2] == " "
-          )
+    ignored = server.mode == "broad-headers" or (
+      combined is not None and server.mode == "ignore-combined"
+    )
+    if field == b"TEXT":
+      ignored = (
+        ignored
+        or server.mode in {"broken", "subject-only", "sender-only"}
+        or (
+          server.mode == "shape"
+          and not word.isascii()
+          and len(word) == 5
+          and word[2] == " "
         )
       )
-    ):
+    if ignored:
       matches = list(server.messages)
     else:
       positions = {b"SUBJECT": (0,), b"FROM": (1,), b"TEXT": (0, 1, 2)}[field]
@@ -155,7 +168,7 @@ class SearchHandler(socketserver.StreamRequestHandler):
     return b"OK search"
 
   def fetch(self, command):
-    server = cast(SearchServer, self.server)
+    server = self.imap
     assert b"BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]<0.4096>" in command
     for uid in map(int, command.split()[2].split(b",")):
       subject, sender, _body = server.messages[uid]
@@ -181,7 +194,7 @@ def imap_server(mode, delays=None):
       worker.join()
 
 
-async def query_mail(  # noqa: PLR0913
+async def search(  # noqa: PLR0913
   server,
   query,
   *,
@@ -191,73 +204,77 @@ async def query_mail(  # noqa: PLR0913
   exclude=False,
   **options,
 ):
-  port = server.server_address[1]
   source = SourceModel(
     id=source_id,
     block=source_block,
     type="mail",
     config={
-      "parameters": {
-        "host": server.host,
-        "port": port,
-        "security": "plain",
-        "username": USERNAME,
-        "password": password,
-      },
+      "parameters": server.access(password).model_dump(),
       "excluded_mailboxes": {"names": ["INBOX"]} if exclude else {},
     },
   )
   return await Source(_id=source_id).search(source, MailSearchInput(query=query, **options))
 
 
-def search(async_runner, server, query, **kwargs):
-  return async_runner.run(query_mail(server, query, **kwargs))
+def uids(*pages):
+  return [hit.locator["uid"] for page in pages for hit in page.hits]
 
 
-def test_ignored_text_and_premature_literal_completion(async_runner):
+@pytest.fixture
+def events(monkeypatch):
+  recorded = []
+
+  def record(name, attributes, **_):
+    if name == "mail.search":
+      recorded.append(attributes)
+
+  monkeypatch.setattr(telemetry, "record_event", record)
+  yield recorded
+  # Check outside the exporter: a diagnostic failure must not stop the search.
+  for attributes in recorded:
+    assert attributes.keys() <= _METADATA
+    for private in (USERNAME, TEST_SECRET, "账单", "INBOX", "Bank", "example.test"):
+      assert private not in str(attributes)
+
+
+async def test_ignored_text_uses_quoted_headers_and_rejects_line_breaks():
   with imap_server("broken") as server:
-    port = server.server_address[1]
-    client = IMAPClient("127.0.0.1", port=port, ssl=False, timeout=1)
-    try:
-      client.login(USERNAME, TEST_SECRET)
-      client.select_folder("INBOX", readonly=True)
-      assert list(client.search(["TEXT", "missing"])) == list(MESSAGES)
-      with pytest.raises(IMAPClientAbortError, match="waiting for continuation"):
-        client.search(["SUBJECT", "账单"], charset="UTF-8")
-    finally:
-      client.shutdown()
-
-    server.commands.clear()
-    for query, uids in (
+    for query, expected in (
       ("账单", [1]),
       ("bill", [2]),
       ("不存在", []),
       ("missing", []),
       ("bodytoken", []),
+      (r'"quote" \ tail', [5]),
     ):
-      page = search(async_runner, server, query, mailbox="inbox")
-      assert [hit.locator["uid"] for hit in page.hits] == uids
+      page = await search(server, query, mailbox="inbox")
+      assert uids(page) == expected
       assert page.coverage == "partial"
       assert page.scope == "INBOX (subject and sender only)"
     assert any(b'SUBJECT "' + "账单".encode() + b'"' in line for line in server.commands)
     assert not any(re.search(rb"\{\d+\}$", line) for line in server.commands)
+    assert b'UID SEARCH SUBJECT "\\"quote\\" \\\\ tail"' in server.commands
+    command_count = len(server.commands)
+    with pytest.raises(pydantic.ValidationError):
+      await search(server, "token\r\nA000 UID SEARCH ALL")
+    assert len(server.commands) == command_count
 
 
-def test_text_probe_matches_query_shape(async_runner):
+async def test_text_probe_matches_query_shape():
   with imap_server("shape") as server:
     server.messages = {**MESSAGES, 6: ("每月 账单", "Bank <notice@example.test>", "")}
-    page = search(async_runner, server, "每月 账单")
-    assert [hit.locator["uid"] for hit in page.hits] == [6]
+    page = await search(server, "每月 账单")
+    assert uids(page) == [6]
     assert page.scope == "INBOX (subject and sender only)"
 
 
 @pytest.mark.parametrize("mode", ["literal-abort", "literal-early"])
-def test_text_literal_abort_reconnects_for_headers(async_runner, mode):
+async def test_text_literal_abort_reconnects_for_headers(mode):
   with imap_server(mode) as server:
-    page = search(async_runner, server, "账单")
-    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    page = await search(server, "账单")
+    assert uids(page) == [1]
     assert page.scope == "INBOX (subject and sender only)"
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    assert server.count(b"LOGIN ") == 2
     assert sum(b" TEXT " in line for line in server.commands) == 2
     assert server.commands.index(
       b'EXAMINE "INBOX"', server.commands.index(b'EXAMINE "INBOX"') + 1
@@ -268,10 +285,10 @@ def test_text_literal_abort_reconnects_for_headers(async_runner, mode):
   ("mode", "query", "uid", "scope"),
   [("subject-only", "账单", 1, "subject"), ("sender-only", "bill", 2, "sender")],
 )
-def test_header_fields_degrade_independently(async_runner, mode, query, uid, scope):
+async def test_header_fields_degrade_independently(mode, query, uid, scope):
   with imap_server(mode) as server:
-    page = search(async_runner, server, query)
-    assert [hit.locator["uid"] for hit in page.hits] == [uid]
+    page = await search(server, query)
+    assert uids(page) == [uid]
     assert page.coverage == "partial"
     assert page.scope == f"INBOX ({scope} only)"
 
@@ -279,99 +296,88 @@ def test_header_fields_degrade_independently(async_runner, mode, query, uid, sco
 @pytest.mark.parametrize(
   ("count", "expected_fetches", "expected_uids"), [(30, 2, [1]), (62, 3, [])]
 )
-def test_header_candidates_are_verified_in_bounded_batches(
-  async_runner, count, expected_fetches, expected_uids
+async def test_header_candidates_are_verified_in_bounded_batches(
+  count, expected_fetches, expected_uids
 ):
   with imap_server("broad-headers") as server:
     server.messages = {1: MESSAGES[1], **{uid: MESSAGES[4] for uid in range(2, count + 1)}}
-    page = search(async_runner, server, "账单", limit=1)
-    assert [hit.locator["uid"] for hit in page.hits] == expected_uids
+    page = await search(server, "账单", limit=1)
+    assert uids(page) == expected_uids
     assert page.coverage == "partial"
-    assert (
-      sum(line.startswith(b"UID FETCH ") for line in server.commands) == expected_fetches
-    )
+    assert server.count(b"UID FETCH ") == expected_fetches
     if count == 62:
       assert not page.hits and page.next_cursor
-      page = search(async_runner, server, "账单", cursor=page.next_cursor, limit=1)
-      assert [hit.locator["uid"] for hit in page.hits] == [1]
+      page = await search(server, "账单", cursor=page.next_cursor, limit=1)
+      assert uids(page) == [1]
     assert page.next_cursor is None
 
 
-def test_mail_search_continues_after_last_scanned_uid(async_runner):
+async def test_mail_search_continues_after_last_scanned_uid():
   with imap_server("normal") as server:
     server.messages = {i: MESSAGES[3] for i in range(1, 46)}
-    first = search(async_runner, server, "账单", limit=21)
-    assert [h.locator["uid"] for h in first.hits] == list(range(45, 24, -1))
+    first = await search(server, "账单", limit=21)
+    assert uids(first) == list(range(45, 24, -1))
     assert first.next_cursor and "账单" not in first.next_cursor
     server.messages[46] = MESSAGES[1]
     del server.messages[24]
-    second = search(async_runner, server, "账单", limit=50, cursor=first.next_cursor)
-    assert [h.locator["uid"] for h in second.hits] == list(range(23, 0, -1))
+    second = await search(server, "账单", limit=50, cursor=first.next_cursor)
+    assert uids(second) == list(range(23, 0, -1))
     assert second.next_cursor is None
     for term, source_id in [("不同", 1), ("账单", 2)]:
       with pytest.raises(SourceSearchError, match="cursor"):
-        search(async_runner, server, term, cursor=first.next_cursor, source_id=source_id)
+        await search(server, term, cursor=first.next_cursor, source_id=source_id)
     server.validity += 1
     with pytest.raises(SourceSearchError, match="cursor"):
-      search(async_runner, server, "账单", cursor=first.next_cursor)
+      await search(server, "账单", cursor=first.next_cursor)
 
 
-def test_mail_byte_budget_splits_pages_without_losing_hits(async_runner):
+async def test_mail_byte_budget_splits_pages_without_losing_hits():
   from inkcre_core.business.source.search import SOURCE_SEARCH_INLINE_BYTES
 
   with imap_server("normal") as server:
     subject = "账单" + "长" * 400
     server.messages = {i: (subject, "Bank", "") for i in range(1, 53)}
-    uids = []
+    found = []
     cursor = None
     while True:
-      page = search(async_runner, server, "账单", limit=100, cursor=cursor)
+      page = await search(server, "账单", limit=100, cursor=cursor)
       assert len(page.model_dump_json().encode()) <= SOURCE_SEARCH_INLINE_BYTES
       assert page.hits and len(page.hits) < 52
       assert page.coverage == "complete"
-      uids.extend(hit.locator["uid"] for hit in page.hits)
-      assert len(uids) <= 52
+      found.extend(uids(page))
+      assert len(found) <= 52
       if not page.next_cursor:
         break
       assert cursor != page.next_cursor
       cursor = page.next_cursor
-    assert uids == list(range(52, 0, -1))
+    assert found == list(range(52, 0, -1))
 
 
 @pytest.mark.parametrize("mode", ["normal", "broad-headers"])
-def test_page_ends_before_another_fetch_would_exceed_deadline(
-  async_runner, monkeypatch, mode
+async def test_page_ends_before_another_fetch_would_exceed_deadline(
+  monkeypatch, mode, events
 ):
-  from inkcre_core.libs.obsrv import telemetry
-
-  events = []
-
-  def record(name, attributes, **_):
-    if name == "mail.search":
-      events.append(attributes)
-
-  monkeypatch.setattr(telemetry, "record_event", record)
   with pooled_server(monkeypatch, mode) as server:
     server.messages = {1: MESSAGES[1], **{i: MESSAGES[3] for i in range(2, 44)}}
     with monkeypatch.context() as patch:
       # Enough for a fast first batch, less than one full IMAP operation timeout.
       patch.setattr(mail_source, "MAIL_SEARCH_TIMEOUT", 2)
-      first = search(async_runner, server, "账单", limit=100)
+      first = await search(server, "账单", limit=100)
     assert first.next_cursor
     assert len(first.hits) == (20 if mode == "normal" else 0)
     assert events[-1]["reason"] == "fetch_budget"
     assert events[-1]["inkcre.mail.checked_count"] == 20
-    assert sum(cmd.startswith(b"UID FETCH ") for cmd in server.commands) == 1
-    second = search(async_runner, server, "账单", limit=100, cursor=first.next_cursor)
+    assert server.count(b"UID FETCH ") == 1
+    second = await search(server, "账单", limit=100, cursor=first.next_cursor)
     assert second.next_cursor is None and "reason" not in events[-1]
-    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 1
+    assert server.count(b"LOGIN ") == 1
     expected = list(range(43, 0, -1)) if mode == "normal" else [1]
-    assert [h.locator["uid"] for h in first.hits + second.hits] == expected
+    assert uids(first, second) == expected
 
 
 @pytest.mark.parametrize("failure", ["worker_timeout", "socket_timeout", "disconnect"])
-def test_interrupted_later_fetch_preserves_progress_and_discards_socket(
-  async_runner, monkeypatch, failure
+async def test_interrupted_later_fetch_preserves_progress_and_discards_socket(
+  monkeypatch, failure
 ):
   original = IMAPClient.fetch
   calls = 0
@@ -392,62 +398,56 @@ def test_interrupted_later_fetch_preserves_progress_and_discards_socket(
   monkeypatch.setattr(live_search, "IMAP_OPERATION_TIMEOUT", 0.25)
   with pooled_server(monkeypatch, "normal") as server:
     server.messages = {i: MESSAGES[3] for i in range(1, 38)}
-    first = search(async_runner, server, "账单", limit=100)
+    first = await search(server, "账单", limit=100)
     assert first.next_cursor and len(first.hits) == 20
     assert calls == 2
-    second = search(async_runner, server, "账单", limit=100, cursor=first.next_cursor)
+    second = await search(server, "账单", limit=100, cursor=first.next_cursor)
     assert second.next_cursor is None
-    assert [h.locator["uid"] for h in first.hits + second.hits] == list(range(37, 0, -1))
-    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 2
+    assert uids(first, second) == list(range(37, 0, -1))
+    assert server.count(b"LOGIN ") == 2
 
 
-def test_failed_first_fetch_reports_timeout_instead_of_an_empty_page(
-  async_runner, monkeypatch
-):
+async def test_failed_first_fetch_reports_timeout_instead_of_an_empty_page(monkeypatch):
   def fail(*args, **kwargs):
     raise TimeoutError
 
   monkeypatch.setattr(IMAPClient, "fetch", fail)
   with pooled_server(monkeypatch, "normal") as server:
     with pytest.raises(SourceSearchError) as error:
-      search(async_runner, server, "账单", limit=100)
+      await search(server, "账单", limit=100)
     assert error.value.code == "timeout"
-    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 1
+    assert server.count(b"LOGIN ") == 1
 
 
 @pytest.mark.parametrize("mode", ["normal", "strict"])
-def test_compliant_body_search_and_limit(async_runner, mode):
+async def test_compliant_body_search_and_limit(mode, events):
   with imap_server(mode) as server:
-    page = search(async_runner, server, "bodytoken")
+    page = await search(server, "bodytoken")
     assert page.coverage == "complete"
     assert page.scope == "INBOX"
     assert [hit.locator for hit in page.hits] == [
       {"uid": 3, "uid_validity": 42, "mailbox": "INBOX"}
     ]
-    page = search(async_runner, server, "example.test")
+    page = await search(server, "example.test")
     assert page.coverage == "complete"
-    assert [hit.locator["uid"] for hit in page.hits] == [5, 4, 3, 2, 1]
-    page = search(async_runner, server, "账单", limit=1)
+    assert uids(page) == [5, 4, 3, 2, 1]
+    page = await search(server, "账单", limit=1)
     assert page.coverage == "complete" and page.next_cursor
     assert page.scope == "INBOX"
-    assert [hit.locator["uid"] for hit in page.hits] == [3]
+    assert uids(page) == [3]
     assert ("账单" in server.literals) == (mode == "strict")
+    event = events[-1]
+    assert event["inkcre.mail.mode"] == "text"
+    assert event["inkcre.mail.candidate_count"] == 2
+    assert event["inkcre.mail.has_more"] == 1
+    assert event["inkcre.mail.checked_count"] == event["inkcre.mail.limit"] == 1
+    assert "inkcre.mail.fallback" not in event
+    assert "inkcre.mail.headers_ms" not in event
     assert not any(
       b" SUBJECT " in line or b" FROM " in line
       for line in server.commands
       if b"SEARCH" in line
     )
-
-
-def test_search_escapes_quoted_arguments_and_rejects_line_breaks(async_runner):
-  with imap_server("broken") as server:
-    page = search(async_runner, server, '"quote" \\ tail')
-    assert [hit.locator["uid"] for hit in page.hits] == [5]
-    assert b'UID SEARCH SUBJECT "\\"quote\\" \\\\ tail"' in server.commands
-    command_count = len(server.commands)
-    with pytest.raises(pydantic.ValidationError):
-      search(async_runner, server, "token\r\nA000 UID SEARCH ALL")
-    assert len(server.commands) == command_count
 
 
 @pytest.mark.parametrize(
@@ -460,12 +460,12 @@ def test_search_escapes_quoted_arguments_and_rejects_line_breaks(async_runner):
     ("removed", "INBOX", ("not_found", "SourceSearchError")),
   ],
 )
-def test_search_errors_and_logs_are_safe(async_runner, caplog, mode, mailbox, expected):
+async def test_search_errors_and_logs_are_safe(caplog, mode, mailbox, expected):
   code, error_type = expected
   query = "private-search-term"
   caplog.set_level("DEBUG")
   with imap_server(mode) as server, pytest.raises(SourceSearchError) as failure:
-    search(async_runner, server, query, mailbox=mailbox)
+    await search(server, query, mailbox=mailbox)
   assert failure.value.code == code
   assert error_type in caplog.text
   for private in (USERNAME, TEST_SECRET, "127.0.0.1", query):
@@ -473,8 +473,18 @@ def test_search_errors_and_logs_are_safe(async_runner, caplog, mode, mailbox, ex
     assert private not in caplog.text
 
 
+async def test_collection_discards_login_echoes(caplog):
+  caplog.set_level("DEBUG")
+  with imap_server("auth") as server, pytest.raises(adapter.MailAdapterError) as failed:
+    async with adapter.IMAPAdapter(server.access()):
+      pytest.fail("login should have failed")
+  for private in (USERNAME, TEST_SECRET):
+    assert private not in str(failed.value)
+    assert private not in caplog.text
+
+
 @pytest.mark.parametrize("deadline", ["operation", "overall"])
-def test_search_deadlines(async_runner, monkeypatch, caplog, deadline):
+async def test_search_deadlines(monkeypatch, caplog, deadline):
   if deadline == "operation":
     monkeypatch.setattr(live_search, "IMAP_OPERATION_TIMEOUT", 0.3)
     delays = {b"LIST": 0.6}
@@ -482,59 +492,10 @@ def test_search_deadlines(async_runner, monkeypatch, caplog, deadline):
     monkeypatch.setattr(mail_source, "MAIL_SEARCH_TIMEOUT", 0.5)
     delays = {b"LOGIN": 0.3, b"LIST": 0.3}
   with imap_server("normal", delays) as server, pytest.raises(SourceSearchError) as failure:
-    search(async_runner, server, "bodytoken")
+    await search(server, "bodytoken")
   assert failure.value.code == "timeout"
   assert "TimeoutError" in caplog.text
   assert not any(b"SEARCH" in line for line in server.commands)
-
-
-def test_search_diagnostics_distinguish_scope_and_result_limit(async_runner, monkeypatch):
-  from inkcre_core.libs.obsrv import telemetry
-  from inkcre_core.libs.obsrv.runtime import _METADATA
-
-  events = []
-
-  def record(name, attributes, **kwargs):
-    if name == "mail.search":
-      assert attributes.keys() <= _METADATA
-      assert not any(
-        word in str(attributes)
-        for word in (USERNAME, TEST_SECRET, "账单", "INBOX", "Bank", "example.test")
-      )
-      events.append(attributes)
-
-  monkeypatch.setattr(telemetry, "record_event", record)
-  with imap_server("broken") as server:
-    page = search(async_runner, server, "账单")
-    assert page.coverage == "partial"
-    event = events[-1]
-    assert event["inkcre.mail.fallback"] == "probe_matched"
-    assert event["inkcre.mail.mode"] == "subject_sender"
-    assert (
-      event["inkcre.mail.probe_count"] == event["inkcre.mail.text_count"] == len(MESSAGES)
-    )
-    assert event["inkcre.mail.hit_count"] == event["inkcre.mail.candidate_count"] == 1
-    for stage in (
-      "connect",
-      "login",
-      "select",
-      "folders",
-      "text",
-      "probe",
-      "headers",
-      "fetch",
-    ):
-      assert event[f"inkcre.mail.{stage}_ms"] >= 0
-  with imap_server("normal") as server:
-    page = search(async_runner, server, "账单", limit=1)
-    assert page.coverage == "complete" and page.next_cursor
-    event = events[-1]
-    assert event["inkcre.mail.mode"] == "text"
-    assert event["inkcre.mail.candidate_count"] == 2
-    assert event["inkcre.mail.has_more"] == 1
-    assert event["inkcre.mail.checked_count"] == event["inkcre.mail.limit"] == 1
-    assert "inkcre.mail.fallback" not in event
-    assert "inkcre.mail.headers_ms" not in event
 
 
 @contextmanager
@@ -552,30 +513,18 @@ def pooled_server(monkeypatch, mode="broken"):
 def local_imap(monkeypatch):
   # Exercise the configured hostname and actual wire protocol without external DNS.
   monkeypatch.setattr(
-    live_search, "IMAPClient", lambda host, **kw: IMAPClient("127.0.0.1", **kw)
+    adapter, "IMAPClient", lambda host, **kw: IMAPClient("127.0.0.1", **kw)
   )
 
 
-def test_qq_combines_body_and_headers_without_trusting_coverage(
-  async_runner, monkeypatch, local_imap
+async def test_qq_combines_body_and_headers_without_trusting_coverage(
+  monkeypatch, local_imap, events
 ):
-  from inkcre_core.libs.obsrv import telemetry
-
-  events = []
-
-  def record(name, attributes, **_):
-    if name == "mail.search":
-      events.append(attributes)
-
-  monkeypatch.setattr(telemetry, "record_event", record)
   with pooled_server(monkeypatch, "normal") as server:
     server.host = "IMAP.QQ.COM."
 
-    def qq(term):
-      return search(async_runner, server, term)
-
-    page = qq("账单")
-    assert [hit.locator["uid"] for hit in page.hits] == [3, 1]
+    page = await search(server, "账单")
+    assert uids(page) == [3, 1]
     assert page.scope == "INBOX (server search: body, subject, sender)"
     assert page.coverage == "partial"
     assert page.next_cursor is None
@@ -583,37 +532,37 @@ def test_qq_combines_body_and_headers_without_trusting_coverage(
     assert events[-1]["inkcre.mail.probe_count"] == 0
     assert sum(b"OR BODY " in cmd for cmd in server.commands) == 2
     server.commands.clear()
-    missing = qq("无此")
+    missing = await search(server, "无此")
     assert not missing.hits and missing.coverage == "partial"
-    assert [hit.locator["uid"] for hit in qq("账单").hits] == [3, 1]
+    assert uids(await search(server, "账单")) == [3, 1]
     assert sum(b"OR BODY " in cmd for cmd in server.commands) == 2
     assert "inkcre.mail.probe_count" not in events[-1]
-    assert [hit.locator["uid"] for hit in qq("bill").hits] == [2]
-    assert [hit.locator["uid"] for hit in qq(r'"quote" \ tail').hits] == [5]
+    assert uids(await search(server, "bill")) == [2]
+    assert uids(await search(server, r'"quote" \ tail')) == [5]
     assert not any(b" TEXT " in cmd for cmd in server.commands)
     assert not server.literals
 
 
 @pytest.mark.parametrize("mode", ["reject-combined", "ignore-combined"])
-def test_qq_unusable_combination_verifies_headers(async_runner, local_imap, mode):
+async def test_qq_unusable_combination_verifies_headers(local_imap, mode):
   with imap_server(mode) as server:
     server.host = "imap.qq.com"
-    page = search(async_runner, server, "账单")
+    page = await search(server, "账单")
     assert page.scope == "INBOX (subject and sender only)"
     assert page.coverage == "partial"
-    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    assert uids(page) == [1]
     assert any(b"OR BODY " in cmd for cmd in server.commands)
     assert not server.literals
 
 
-def test_qq_short_probe_cannot_hide_body_hits(async_runner, monkeypatch, local_imap):
+async def test_qq_short_probe_cannot_hide_body_hits(monkeypatch, local_imap):
   # A real inbox can contain every common two-character probe.
   monkeypatch.setattr(live_search, "search_probe", lambda _: "校验")
   with imap_server("normal") as server:
     server.host = "imap.qq.com"
     server.messages = {**MESSAGES, 6: ("校验", "Bank", "")}
-    page = search(async_runner, server, "账单")
-    assert [hit.locator["uid"] for hit in page.hits] == [3, 1]
+    page = await search(server, "账单")
+    assert uids(page) == [3, 1]
     commands = [cmd for cmd in server.commands if b"OR BODY " in cmd]
     assert len(commands) == 2
     assert all(b"CHARSET UTF-8" in cmd for cmd in commands)
@@ -621,165 +570,150 @@ def test_qq_short_probe_cannot_hide_body_hits(async_runner, monkeypatch, local_i
 
     server.mode = "ignore-combined"
     server.commands.clear()
-    page = search(async_runner, server, "账单")
-    assert [hit.locator["uid"] for hit in page.hits] == [1]
+    page = await search(server, "账单")
+    assert uids(page) == [1]
     assert any(b"OR BODY " in cmd and "校验".encode() in cmd for cmd in server.commands)
 
 
-def test_qq_host_match_is_exact(async_runner, local_imap):
+async def test_qq_host_match_is_exact(local_imap):
   with imap_server("normal") as server:
     server.host = "imap.qq.com.example.test"
-    page = search(async_runner, server, "bodytoken")
+    page = await search(server, "bodytoken")
     assert page.coverage == "complete"
     assert any(b" TEXT " in cmd for cmd in server.commands)
     assert not any(b"OR BODY " in cmd for cmd in server.commands)
 
 
-def test_reuse_omits_login_and_probe_but_reads_fresh_headers(async_runner, monkeypatch):
-  from inkcre_core.libs.obsrv import telemetry
-
-  events = []
-
-  def record(name, attributes, **_):
-    if name == "mail.search":
-      events.append(attributes)
-
-  monkeypatch.setattr(telemetry, "record_event", record)
+async def test_reuse_omits_login_and_probe_but_reads_fresh_headers(monkeypatch, events):
   with pooled_server(monkeypatch) as server:
-    first = search(async_runner, server, "账单")
-    assert [h.locator["uid"] for h in first.hits] == [1]
+    first = await search(server, "账单")
+    assert uids(first) == [1]
     server.messages = {**MESSAGES, 6: ("新账单", "Example", "")}
     server.commands.clear()
-    second = search(async_runner, server, "账单")
+    second = await search(server, "账单")
     assert second.coverage == "partial"
-    assert [h.locator["uid"] for h in second.hits] == [6, 1]
-    assert not search(async_runner, server, "测试").hits
-    assert sum(line.startswith(b"LIST ") for line in server.commands) == 2
+    assert uids(second) == [6, 1]
+    assert not (await search(server, "测试")).hits
+    assert server.count(b"LIST ") == 2
     assert server.commands.count(b'EXAMINE "INBOX"') == 2
     assert not any(
       b" TEXT " in line or line.startswith(b"LOGIN ") for line in server.commands
     )
-    assert events[0]["inkcre.mail.fallback"] == "probe_matched"
+    event = events[0]
+    assert event["inkcre.mail.fallback"] == "probe_matched"
+    assert event["inkcre.mail.mode"] == "subject_sender"
+    assert (
+      event["inkcre.mail.probe_count"] == event["inkcre.mail.text_count"] == len(MESSAGES)
+    )
+    assert event["inkcre.mail.hit_count"] == event["inkcre.mail.candidate_count"] == 1
+    stages = ("connect", "login", "select", "folders", "text", "probe", "headers", "fetch")
+    assert all(event[f"inkcre.mail.{stage}_ms"] >= 0 for stage in stages)
     assert events[1]["inkcre.mail.fallback"] == "cached_probe_match"
-    assert not {
-      "inkcre.mail.login_ms",
-      "inkcre.mail.text_ms",
-      "inkcre.mail.probe_ms",
-      "inkcre.mail.probe_count",
-    }.intersection(events[1])
+    for key in ("login_ms", "text_ms", "probe_ms", "probe_count"):
+      assert f"inkcre.mail.{key}" not in events[1]
     assert "inkcre.mail.fetch_ms" not in events[2]
 
 
-def test_text_support_is_scoped_and_rechecked_on_all_mail(async_runner, monkeypatch):
+async def test_text_support_is_scoped_and_rechecked_on_all_mail(monkeypatch):
   with pooled_server(monkeypatch, "normal") as server:
     for _ in range(2):
-      page = search(async_runner, server, "账单")
+      page = await search(server, "账单")
       assert page.coverage == "complete"
-      assert [h.locator["uid"] for h in page.hits] == [3, 1]
+      assert uids(page) == [3, 1]
     assert sum(b" TEXT " in line for line in server.commands) == 3
     server.mode = "broken"
-    assert search(async_runner, server, "账单").coverage == "partial"
+    assert (await search(server, "账单")).coverage == "partial"
     server.mode = "normal"
-    assert search(async_runner, server, "bodytoken").coverage == "complete"
+    assert (await search(server, "bodytoken")).coverage == "complete"
     server.validity += 1
-    restored = search(async_runner, server, "账单")
+    restored = await search(server, "账单")
     assert (
       restored.coverage == "complete" and restored.hits[0].locator["uid_validity"] == 43
     )
 
 
-def test_reuse_checks_credentials_source_and_exclusions(async_runner, monkeypatch):
+async def test_reuse_checks_credentials_source_and_exclusions(monkeypatch):
   with pooled_server(monkeypatch) as server:
-    search(async_runner, server, "账单")
-    search(async_runner, server, "账单", source_id=2)
-    search(async_runner, server, "账单", password="rotated")
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 3
+    await search(server, "账单")
+    await search(server, "账单", source_id=2)
+    await search(server, "账单", password="rotated")
+    assert server.count(b"LOGIN ") == 3
     server.commands.clear()
     with pytest.raises(SourceSearchError) as failure:
-      search(async_runner, server, "账单", password="rotated", exclude=True)
+      await search(server, "账单", password="rotated", exclude=True)
     assert failure.value.code == "not_found"
     assert len(server.commands) == 1 and server.commands[0].startswith(b"LIST ")
-    search(async_runner, server, "账单", password="rotated")
+    await search(server, "账单", password="rotated")
     assert any(line.startswith(b"LOGIN ") for line in server.commands)
 
 
-def test_disconnected_idle_session_retries_just_once(async_runner, monkeypatch):
+@pytest.mark.parametrize("warm", [False, True], ids=["fresh", "idle"])
+async def test_authenticated_disconnect_retries_once(monkeypatch, warm):
   with pooled_server(monkeypatch) as server:
-    search(async_runner, server, "账单")
+    if warm:
+      await search(server, "账单")
     server.drop_lists = 1
-    assert search(async_runner, server, "账单").hits
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    assert (await search(server, "账单")).hits
+    assert server.count(b"LOGIN ") == 2
     server.drop_lists = 2
     with pytest.raises(SourceSearchError):
-      search(async_runner, server, "账单")
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 3
+      await search(server, "账单", source_id=1 if warm else 2)
+    assert server.count(b"LOGIN ") == (3 if warm else 4)
 
 
-@pytest.mark.parametrize("disconnects", [1, 2])
-def test_disconnect_after_fresh_login_retries_once(async_runner, monkeypatch, disconnects):
+async def test_concurrent_searches_do_not_share_an_inflight_connection(monkeypatch):
   with pooled_server(monkeypatch) as server:
-    server.drop_lists = disconnects
-    if disconnects == 1:
-      assert search(async_runner, server, "账单").hits
-    else:
-      with pytest.raises(SourceSearchError):
-        search(async_runner, server, "账单")
-    assert sum(cmd.startswith(b"LOGIN ") for cmd in server.commands) == 2
-
-
-def test_concurrent_searches_do_not_share_an_inflight_connection(async_runner, monkeypatch):
-  async def run(server):
-    await query_mail(server, "账单")
-    first, second = await asyncio.gather(
-      query_mail(server, "账单"), query_mail(server, "bill")
-    )
-    assert [h.locator["uid"] for h in first.hits] == [1]
-    assert [h.locator["uid"] for h in second.hits] == [2]
-    await query_mail(server, "账单")
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    await search(server, "账单")
+    first, second = await asyncio.gather(search(server, "账单"), search(server, "bill"))
+    assert uids(first) == [1]
+    assert uids(second) == [2]
+    await search(server, "账单")
+    assert server.count(b"LOGIN ") == 2
     await Extension.on_close()
     assert Extension.search_sessions is None
 
-  with pooled_server(monkeypatch) as server:
-    async_runner.run(run(server))
-
 
 @pytest.mark.parametrize("bound", ["IDLE_SECONDS", "SESSION_LIFETIME"])
-def test_expired_sessions_are_not_reused(async_runner, monkeypatch, bound):
+async def test_expired_sessions_are_not_reused(monkeypatch, bound):
   monkeypatch.setattr(live_search, bound, 0)
   with pooled_server(monkeypatch) as server:
-    search(async_runner, server, "账单")
-    search(async_runner, server, "账单")
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    await search(server, "账单")
+    await search(server, "账单")
+    assert server.count(b"LOGIN ") == 2
 
 
-def test_timed_out_worker_is_not_retried_or_returned_to_pool(async_runner, monkeypatch):
+async def test_timed_out_worker_is_not_retried_or_returned_to_pool(monkeypatch):
   with pooled_server(monkeypatch) as server:
-    search(async_runner, server, "账单")
+    await search(server, "账单")
     with monkeypatch.context() as patch:
       patch.setattr(live_search, "IMAP_OPERATION_TIMEOUT", 0.1)
       server.delays[b"LIST"] = 0.3
       with pytest.raises(SourceSearchError) as failure:
-        search(async_runner, server, "账单")
+        await search(server, "账单")
       assert failure.value.code == "timeout"
-      assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 1
+      assert server.count(b"LOGIN ") == 1
     server.delays.clear()
-    assert search(async_runner, server, "账单").hits
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 2
+    assert (await search(server, "账单")).hits
+    assert server.count(b"LOGIN ") == 2
 
 
-def test_idle_capacity_evicts_oldest_source(async_runner, monkeypatch):
+async def test_idle_capacity_evicts_oldest_source(monkeypatch):
   monkeypatch.setattr(live_search, "MAX_IDLE_SESSIONS", 1)
   with pooled_server(monkeypatch) as server:
     for source_id in (1, 2, 2, 1):
-      search(async_runner, server, "账单", source_id=source_id)
-    assert sum(line.startswith(b"LOGIN ") for line in server.commands) == 3
+      await search(server, "账单", source_id=source_id)
+    assert server.count(b"LOGIN ") == 3
 
 
 @pytest.mark.database
-def test_search_links_only_collected_exact_occurrences(async_runner):
+async def test_search_links_only_collected_exact_occurrences(empty_graph, monkeypatch):
+  from tests.sql_trace import record_sql
+  from inkcre_core.business.info_base.resolver.text import TextResolver
   from extensions.mail.reconcile import MailGraphReconciler
   from extensions.mail.schema import (
+    BodyFact,
+    MimePartFact,
+    CanonicalMimePart,
     CanonicalEmail,
     CanonicalMailbox,
     MailboxFact,
@@ -788,7 +722,7 @@ def test_search_links_only_collected_exact_occurrences(async_runner):
   from inkcre_core.persistence.source.uow import source_uow
   from inkcre_core.schemas.info_base.block import BlockForm
 
-  async def exercise(server):
+  with imap_server("normal") as server:
     async with source_uow() as uow:
       anchor, unrelated = await uow.graph.blocks.create_many(
         BlockForm(resolver="core.text.v1", content=name)
@@ -809,7 +743,7 @@ def test_search_links_only_collected_exact_occurrences(async_runner):
       )
 
     async def hits():
-      page = await query_mail(server, "账单", source_block=anchor.id)
+      page = await search(server, "账单", source_block=anchor.id)
       return {hit.locator["uid"]: hit.block for hit in page.hits}
 
     assert await hits() == {3: None, 1: None}
@@ -824,6 +758,16 @@ def test_search_links_only_collected_exact_occurrences(async_runner):
           uid=1,
           uid_validity=server.validity,
           root=CanonicalEmail(message_id="same@example.test", subject="12 月账单"),
+          bodies=(BodyFact(part_id="1", media_type="text/plain", content="本月交易清单"),),
+          mime_parts=(
+            MimePartFact(
+              part_id="2",
+              role="attachment",
+              metadata=CanonicalMimePart(
+                media_type="application/zip", filename="archive.zip"
+              ),
+            ),
+          ),
         ),
       )
       await mail.reconcile_message(
@@ -835,16 +779,43 @@ def test_search_links_only_collected_exact_occurrences(async_runner):
         ),
       )
     assert email.id is not None
-    assert await hits() == {3: None, 1: email.id}
+    with record_sql() as one:
+      assert await hits() == {3: None, 1: email.id}
 
-  with imap_server("normal") as server:
-    async_runner.run(exercise(server))
+    async with source_uow() as uow:
+      other = await MailGraphReconciler(uow, anchor).reconcile_message(
+        mailbox,
+        MessageFact(
+          uid=3,
+          uid_validity=server.validity,
+          root=CanonicalEmail(message_id="third@example.test"),
+          bodies=(BodyFact(part_id="1", media_type="text/plain", content="stale-body"),),
+        ),
+      )
+
+    get_text = TextResolver.get_text
+
+    async def read_body(self, *, materialize_missing):
+      assert materialize_missing is False
+      if self._block.content == "stale-body":
+        raise ValueError("stale archived body")
+      return await get_text(self, materialize_missing=False)
+
+    monkeypatch.setattr(TextResolver, "get_text", read_body)
+    with record_sql() as two:
+      bad, good = (await search(server, "账单", source_block=anchor.id)).hits
+    assert len(two) == len(one)
+    assert good.block == email.id and good.excerpt is not None
+    assert good.excerpt.startswith("本月交易清单")
+    assert "archive.zip [part " in good.excerpt
+    assert other.id is not None and bad.block == other.id
+    assert bad.excerpt and "News" in bad.excerpt
 
 
-def test_fetch_part_checks_uid_validity_before_fetch(monkeypatch):
+async def test_fetch_part_checks_uid_validity_before_fetch(monkeypatch):
   from unittest.mock import MagicMock
   from extensions.mail.adapter import IMAPAdapter, MailAdapterError
-  from extensions.mail.schema import IMAPParameters
+  from extensions.mail.schema import IMAPParameters, CanonicalMailbox, MailboxFact
 
   adapter = IMAPAdapter(
     IMAPParameters(host="mail.invalid", username="test", password="test")
@@ -853,6 +824,8 @@ def test_fetch_part_checks_uid_validity_before_fetch(monkeypatch):
   client.select_folder.return_value = {b"UIDVALIDITY": 43}
   monkeypatch.setattr(adapter, "_connected", lambda: client)
   with pytest.raises(MailAdapterError, match="UIDVALIDITY changed"):
-    adapter._fetch_part("INBOX", 42, 1, "2")
+    await adapter.fetch_part(
+      MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=42), 1, "2"
+    )
   client.select_folder.assert_called_once_with("INBOX", readonly=True)
   client.fetch.assert_not_called()

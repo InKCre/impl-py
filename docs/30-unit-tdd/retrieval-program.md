@@ -6,12 +6,15 @@
 HTTP 的 `GET /retrieval/programs/help` 和工具帮助提供同一份文本。Peer 能力公告为
 `core.retrieval_program.v4`。HTTP 请求和响应见 [OpenAPI](../../contracts/http/openapi.json)。
 
-Monty 在任何脚本表达式求值前用存根完成类型检查。预检诊断用一基行列号。
+Monty 在任何脚本表达式求值前用存根完成类型检查。诊断中的行号和列号从 1 开始。
+预检返回多条错误时，`line` 和 `column` 指向第一处，其余位置在 `message` 中。
+运行时出错时，位置指向本轮脚本中的调用或表达式。
 Query 是不可变的检索描述。每次调用 `fetch(query)` 都重新执行并返回当时的 Hit 列表。
 列表可作为会话变量保存；需要新结果时再次调用 `fetch`。Hit 的 `text()` 和
 `edges()` 每次读取当前数据。
 脚本末表达式是 Query 时自动执行一次，是 Hit 列表（包括空列表）时返回 `items`，
-其余 JSON 值返回 `value`。Graph 和 Feature 的独立 API 延续
+其余 JSON 值返回 `value`。末行写 `1, 2` 或 `(1, 2)` 都会得到数组 `[1, 2]`。
+Graph 和 Feature 的独立 API 延续
 `found`、`not_found`、`limit_reached` 和 `failed` 四种状态。脚本将耗尽的
 执行预算呈现为 `kind=limit`，按 `top(n)` 选前 n 条属于正常排序。
 
@@ -110,25 +113,28 @@ saved
 6. 自定义 `conduct(edge)` 在 Monty 中对当前层的边计算 0–1 因子，宿主将
    因子交给同一个按层传导实现。因子为 0 的边仍计入分母。
 
-### 语义策略与决策模型
+### 语义传导和显式判断
 
-基础图检索可开启关系语义相似度。宿主对查询做一次嵌入，使用指定 Profile
-或部署默认 Profile 读取当前 Relation 投影。相似度因子为
-`(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）
-或不可用时使用因子 1，并递增 `similarity_missing`。
+Python 使用 `propagate(options, seeds, strategy=SemanticPropagation(query, profile=profile))`，按关系与查询的语义相似度调整强度。需要比较关系时才嵌入查询。使用指定或默认 Profile 读取当前关系投影，因子为 `(1 + cos(query, relation embedding)) / 2`。投影缺失、过期（包括端点更新）或不可用时使用因子 1，每次经过这种边会累加 `similarity_missing`。纯结构传导省略 `strategy`。
 
-部署配置键 `retrieval` 使用 `core.retrieval.v1`，其中 `decision_model`
-是模型 ID 的十进制字符串。对每个有可用边的扩展节点，可以向模型提交查询、
-当前节点 `{entity, label}`，以及按关系 ID 排序的全部可用候选
-`{relation, content, direction, neighbor: {entity, label}}`。模型以工具调用
-返回 `{weights: [{relation, weight}], stop}`。权重允许 0、0.5 或 1，
-未列出的边按 1 处理。模型权重乘到语义因子上，分母按全部可用边计算。
-`stop=true` 停止该节点在本层的传导。无模型、配置读取失败、候选准备失败、
-调用失败或非法输出时，该节点按规则传导。策略记录 `rules`、
-`rules_fallback` 或 `model`，采纳过模型判断时 `deterministic=false`。
-脚本的 `judge` 使用同一部署模型，按输入顺序对每个候选给出指定选项之一。
-每次从 `offset`（默认 0）开始读取 4,000 个字符，按需调整起点。
-模型调用由总时限约束。
+判断模型在部署配置 `retrieval` 的 `decision_model` 指定，值为模型 ID 的十进制字符串，配置类型 `core.retrieval.v1`。两种入口共用逐项选择。模型须按输入顺序为每项返回一个允许的选项。
+
+- 基础图检索不依赖脚本。`await SemanticPropagation.create(query, similarity=True, profile=None, use_model=True)` 会对每个有可用边的扩展节点，提交查询、该节点和邻居的 ID 与标签，以及关系、方向和内容。模型按边选择 `skip`、`weak`、`follow`，传导因子分别为 0、0.5、1。全部跳过会停止该节点，部分跳过不改变分母。启用相似度时两种因子相乘。没有模型或判断失败时按规则继续，`decision` 为 `rules_fallback`。没有启用判断时为 `rules`，启用且未降级时为 `model`。采纳过模型回答的查询会将 `deterministic` 置为 false。
+- 脚本的 `judge` 对明确给出的一组候选调用一次，按自定义选项提问。每项从 `offset`（默认 0）起读至多 4,000 个字符，文字会发送给配置的模型。缺少模型、调用失败或输出无效会使本轮报错。模型调用受脚本总时限约束。
+
+例如，先找迁移记录，再让模型判断第一条记录的引用是否值得追读。没有候选时不会发起模型调用。
+
+```python
+origin = fetch(features(["lexical"], query="迁移").top(1))
+targets = [e.target for item in origin for e in item.edges(via=Relation.content == "cites")]
+verdicts = judge("这份材料是否记录了最终采用的升级方式？", targets, ["是", "否"])
+keep = [t.entity for t, v in zip(targets, verdicts) if v == "是"]
+
+def allow(edge):
+    return 0.5 if edge.target.entity in keep else 0.0
+
+hits(origin).propagate(depth=1, decay=0.5, via=Relation.content == "cites", conduct=allow)
+```
 
 ## 执行生命周期
 

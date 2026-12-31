@@ -3,10 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from contextvars import ContextVar
-import logging
 import time
-
-from sqlalchemy import event
 
 from app.settings import Settings
 from inkcre_core.business.cron import CronManager
@@ -19,11 +16,12 @@ from inkcre_core.schemas.semantic_retrieval import EmbeddingMaintenanceOptions
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
-from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
+from inkcre_core.libs.obsrv.log_record import logging_scope
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.changes import Work, watch_changes
 
 
-_LOG = logging.getLogger(__name__)
+_LOG = DiagnosticLogger(__name__)
 _SCANNING = ContextVar("scheduler_scan", default=False)
 _RECOVERY = 20 * 60
 _OPERATIONS: dict[Work, str] = {
@@ -81,6 +79,8 @@ class DemandScheduler:
 
   def activity(self) -> None:
     """Piggyback recovery on actual use, without extending its hard deadline."""
+    if _SCANNING.get():
+      return
     now = self.clock()
     if now >= self.recover - _RECOVERY / 2:
       self.wake()
@@ -111,29 +111,26 @@ class DemandScheduler:
   async def _dispatch(self, work: Work) -> None:
     operation = _OPERATIONS[work]
     started = self.clock()
-    token = TRACE_ID.set(operation)
-    backend = ENABLE_LOG_BACKEND.set(False)
-    scanning = _SCANNING.set(True)
-    try:
-      with database_traffic_scope("runtime", operation):
-        delay = await self._run(work)
-      if self.collaborating and work != "peer":
-        # Remote workers may write without a hint. Their existing traffic keeps
-        # the database active, so retain ordinary discovery until they leave.
-        interval = {
-          "lexical": self.settings.lexical_maintenance_interval_seconds,
-          "semantic": self.settings.semantic_retrieval_maintenance_interval_seconds,
-        }.get(work, 30)
-        delay = interval if delay is None else min(interval, delay)
-      if delay is not None:
-        self._schedule(work, max(started + delay, self.clock() + 0.1))
-    except Exception:
-      _LOG.exception("On-demand check failed, retrying %s", operation)
-      self._schedule(work, self.clock() + 15)
-    finally:
-      _SCANNING.reset(scanning)
-      ENABLE_LOG_BACKEND.reset(backend)
-      TRACE_ID.reset(token)
+    with logging_scope(operation, enable_backend=False):
+      scanning = _SCANNING.set(True)
+      try:
+        with database_traffic_scope("runtime", operation):
+          delay = await self._run(work)
+        if self.collaborating and work != "peer":
+          # Remote workers may write without a hint. Their existing traffic keeps
+          # the database active, so retain ordinary discovery until they leave.
+          interval = {
+            "lexical": self.settings.lexical_maintenance_interval_seconds,
+            "semantic": self.settings.semantic_retrieval_maintenance_interval_seconds,
+          }.get(work, 30)
+          delay = interval if delay is None else min(interval, delay)
+        if delay is not None:
+          self._schedule(work, max(started + delay, self.clock() + 0.1))
+      except Exception:
+        _LOG.exception("On-demand check failed, retrying %s", operation)
+        self._schedule(work, self.clock() + 15)
+      finally:
+        _SCANNING.reset(scanning)
 
   async def tick(self) -> float:
     now = self.clock()
@@ -154,22 +151,11 @@ class DemandScheduler:
     return max(0.0, min([self.recover, *self.due.values()]) - self.clock())
 
   async def serve(self) -> None:
-    core = current_core()
-    engine = core.engine.sync_engine
-
-    def checkout(*_args) -> None:
-      if not _SCANNING.get():
-        self.activity()
-
-    with watch_changes(core, self.signal):
-      event.listen(engine, "checkout", checkout)
-      try:
-        while True:
-          self.changed.clear()
-          delay = await self.tick()
-          try:
-            await asyncio.wait_for(self.changed.wait(), timeout=delay)
-          except TimeoutError:
-            pass
-      finally:
-        event.remove(engine, "checkout", checkout)
+    with watch_changes(current_core(), self.signal, activity=self.activity):
+      while True:
+        self.changed.clear()
+        delay = await self.tick()
+        try:
+          await asyncio.wait_for(self.changed.wait(), timeout=delay)
+        except TimeoutError:
+          pass

@@ -87,7 +87,7 @@ async def resource_graph(path):
     assert resource.block_id is not None
     root = await uow.blocks.get(resource.block_id)
     properties = graph.properties.get(resource.block_id, [])
-    blocks = await uow.blocks.get_many(tuple(p.relation.to_ for p in properties))
+    blocks = await uow.blocks.get_many(tuple(p.relation.to_block_id for p in properties))
     return root, properties, {b.id: b for b in blocks}
 
 
@@ -143,7 +143,9 @@ def test_embedded_photo_uses_pool_member_and_roundtrips_after_member_removal(dav
     assert upload.status_code == 201, upload.text
     root, fields, blocks = dav.portal.call(resource_graph, path)
     tracked.update((root.id, *blocks.keys()))
-    photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+    photo = next(
+      blocks[p.relation.to_block_id] for p in fields if p.field.link.name == "PHOTO"
+    )
     assert photo.storage == remote_id
     assert objects == {photo.content: PHOTO}
     stored = dav.get(path)
@@ -187,7 +189,9 @@ def test_embedded_photo_uses_pool_member_and_roundtrips_after_member_removal(dav
     assert changed.status_code == 204, changed.text
     _, fields, blocks = dav.portal.call(resource_graph, path)
     tracked.update(blocks.keys())
-    new_photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+    new_photo = next(
+      blocks[p.relation.to_block_id] for p in fields if p.field.link.name == "PHOTO"
+    )
     assert new_photo.storage == -4
     blob_id = PostgreSQLBlobPointer.model_validate_json(new_photo.content).blob_id
     assert vobject.readOne(dav.get(path).text).photo.value == updated_bytes
@@ -218,8 +222,12 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
   assert root.resolver == CONTACT
   remainder = GraphContent.model_validate_json(root.content).remainder
   assert "TEL" not in remainder and "PHOTO" not in remainder and "NOTE" not in remainder
-  phones = {p.field.value: p.relation.to_ for p in fields if p.field.link.name == "TEL"}
-  photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+  phones = {
+    p.field.value: p.relation.to_block_id for p in fields if p.field.link.name == "TEL"
+  }
+  photo = next(
+    blocks[p.relation.to_block_id] for p in fields if p.field.link.name == "PHOTO"
+  )
   assert photo.resolver == "core.image.v1" and photo.storage == -4
   solved_photo = dav.portal.call(ResolverManager.get(photo).get_solved_content)
   assert solved_photo.width == 1 and solved_photo.height == 1
@@ -255,7 +263,7 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
   )
   _, fields, _ = dav.portal.call(resource_graph, path)
   assert phones == {
-    p.field.value: p.relation.to_ for p in fields if p.field.link.name == "TEL"
+    p.field.value: p.relation.to_block_id for p in fields if p.field.link.name == "TEL"
   }
 
   async def peer_update():
@@ -306,7 +314,9 @@ def test_reusable_properties_reorder_shared_edits_and_publication_delete(dav):
     == 204
   )
   _, next_fields, _ = dav.portal.call(resource_graph, path)
-  next_photo = next(p.relation.to_ for p in next_fields if p.field.link.name == "PHOTO")
+  next_photo = next(
+    p.relation.to_block_id for p in next_fields if p.field.link.name == "PHOTO"
+  )
   assert next_photo != photo.id
   assert dav.delete(path, headers={"If-Match": dav.get(path).headers["etag"]}).is_success
   assert dav.get(path).status_code == 404
@@ -774,7 +784,7 @@ def test_calendar_index_retains_business_hits_and_only_indexes_linked_url_once(d
 
     dav.portal.call(
       LexicalRetrievalManager.maintain,
-      LexicalMaintenanceOptions(after_block=min(root.id, url.relation.to_) - 1),
+      LexicalMaintenanceOptions(after_block=min(root.id, url.relation.to_block_id) - 1),
     )
     for query in (
       uid,
@@ -786,7 +796,7 @@ def test_calendar_index_retains_business_hits_and_only_indexes_linked_url_once(d
       "FREQ=WEEKLY;COUNT=37",
     ):
       assert root.id in hits(query)
-    assert hits(linked) == {url.relation.to_}
+    assert hits(linked) == {url.relation.to_block_id}
     assert root.id not in hits(metadata)
 
     after = dav.get(href)
@@ -891,7 +901,7 @@ def test_description_migration_preserves_referenced_values_and_search(dav):
       == 204
     )
     migrated_root, (link,), _ = dav.portal.call(resource_graph, href)
-    assert migrated_root.id == root.id and link.relation.to_ == reminder_id
+    assert migrated_root.id == root.id and link.relation.to_block_id == reminder_id
     with TestSession() as session:
       assert session.get(BlockModel, body_id) is None
     result = dav.portal.call(search_body, root.id)
@@ -915,7 +925,7 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
     )
     child, fields, blocks = dav.portal.call(resource_graph, child_path)
     reference = next(p for p in fields if p.field.link.name == "RELATED-TO")
-    assert blocks[reference.relation.to_].resolver == "core.text.v1"
+    assert blocks[reference.relation.to_block_id].resolver == "core.text.v1"
     assert (
       dav.put(
         parent_path, content=task(parent_uid), headers={"If-None-Match": "*"}
@@ -925,7 +935,8 @@ def test_child_before_parent_becomes_a_real_relation_and_survives_unpublish(dav)
     parent, _, _ = dav.portal.call(resource_graph, parent_path)
     child, fields, _ = dav.portal.call(resource_graph, child_path)
     assert (
-      next(p.relation.to_ for p in fields if p.field.link.name == "RELATED-TO") == parent.id
+      next(p.relation.to_block_id for p in fields if p.field.link.name == "RELATED-TO")
+      == parent.id
     )
     assert "RELATED-TO" not in GraphContent.model_validate_json(child.content).remainder
     assert dav.delete(parent_path).is_success
@@ -1005,12 +1016,12 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
       assert unique.status_code == 201
 
     assert full_reads == {edit.id}
-    assert semantic_reads == {old_reference.to_}
+    assert semantic_reads == {old_reference.to_block_id}
     child, fields, _ = dav.portal.call(resource_graph, child_path)
     assert "DESCRIPTION:Keep" in GraphContent.model_validate_json(child.content).remainder
     assert all(p.field.link.name != "DESCRIPTION" for p in fields)
     reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
-    assert reference.id == old_reference.id and reference.to_ == parent_id
+    assert reference.id == old_reference.id and reference.to_block_id == parent_id
 
     dav.portal.call(withdraw_parent, membership_id)
     updated = dav.put(
@@ -1019,7 +1030,7 @@ def test_single_put_limits_semantic_reads_and_rebinds_existing_peer_members(
     assert updated.status_code == 204
     _, fields, _ = dav.portal.call(resource_graph, child_path)
     reference = next(p.relation for p in fields if p.field.link.name == "RELATED-TO")
-    assert reference.id == old_reference.id and reference.to_ == parent_id
+    assert reference.id == old_reference.id and reference.to_block_id == parent_id
     assert parent_uid in dav.get(child_path).text
   finally:
     dav.delete(path)
@@ -1052,7 +1063,7 @@ def test_complete_existing_task_without_loading_sibling_members(dav, monkeypatch
       for reference_path in reference_paths:
         _, fields, _ = dav.portal.call(resource_graph, reference_path)
         (edge,) = (p.relation for p in fields if p.field.link.name == "RELATED-TO")
-        assert edge.to_ == parent.id
+        assert edge.to_block_id == parent.id
         edges.append(edge.id)
       return edges
 
@@ -1125,7 +1136,7 @@ def test_adding_another_reference_to_same_uid_resolves_both_edges(dav):
     references = [p.relation for p in fields if p.field.link.name == "RELATED-TO"]
     assert len(references) == 2
     assert old_edge.id in {edge.id for edge in references}
-    assert {edge.to_ for edge in references} == {parent.id}
+    assert {edge.to_block_id for edge in references} == {parent.id}
   finally:
     dav.delete(path)
 
@@ -1176,7 +1187,7 @@ def test_dependency_reads_are_batched_and_write_locks_are_ordered(
     reference = next(
       p for p in graph.properties[child.block_id] if p.field.link.name == "RELATED-TO"
     )
-    assert reference.relation.to_ == parent.block_id
+    assert reference.relation.to_block_id == parent.block_id
     assert reference.field.value == parent_uid
     contact = graph.collections["inkcre/contacts"].items[f"{contact_uid}.vcf"]
     parsed = vobject.readOne(contact.content.text)
@@ -1193,8 +1204,10 @@ def test_conditional_write_locks_the_actual_semantic_dependency(dav, monkeypatch
   path = f"/caldav/inkcre/contacts/{uid}.vcf"
   assert dav.put(path, content=card(uid), headers={"If-None-Match": "*"}).status_code == 201
   _, fields, blocks = dav.portal.call(resource_graph, path)
-  phone = next(p.relation.to_ for p in fields if p.field.link.name == "TEL")
-  photo = next(blocks[p.relation.to_] for p in fields if p.field.link.name == "PHOTO")
+  phone = next(p.relation.to_block_id for p in fields if p.field.link.name == "TEL")
+  photo = next(
+    blocks[p.relation.to_block_id] for p in fields if p.field.link.name == "PHOTO"
+  )
   etag = dav.get(path).headers["etag"]
   loaded, resume = Event(), Event()
   prepare_write = DAVGraph.prepare_write

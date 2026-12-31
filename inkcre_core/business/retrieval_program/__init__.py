@@ -3,13 +3,11 @@
 import ast
 import asyncio
 from importlib.resources import files
-import logging
 import re
-from typing import Any
 from uuid import UUID, uuid4
 import zlib
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import ValidationError
 from pydantic_monty import (
   MontyClassProxy,
   MontyCrashedError,
@@ -23,12 +21,14 @@ from pydantic_monty import (
 from inkcre_core.business.semantic_retrieval.main import query_execution
 from inkcre_core.business.python_program import (
   LIMITS,
-  MAX_OUTPUT_BYTES,
   POOL,
   REQUEST_SECONDS,
   ProgramPool as RetrievalPool,
+  check_output,
   feed,
+  script_bytes,
 )
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.retrieval_program.repository import SessionState, session_uow
 from inkcre_core.schemas.retrieval import RetrievalItem
 from inkcre_core.schemas.retrieval_program import (
@@ -42,15 +42,16 @@ from inkcre_core.schemas.retrieval_program import (
 
 from .host import MAX_RESULTS, RetrievalHost
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 SCRIPT_NAME = "retrieval.py"
 PRELUDE = files(__package__).joinpath("prelude.monty").read_text(encoding="utf-8")
 FINALIZER = "inkcre_finish__"
+CALL_PREFIX = f"{FINALIZER}(("
+_LOCATION = re.compile(rf"(?m)^{re.escape(SCRIPT_NAME)}:(\d+):(\d+):")
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
 SESSION_VERSION = f"{MONTY_VERSION}:5"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
-JSON_VALUE = TypeAdapter(JsonValue)
 
 
 async def close_retrieval_pool() -> None:
@@ -71,25 +72,25 @@ async def _load(identity: UUID) -> SessionState:
   return snapshot
 
 
-def _is_class(value: object, name: str) -> bool:
-  return isinstance(value, MontyClassProxy) and value.name == name
+def _hit(item: MontyClassProxy) -> RetrievalItem:
+  fields = item.attributes
+  return RetrievalItem(
+    entity=fields["entity"],
+    score=fields["score"],
+    label=fields["title"],
+    reasons=fields["reasons"],
+  )
 
 
 def _result(
-  value: Any, identity: UUID, diagnostics: list[ProgramDiagnostic]
+  value: object, identity: UUID, diagnostics: list[ProgramDiagnostic]
 ) -> RetrievalProgramResult:
-  if isinstance(value, list) and all(_is_class(item, "Hit") for item in value):
+  if isinstance(value, list) and all(
+    isinstance(item, MontyClassProxy) and item.name == "Hit" for item in value
+  ):
     if len(value) > MAX_RESULTS:
       raise limit_error("result_count", f"More than {MAX_RESULTS} hits")
-    items = [
-      RetrievalItem(
-        entity=item.attributes["entity"],
-        score=item.attributes["score"],
-        label=item.attributes["title"],
-        reasons=item.attributes["reasons"],
-      )
-      for item in value
-    ]
+    items = [_hit(item) for item in value]
     output = RetrievalProgramResult(items=items, session=identity)
   else:
     # JSON mode normalizes tuples while rejecting VM objects and non-finite numbers.
@@ -98,16 +99,14 @@ def _result(
     normalized = json.loads(json.dumps(value, allow_nan=False, ensure_ascii=False))
     if isinstance(normalized, list | dict) and len(normalized) > MAX_RESULTS:
       raise limit_error("result_count", f"More than {MAX_RESULTS} output rows")
-    output = RetrievalProgramResult(
-      value=JSON_VALUE.validate_python(normalized), session=identity
-    )
+    output = RetrievalProgramResult(value=normalized, session=identity)
   output.diagnostics = diagnostics
-  if len(output.model_dump_json(by_alias=True).encode()) > MAX_OUTPUT_BYTES:
-    raise limit_error("output_size", "Program output exceeds 256 KiB")
+  check_output(output.model_dump_json(by_alias=True))
   return output
 
 
-def _finalize_expression(script: str) -> tuple[str, tuple[int, int] | None]:
+def _finalize_expression(script: str) -> tuple[str, str | None]:
+  encoded = script_bytes(script)
   try:
     body = ast.parse(script).body
   except SyntaxError:
@@ -116,24 +115,16 @@ def _finalize_expression(script: str) -> tuple[str, tuple[int, int] | None]:
   if not body or not isinstance(expression := body[-1], ast.Expr):
     return script, None
   assert expression.end_lineno is not None and expression.end_col_offset is not None
-  lines = script.encode().splitlines(keepends=True)
-  end = lines[expression.end_lineno - 1]
-  lines[expression.end_lineno - 1] = (
-    end[: expression.end_col_offset] + b")" + end[expression.end_col_offset :]
-  )
-  start = lines[expression.lineno - 1]
-  lines[expression.lineno - 1] = (
-    start[: expression.col_offset]
-    + f"{FINALIZER}(".encode()
-    + start[expression.col_offset :]
-  )
-  return b"".join(lines).decode(), (expression.lineno, expression.col_offset + 1)
-
-
-def _original_column(line: int, column: int, wrapper: tuple[int, int] | None) -> int:
-  if wrapper is not None and line == wrapper[0] and column >= wrapper[1]:
-    return max(wrapper[1], column - len(FINALIZER) - 1)
-  return column
+  # AST offsets are UTF-8 bytes. Monty reports columns in characters.
+  lines = encoded.splitlines(keepends=True)
+  start, end = expression.lineno - 1, expression.end_lineno - 1
+  left, right = expression.col_offset, expression.end_col_offset
+  before = lines[start][:left]
+  # Group even an unparenthesized tuple as one argument.
+  lines[end] = lines[end][:right] + b"))" + lines[end][right:]
+  lines[start] = before + CALL_PREFIX.encode() + lines[start][left:]
+  prefix = b"".join(lines[:start]) + before
+  return b"".join(lines).decode(), prefix.decode()
 
 
 async def _run(
@@ -193,17 +184,51 @@ async def _run(
   return output
 
 
-def _typing_diagnostic(
-  error: MontyTypingError, wrapper: tuple[int, int] | None
+def _diagnostic(
+  error: MontyTypingError | MontySyntaxError | MontyRuntimeError, prefix: str | None
 ) -> ProgramDiagnostic:
-  text = error.display().strip()
-  location = re.search(r"(?m)^.*?:(\d+):(\d+):", text)
-  if not location:
-    return ProgramDiagnostic(kind="preflight", message=text[:4096])
-  line = int(location[1])
-  column = _original_column(line, int(location[2]), wrapper)
-  text = text[: location.start(2)] + str(column) + text[location.end(2) :]
-  return ProgramDiagnostic(kind="preflight", message=text[:4096], line=line, column=column)
+  # The type checker uses Python newlines, runtime frames count LF only.
+  if prefix is not None and isinstance(error, MontyTypingError):
+    prefix = prefix.replace("\r\n", "\n").replace("\r", "\n")
+  start_line = prefix.count("\n") + 1 if prefix is not None else 0
+  start_column = len((prefix or "").rpartition("\n")[2]) + 1
+
+  def column(line: int, position: int) -> int:
+    if line != start_line or position < start_column:
+      return position
+    return max(start_column, position - len(CALL_PREFIX))
+
+  if isinstance(error, MontyTypingError):
+
+    def relocate(match: re.Match[str]) -> str:
+      row = int(match[1])
+      return f"{SCRIPT_NAME}:{row}:{column(row, int(match[2]))}:"
+
+    text = _LOCATION.sub(relocate, error.display().strip())
+    first = _LOCATION.search(text)
+    return ProgramDiagnostic(
+      kind="preflight",
+      message=text[:4096],
+      line=int(first[1]) if first else None,
+      column=int(first[2]) if first else None,
+    )
+
+  message = error.display(format="msg")[:4096]
+  cause = error.exception()
+  if isinstance(cause, MemoryError):
+    raise limit_error("memory", message) from error
+  if isinstance(cause, TimeoutError):
+    kind = "turn_time" if "turn" in message.lower() else "feed_time"
+    raise limit_error(kind, message) from error
+  # Each input has its own filename. Skip the prelude and older turns.
+  frames = error.traceback()
+  frame = next((f for f in reversed(frames) if f.filename == frames[0].filename), None)
+  return ProgramDiagnostic(
+    kind="preflight" if isinstance(error, MontySyntaxError) else "runtime",
+    message=message,
+    line=frame.line if frame else None,
+    column=column(frame.line, frame.column) if frame else None,
+  )
 
 
 async def run_retrieval_program(
@@ -211,49 +236,18 @@ async def run_retrieval_program(
   *,
   pool: RetrievalPool = POOL,
 ) -> RetrievalProgramResult:
-  wrapper = None
+  prefix = None
   try:
     async with asyncio.timeout(REQUEST_SECONDS):
-      if len(request.script.encode()) > 32768:
-        raise limit_error("script_size", "Script exceeds 32 KiB")
-      script, wrapper = _finalize_expression(request.script)
+      script, prefix = _finalize_expression(request.script)
       with query_execution():
         return await _run(request, pool, script)
   except ProgramError:
     raise
   except TimeoutError as error:
     raise limit_error("request_time", "Program request timed out") from error
-  except MontyTypingError as error:
-    raise ProgramError(_typing_diagnostic(error, wrapper)) from error
-  except MontySyntaxError as error:
-    frame = next(iter(error.traceback()), None)
-    raise ProgramError(
-      ProgramDiagnostic(
-        kind="preflight",
-        message=error.display(format="msg")[:4096],
-        line=frame.line if frame else None,
-        column=_original_column(frame.line, frame.column, wrapper) if frame else None,
-      )
-    ) from error
-  except MontyRuntimeError as error:
-    message = error.display(format="msg")[:4096]
-    if isinstance(error.exception(), MemoryError):
-      raise limit_error("memory", message) from error
-    if isinstance(error.exception(), TimeoutError):
-      kind = "turn_time" if "turn" in message.lower() else "feed_time"
-      raise limit_error(kind, message) from error
-    frame = next(
-      (frame for frame in reversed(error.traceback()) if frame.filename == SCRIPT_NAME),
-      None,
-    )
-    raise ProgramError(
-      ProgramDiagnostic(
-        kind="runtime",
-        message=message,
-        line=frame.line if frame else None,
-        column=_original_column(frame.line, frame.column, wrapper) if frame else None,
-      )
-    ) from error
+  except (MontyTypingError, MontySyntaxError, MontyRuntimeError) as error:
+    raise ProgramError(_diagnostic(error, prefix)) from error
   except MontyCrashedError as error:
     if error.timed_out:
       raise limit_error("worker_timeout", "Monty worker did not respond in time") from error

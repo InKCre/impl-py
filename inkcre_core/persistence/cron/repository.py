@@ -25,7 +25,7 @@ class CronRepository(Repository):
       )
     )
 
-  async def enabled_ids(self):
+  async def enabled_ids(self) -> tuple[int, ...]:
     return tuple(
       await self._session.scalars(
         sqlmodel.select(CronModel.id).where(sqlmodel.col(CronModel.enabled).is_(True))

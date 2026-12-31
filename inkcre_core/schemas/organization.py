@@ -8,40 +8,37 @@ from inkcre_core.database_contract.jobs import (
   RuminationRequest as RuminationRequest,
 )
 from inkcre_core.schemas.ai import JSONValue
-from inkcre_core.schemas.info_base.block import BlockID as BlockID
+from inkcre_core.schemas.info_base.block import BlockID as BlockID, MediaModality
 from inkcre_core.schemas.info_base.main import GraphForm, NegativeBlockID
 
 
-class RuminationConfig(pydantic.BaseModel):
+class RuminationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment selection of one reusable Agent definition."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   agent: int
 
 
-class MediaInterpretationConfig(pydantic.BaseModel):
+class MediaInterpretationConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment selection of independent modality-oriented Agents."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   image_agent: int
   audio_agent: int
   video_agent: int
 
 
-class MediaInterpretationDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+MediaInterpretationFailure: typing.TypeAlias = typing.Literal[
+  "unavailable", "failed", "no_output"
+]
 
+
+class MediaInterpretationDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
-  modality: typing.Literal["image", "audio", "video"]
-  outcome: typing.Literal["unavailable", "failed", "no_output"]
+  modality: MediaModality
+  outcome: MediaInterpretationFailure
   reason: str
 
 
-class MediaInterpretationReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MediaInterpretationReport(pydantic.BaseModel, extra="forbid", frozen=True):
   selected: int = 0
   interpreted: int = 0
   unavailable: int = 0
@@ -53,18 +50,14 @@ class MediaInterpretationReport(pydantic.BaseModel):
   )
 
 
-class GetDraftGraphSchemaInput(pydantic.BaseModel):
-  """Generic schema-discovery input narrowed when an Agent run binds Tools."""
+class GetDraftGraphSchemaInput(pydantic.BaseModel, extra="forbid", frozen=True):
+  """Describe selected draft types or all available types if omitted."""
 
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  resolver_types: tuple[str, ...]
+  resolver_types: tuple[str, ...] = ()
 
 
-class DraftGraphInput(pydantic.BaseModel):
-  """Generic draft request; Resolver input is validated by its bound run model."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
+class DraftGraphInput(pydantic.BaseModel, extra="forbid", frozen=True):
+  """Draft against the Resolver that will actually execute the request."""
 
   resolver_type: str
   input: dict[str, JSONValue] = pydantic.Field(
@@ -75,9 +68,7 @@ class DraftGraphInput(pydantic.BaseModel):
   )
 
 
-class SubmitGraphInput(pydantic.BaseModel):
+class SubmitGraphInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """The sole rumination Tool input that can mutate the info-base graph."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   graph: GraphForm

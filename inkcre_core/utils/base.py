@@ -1,6 +1,8 @@
 import enum
-import aiohttp
+from functools import cache
 import ssl
+
+import aiohttp
 import certifi
 import pydantic
 
@@ -11,5 +13,11 @@ enum_serializer = pydantic.PlainSerializer(
 )
 
 
-def AIOHTTP_CONNECTOR_GETTER():
-  return aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where()))
+@cache
+def http_ssl_context() -> ssl.SSLContext:
+  """Share the certifi trust store for the process. Never mutate this context."""
+  return ssl.create_default_context(cafile=certifi.where())
+
+
+def AIOHTTP_CONNECTOR_GETTER() -> aiohttp.TCPConnector:
+  return aiohttp.TCPConnector(ssl=http_ssl_context())

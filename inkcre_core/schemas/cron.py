@@ -3,10 +3,11 @@ import typing
 
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
 
-from .job import JobID, JobTypeID
+from inkcre_core.schemas import fields
+from inkcre_core.schemas.job import JobID, JobTypeID
+from inkcre_core.schemas.patch import MISSING, Omittable
 
 
 CronID: typing.TypeAlias = int
@@ -24,26 +25,12 @@ class CronModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: CronID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
+  id: CronID | None = fields.bigint_identity()
   schedule: str = sqlmodel.Field(
     min_length=1,
     sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False),
   )
-  enabled: bool = sqlmodel.Field(
-    default=True,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean,
-      nullable=False,
-      server_default=sqlalchemy.true(),
-    ),
-  )
+  enabled: bool = fields.flag(default=True)
   job_type: JobTypeID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.Text,
@@ -51,14 +38,7 @@ class CronModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     )
   )
-  job_parameters: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
+  job_parameters: dict[str, typing.Any] = fields.json_object()
   job_timeout_seconds: int | None = sqlmodel.Field(
     default=None,
     gt=0,
@@ -72,45 +52,24 @@ class CronModel(sqlmodel.SQLModel, table=True):
       nullable=True,
     ),
   )
-  last_scheduled_for: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  last_scheduled_for: datetime.datetime | None = fields.optional_timestamp()
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
 
-class CronForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class CronForm(pydantic.BaseModel, extra="forbid"):
   schedule: str = pydantic.Field(min_length=1)
   enabled: bool = True
   job_type: JobTypeID
   job_parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-  job_timeout_seconds: int | None = pydantic.Field(default=None, gt=0)
+  job_timeout_seconds: pydantic.PositiveInt | None = None
 
 
-class CronUpdateForm(pydantic.BaseModel):
+class CronUpdateForm(pydantic.BaseModel, extra="forbid"):
   """Optional submitted fields; null only clears the timeout override."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
-
-  schedule: str = pydantic.Field(default=None, min_length=1)  # pyrefly: ignore[bad-assignment]
-  enabled: bool = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  job_type: JobTypeID = pydantic.Field(default=None)  # pyrefly: ignore[bad-assignment]
-  job_parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
-  job_timeout_seconds: int | None = pydantic.Field(default=None, gt=0)
+  schedule: Omittable[str] = pydantic.Field(default=MISSING, min_length=1)
+  enabled: Omittable[bool] = MISSING
+  job_type: Omittable[JobTypeID] = MISSING
+  job_parameters: Omittable[dict[str, typing.Any]] = MISSING
+  job_timeout_seconds: Omittable[pydantic.PositiveInt | None] = MISSING

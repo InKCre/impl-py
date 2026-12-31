@@ -1,37 +1,88 @@
 from collections.abc import Awaitable, Callable
-import logging
+import json
 from typing import Literal
 
 from inkcre_core.business.info_base.labels import read_labels
 from inkcre_core.business.info_base.services import get_entity_records
-from inkcre_core.business.retrieval import split_ref
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
-from .decision import (
-  DecisionCandidate,
-  DecisionInput,
-  DecisionNode,
-  configured_decision_model,
-  decide,
-)
+from .decision import configured_decision_model, judge_candidates
 from .propagation import Edge, EdgeBatch, WeightedEdges
 
-logger = logging.getLogger(__name__)
-type DecisionStatus = Literal["rules", "model", "rules_fallback"]
+logger = DiagnosticLogger(__name__)
 
 
-class _Similarity:
-  def __init__(self, query: str | None, profile: int | None) -> None:
+_WEIGHTS = {"skip": 0.0, "weak": 0.5, "follow": 1.0}
+
+
+async def _judge_edges(
+  model: int, query: str, node: int, edges: list[Edge]
+) -> dict[int, float]:
+  ids = {node, *(edge.neighbor for edge in edges)}
+  blocks, _ = await get_entity_records(ids, ())
+  titles = await read_labels((blocks[key] for key in ids), required=True)
+  labels = {key: f"block:{key} {titles.get(key) or ''}".strip() for key in ids}
+  question = (
+    "How helpful is following each edge from this node for the query? "
+    "Choose skip for all edges to stop. "
+    + json.dumps({"query": query, "node": labels[node]}, ensure_ascii=False)
+  )
+  candidates = [
+    (edge.ref, f"{edge.direction} {edge.content} · {labels[edge.neighbor]}")
+    for edge in edges
+  ]
+  answers = await judge_candidates(model, question, candidates, list(_WEIGHTS))
+  return {edge.id: _WEIGHTS[answer] for edge, answer in zip(edges, answers, strict=True)}
+
+
+class SemanticPropagation:
+  """Track projection gaps and decision fallback for one graph query."""
+
+  def __init__(self, query: str, *, profile: int | None = None) -> None:
     self.query = query
     self.profile = profile
-    self.missing = 0
+    self.similarity_missing: int | None = 0
+    self.decision: Literal["rules", "model", "rules_fallback"] = "rules"
+    self.deterministic = True
+    self._model: int | None = None
     self._reader: Callable[[tuple[int, ...]], Awaitable[dict[int, float]]] | None = None
     self._attempted = False
     self._cache: dict[int, float | None] = {}
 
-  async def read(self, edges: list[Edge]) -> dict[int, float]:
-    if self.query is None or not edges:
-      return {}
+  @classmethod
+  async def create(
+    cls, query: str, *, similarity: bool, profile: int | None, use_model: bool
+  ) -> "SemanticPropagation":
+    strategy = cls(query, profile=profile)
+    if not similarity:
+      strategy.similarity_missing = None
+    if use_model:
+      try:
+        strategy._model = await configured_decision_model()
+      except ValueError:
+        logger.warning("Retrieval decision configuration unavailable", exc_info=True)
+      strategy.decision = "model" if strategy._model is not None else "rules_fallback"
+    return strategy
+
+  async def __call__(self, batch: EdgeBatch) -> list[WeightedEdges]:
+    result: list[WeightedEdges] = []
+    for node, edges in batch:
+      weights: dict[int, float] = {}
+      if self._model is not None and edges:
+        try:
+          weights = await _judge_edges(self._model, self.query, node, edges)
+          self.deterministic = False
+          if not any(weights.values()):
+            continue
+        except Exception:
+          logger.warning("Retrieval judgment unavailable, using rules", exc_info=True)
+          self.decision = "rules_fallback"
+      result.append((node, edges, weights))
+
+    edges = [edge for _, group, _ in result for edge in group]
+    if self.similarity_missing is None or not edges:
+      return result
     if not self._attempted:
       self._attempted = True
       try:
@@ -52,119 +103,11 @@ class _Similarity:
         )
         available = {}
       self._cache.update((identity, available.get(identity)) for identity in ids)
-    factors = {}
-    for edge in edges:
-      similarity = self._cache[edge.id]
-      if similarity is None:
-        self.missing += 1
-      else:
-        factors[edge.id] = (1 + similarity) / 2
-    return factors
-
-
-class _ModelDecisions:
-  def __init__(self, query: str | None, model: int | None) -> None:
-    self.query = query
-    self.model = model
-    self.used = False
-    self.fallback = self.query is not None and model is None
-
-  @property
-  def status(self) -> DecisionStatus:
-    if self.fallback:
-      return "rules_fallback"
-    return "model" if self.query is not None else "rules"
-
-  async def weights(self, node: int, edges: list[Edge]) -> dict[int, float] | None:
-    """None stops this node. An empty mapping applies the neutral model weights."""
-    if self.query is None or not edges:
-      return {}
-    if self.model is None:
-      self.fallback = True
-      return {}
-    try:
-      request = await _decision_input(self.query, node, edges)
-    except Exception:
-      logger.warning(
-        "Retrieval decision candidates unavailable, using rules", exc_info=True
-      )
-      self.fallback = True
-      return {}
-    result = await decide(self.model, request)
-    if result is None:
-      self.fallback = True
-      return {}
-    self.used = True
-    if result.stop:
-      return None
-    return {split_ref(entry.relation)[1]: entry.weight for entry in result.weights}
-
-
-async def _decision_input(query: str, node: int, candidates: list[Edge]) -> DecisionInput:
-  identities = dict.fromkeys([node, *(edge.neighbor for edge in candidates)])
-  blocks, _ = await get_entity_records(identities.keys(), ())
-  labels = await read_labels((blocks[i] for i in identities), required=True)
-  nodes: dict[int, DecisionNode] = {}
-  for identity in identities:
-    ref = f"block:{identity}"
-    label = labels.get(identity)
-    nodes[identity] = DecisionNode(entity=ref, label=label or ref)
-  return DecisionInput(
-    query=query,
-    node=nodes[node],
-    candidates=[
-      DecisionCandidate(
-        relation=edge.ref,
-        content=edge.content,
-        direction=edge.direction,
-        neighbor=nodes[edge.neighbor],
-      )
-      for edge in candidates
-    ],
-  )
-
-
-class SemanticPropagation:
-  def __init__(self, similarity: _Similarity, decisions: _ModelDecisions) -> None:
-    self._similarity = similarity
-    self._decisions = decisions
-
-  @classmethod
-  async def create(
-    cls, query: str, *, similarity: bool, profile: int | None, use_model: bool
-  ) -> "SemanticPropagation":
-    model = await configured_decision_model() if use_model else None
-    return cls(
-      _Similarity(query if similarity else None, profile),
-      _ModelDecisions(query if use_model else None, model),
-    )
-
-  @property
-  def decision(self) -> DecisionStatus:
-    return self._decisions.status
-
-  @property
-  def deterministic(self) -> bool:
-    return not self._decisions.used
-
-  @property
-  def similarity_missing(self) -> int | None:
-    return self._similarity.missing if self._similarity.query is not None else None
-
-  async def __call__(self, batch: EdgeBatch) -> list[WeightedEdges]:
-    transmissions = []
-    for node, edges in batch:
-      weights = await self._decisions.weights(node, edges)
-      if weights is not None:
-        transmissions.append((node, edges, weights))
-    similarities = await self._similarity.read(
-      [edge for _, edges, _ in transmissions for edge in edges]
-    )
-    return [
-      (
-        node,
-        edges,
-        {edge.id: similarities.get(edge.id, 1) * weights.get(edge.id, 1) for edge in edges},
-      )
-      for node, edges, weights in transmissions
-    ]
+    for _, group, factors in result:
+      for edge in group:
+        similarity = self._cache[edge.id]
+        if similarity is None:
+          self.similarity_missing += 1
+        else:
+          factors[edge.id] = factors.get(edge.id, 1) * (1 + similarity) / 2
+    return result

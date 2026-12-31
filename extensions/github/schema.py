@@ -5,10 +5,8 @@ import typing
 import pydantic
 
 
-class GitHubAccount(pydantic.BaseModel):
+class GitHubAccount(pydantic.BaseModel, extra="forbid"):
   """One canonical GitHub user or organization account."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   node_id: str
   database_id: int | None = None
@@ -19,10 +17,8 @@ class GitHubAccount(pydantic.BaseModel):
   avatar_url: str | None = None
 
 
-class GitHubRepository(pydantic.BaseModel):
+class GitHubRepository(pydantic.BaseModel, extra="forbid"):
   """Stable Repository identity and useful source-authored metadata."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   node_id: str
   database_id: int | None = None
@@ -36,10 +32,8 @@ class GitHubRepository(pydantic.BaseModel):
   is_archived: bool
 
 
-class GitHubList(pydantic.BaseModel):
+class GitHubList(pydantic.BaseModel, extra="forbid"):
   """One GitHub List independent of its current membership."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   node_id: str
   name: str
@@ -48,28 +42,22 @@ class GitHubList(pydantic.BaseModel):
   is_private: bool
 
 
-class GitHubRepositoryFact(pydantic.BaseModel):
+class GitHubRepositoryFact(pydantic.BaseModel, extra="forbid"):
   """One Repository together with its current canonical owner."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   repository: GitHubRepository
   owner: GitHubAccount
 
 
-class GitHubListFact(pydantic.BaseModel):
+class GitHubListFact(pydantic.BaseModel, extra="forbid"):
   """One List and the exact Repository identities visible in its snapshot."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   list: GitHubList
   repository_node_ids: tuple[str, ...] = ()
 
 
-class GitHubSnapshot(pydantic.BaseModel):
+class GitHubSnapshot(pydantic.BaseModel, extra="forbid"):
   """One complete authenticated Stars and Lists observation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   account: GitHubAccount
   repositories: tuple[GitHubRepositoryFact, ...] = ()
@@ -77,20 +65,16 @@ class GitHubSnapshot(pydantic.BaseModel):
   lists: tuple[GitHubListFact, ...] = ()
 
 
-class GitHubSourceConfig(pydantic.BaseModel):
+class GitHubSourceConfig(pydantic.BaseModel, extra="forbid"):
   """Credentials for one GitHub access context."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   github_token: str = pydantic.Field(
     min_length=1, title="GitHub token", json_schema_extra={"format": "password"}
   )
 
 
-class GitHubSourceState(pydantic.BaseModel):
+class GitHubSourceState(pydantic.BaseModel, extra="forbid"):
   """Stable external account binding accepted by one Source."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   account_node_id: str | None = None
 

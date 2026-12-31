@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from psycopg import Error as DriverError
 from sqlalchemy import event
 
-from .telemetry import _current_runtime, _record
+from .telemetry import _current_runtime, record_safely
 
 if TYPE_CHECKING:
   from opentelemetry.metrics import Counter
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 _BYTES_RECEIVED_OFFSET = 128
 _TCP_COUNTER = struct.Struct("=Q")
 _TCP_INFO_SIZE = _BYTES_RECEIVED_OFFSET + _TCP_COUNTER.size
-_TCP_INFO_OPTION = getattr(socket, "TCP_INFO", None)
+_TCP_INFO_OPTION = getattr(socket, "TCP_INFO", None) if sys.platform == "linux" else None
 _POOL = ("runtime", "database_pool")
 _SCOPE = ContextVar("database_traffic_scope", default=("runtime", "background"))
 _BASELINE = "inkcre.database_traffic.baseline"
@@ -51,7 +51,7 @@ class _Reading:
     # Extension callbacks are serial and share an already checked-out transaction.
     total = self.received or 0
     for connection, baseline in self.active.values():
-      current = _bytes_received(connection)
+      current = record_safely(_bytes_received, connection)
       if current is None:
         self.incomplete = True
         return None
@@ -84,7 +84,7 @@ def observe_database_bytes(attributes: dict[str, str | int]) -> Generator[None, 
     yield
   finally:
     _READINGS.reset(token)
-    reading.export(attributes)
+    record_safely(reading.export, attributes)
 
 
 @contextmanager
@@ -133,13 +133,13 @@ def _bytes_received(connection: _SocketOwner | None) -> int | None:
 def _add(counter: "Counter", delta: int, scope: tuple[str, str]) -> None:
   if delta > 0:
     origin, operation = scope
-    _record(lambda: counter.add(delta, {"origin": origin, "operation": operation}))
+    record_safely(counter.add, delta, {"origin": origin, "operation": operation})
 
 
 def install_pool_traffic_metrics(engine: "Engine") -> None:
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
-  if sys.platform != "linux" or counter is None or engine.dialect.driver != "psycopg":
+  if _TCP_INFO_OPTION is None or counter is None or engine.dialect.driver != "psycopg":
     return
   add = partial(_add, counter)
 
@@ -174,9 +174,9 @@ def install_pool_traffic_metrics(engine: "Engine") -> None:
   def invalidate(connection, entry: "ConnectionPoolEntry", _exception) -> None:
     checkin(connection, entry)
 
-  event.listen(engine, "checkout", checkout)
-  event.listen(engine, "checkin", checkin)
-  event.listen(engine, "invalidate", invalidate)
+  event.listen(engine, "checkout", partial(record_safely, checkout))
+  event.listen(engine, "checkin", partial(record_safely, checkin))
+  event.listen(engine, "invalidate", partial(record_safely, invalidate))
 
 
 @contextmanager
@@ -186,19 +186,17 @@ def observe_direct_connection(
   """Measure connection traffic while its socket is still open."""
   runtime = _current_runtime()
   counter = runtime.database_received if runtime else None
+  if _TCP_INFO_OPTION is None or counter is None:
+    yield
+    return
   readings = _READINGS.get()
-  baseline = (
-    _bytes_received(connection) if reuse and sys.platform == "linux" and counter else 0
-  )
+  baseline = record_safely(_bytes_received, connection) if reuse else 0
   try:
     yield
   finally:
-    if sys.platform == "linux" and counter is not None:
-      total = _bytes_received(connection)
-      delta = (
-        max(0, total - baseline) if baseline is not None and total is not None else None
-      )
-      for reading in readings:
-        reading.add(delta)
-      if delta is not None:
-        _add(counter, delta, _SCOPE.get())
+    total = record_safely(_bytes_received, connection)
+    delta = max(0, total - baseline) if baseline is not None and total is not None else None
+    for reading in readings:
+      reading.add(delta)
+    if delta is not None:
+      _add(counter, delta, _SCOPE.get())

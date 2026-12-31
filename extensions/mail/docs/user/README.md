@@ -2,6 +2,12 @@
 
 [接入邮箱](https://inkcre.dev/guide/sources/mail) · [邮件与刊物边界](../../../../docs/30-unit-tdd/mail-extension.md) · [往来记录](correspondence.md)
 
+## 为什么会看到两份邮件
+
+邮件头的 `Message-ID` 用于串起往来邮件。不同账号或文件夹里即便有相同的 ID，保存的内容也可能不同。同一账号在多个文件夹收到副本时，只有服务商提供匹配且唯一的 `EMAILID` 才会共用一封邮件。没有这个标识时，搜索和刊物可能列出多份。
+
+重复采集同一次投递会补齐缺失的正文和附件条目，保留已有的内容。已读和星标仍按文件夹分别记录。请一起升级执行采集的 Peer。已经合并的邮件不会自动拆开，曾被覆盖的内容需从原邮箱或备份核对。
+
 ## 邮箱已读状态
 
 新建邮件来源默认保留远端邮箱的已读和未读状态。普通采集采用 `ordinary_mark_as_seen`，历史回填采用 `backfill_mark_as_seen`，两项默认均为 `false`。如果希望采集后将未读邮件标记为已读，可以在来源配置中将对应项设为 `true`。
@@ -12,7 +18,11 @@
 
 在 MCP 中查询 Mail Source 时，每条外部命中都带有邮箱名、UIDVALIDITY 和 UID。已经收集的邮件会同时返回该邮件的本地 `block` ID，可直接打开邮件。若 `block` 为 `null`，先执行普通采集或覆盖该邮件时间的历史回填，完成后重新查询同一来源。
 
-用 `read_blocks` 的 `solved` 模式读取邮件块，在 `mime_parts` 中选择所需附件块，再以该附件块 ID 读取 `solved` 内容。首次读取会按邮件的精确投递定位取回文件，并返回关联文件块的 ID。邮箱的 UIDVALIDITY 已变化时会报告取件失败，重新收集对应邮件后再读取。
+1. 用 `read_blocks` 打开邮件。在 `mime_parts` 里看 `solved_content.root.filename` 和 `media_type`，选中附件的 `block.id`。此时只列目录。
+2. 再用 `read_blocks` 打开选中的附件块。若 `results[0].content.content` 有值，按其中的 `block.id` 打开已保存的文件。旧脚本请将检查保存状态的步骤移到这里。
+3. 若该字段为 `null`，需要下载时才[明确补取](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块)。邮箱的 UIDVALIDITY 变化时，请重新收集对应邮件，确认投递后再补取。
+
+长正文可能单独返回资源链接。若整封信只返回链接，可用 `resources/read` 打开。只支持工具调用的客户端可用 `expand_entities` 查邮件的出向关系，例如 `{"entities":["block:123"],"direction":"out"}`。在 `graph.relations` 中找 `content` 表示 `role="attachment"` 的关系，把对应的 `to_block_id` 交给 `read_blocks`，按 `content.root.filename` 挑选附件。还有 `next_cursor` 时，在下次调用加上 `"cursors":{"block:123":"返回的游标"}` 继续。把 123 换成实际的邮件块 ID。
 
 ZIP 文件可以交给 [Core 文件工具](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块) 解压。有了成员文件块 ID，TXT 和 CSV 等纯文本可在 MCP 中通过 `get_text_page` 分页读取。
 
@@ -124,7 +134,11 @@ python3 extensions/mail/submit.py reviewed.eml \
 
 在刊物归档中查看列表标识。邮件服务可能只声明了公司名或域名。给列表设置常用名，就可以在词法索引更新后用新名字检索，原始名称和标识仍然保留。
 
-有些自动通知也会声明 List-ID。要保留这些邮件并按普通邮件阅读，可以对整个列表关闭刊物阅读。已归档和后续收到的邮件都会使用普通正文，附件和原文不变。重新启用时不用再连接邮箱。此选择对库中相同列表标识的所有投递生效，不改变邮箱订阅、采集范围或已读状态。要跳过整个文件夹，请在邮件来源的 `excluded_mailboxes.names` 中填写完整路径，子文件夹需要单独指定。
+项目通知也可能带有 List-ID。对这个列表关闭“按刊物阅读”，重新打开旧信和新信都会看到普通正文，不再列出刊物推荐。重新启用不用连接邮箱。同一列表标识下所有邮箱一起生效。订阅、已读状态、附件、已有引用和采集范围保持原样。要跳过整个文件夹，请在来源的 `excluded_mailboxes.names` 填写完整路径，子文件夹单独指定。
+
+新收到的正文按当时的设置保存。普通信不会触发刊物自动整理。单独打开一份正文、搜索正文和看实时搜索的归档摘录，沿用这份正文已保存的格式。普通格式可能保留原链接和参数，刊物格式会去掉部分控制项。开启语义索引后，这些差别也影响发给模型的内容。切换设置不会重建已有正文的索引，也不会撤回之前的处理。
+
+先升级 Web 和其他读取端的 Mail，再升级执行采集和列表设置的 Mail。旧的阅读端可能继续按正文保存时的格式显示。旧采集端重采时可能重新标记正文。
 
 ### 通过 CLI 操作
 
@@ -199,4 +213,4 @@ inkcre-cli config replace core.organization.reference-expansion \
 
 实时搜索的 `scope` 标明邮箱及服务端搜索范围；`coverage=partial` 表示服务端范围可能漏掉邮件。结果若对应已采集邮件，会优先用本地正文命中片段补充摘要，并列出已有文件名和 MIME 部件 Block ID，不会为摘要额外取回邮件或附件。
 
-同主题邮件可先用 `resolver_methods` 查看邮件 Resolver 能力，再按需批量调用 `get_text` 获取简洁正文，或一次 `read_blocks` 请求多个邮件的 `solved` 内容取得完整正文及 `mime_parts[].block.id`。需要附件时，再沿对应部件入口读取；已 materialize 的内容可直接使用，未取回的部件由邮件部件 Resolver 按需处理。
+同主题邮件可先用 `resolver_methods` 查看可用方法，再批量调用 `get_text` 获取简洁正文，或一次 `read_blocks` 打开多封信。`bodies[].solved_content` 提供正文，`bodies[].block.id` 可用于单独查看原文。附件按[目录中的 ID](#从实时检索取回附件)另开。

@@ -5,17 +5,25 @@ from dataclasses import dataclass
 from functools import cached_property
 import inspect
 from threading import RLock
+from types import MappingProxyType
 import typing
 from typing import Optional as Opt
+from weakref import WeakValueDictionary, ref
 
 import pydantic
 
 from inkcre_core.business.info_base.services import RelationService
+from inkcre_core.configuration import declared_models, input_model
 from inkcre_core.context import can_execute, execution_scope
+from inkcre_core.validation import validation_lines
 from inkcre_core.schemas.info_base.main import StarsGraphForm
-from inkcre_core.schemas.info_base.block import BlockForm, BlockID, ResolverType, BlockModel
+from inkcre_core.schemas.info_base.block import (
+  BlockID,
+  BlockModel,
+  MediaModality,
+  ResolverType,
+)
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.info_base.storage import StorageID
 
 from inkcre_core.persistence.info_base.repository import BlockRepository
 
@@ -25,27 +33,49 @@ from .contracts import (
   UnknownDraftResolverError,
   UnknownResolverError,
   UnknownResolverMethodError,
+  UnsupportedResolverCapability,
   ResolverMethodInputError,
 )
 
 
+@typing.runtime_checkable
+class Draftable[Input: pydantic.BaseModel](typing.Protocol):
+  """A draft consumes the exact model advertised for its Resolver."""
+
+  @classmethod
+  @abc.abstractmethod
+  def create_graph(cls, input: Input, /) -> StarsGraphForm: ...
+
+
 @dataclass(frozen=True)
-class ResolverDraftCapability:
+class ResolverDraftCapability[Input: pydantic.BaseModel]:
   """One code-owned Resolver graph-drafting contract."""
 
   resolver: ResolverType
   description: str
-  input_model: type[pydantic.BaseModel]
-  resolver_cls: type["Resolver"]
+  input_model: type[Input]
+  resolver_cls: type[Draftable[Input]]
 
 
 @dataclass(frozen=True)
-class ResolverMethodContract:
+class ResolverMethodContract[Input: pydantic.BaseModel]:
   """One typed public read method on a registered Resolver."""
 
   name: str
   description: str
-  input_model: type[pydantic.BaseModel]
+  input_model: type[Input]
+
+  @property
+  def title(self) -> str:
+    return self.input_model.__name__
+
+  def validate(self, arguments: Mapping[str, object]) -> Input:
+    try:
+      return self.input_model.model_validate(arguments)
+    except pydantic.ValidationError as error:
+      raise ResolverMethodInputError.from_exception_data(
+        self.title, validation_lines(error), hide_input=True
+      ) from error
 
   @cached_property
   def _schema(self) -> dict[str, pydantic.JsonValue]:
@@ -64,11 +94,56 @@ class ResolverMethodContract:
 
 
 @dataclass(frozen=True)
-class ExternalResolverMethod(ResolverMethodContract):
+class ExternalResolverMethod[Input: pydantic.BaseModel](ResolverMethodContract[Input]):
   """An instance-bound external read, available only through explicit calls."""
 
-  invoke: Callable[[pydantic.BaseModel], Awaitable[typing.Any]]
+  invoke: Callable[[Input], Awaitable[typing.Any]]
   accepts_text_query: bool = False
+
+
+@dataclass(frozen=True)
+class _BoundRead(ResolverMethodContract):
+  owner: type["Resolver"]
+  declaration: ResolverMethodContract
+
+  @property
+  def title(self) -> str:
+    return f"{self.owner.__name__}_{self.name}_Arguments"
+
+  @property
+  def input_schema(self) -> dict[str, pydantic.JsonValue]:
+    schema = self.declaration.input_schema
+    schema["title"] = self.title
+    return schema
+
+  def returns_stored_bytes(
+    self, block: BlockModel, arguments: Mapping[str, object]
+  ) -> bool:
+    """Check the built-in pass-through read without downloading its result."""
+    if (
+      block.storage is None
+      or self.name != "get_raw_content"
+      or self.owner.get_raw_content is not Resolver.get_raw_content
+    ):
+      return False
+    self.validate(arguments)
+    return True
+
+  async def invoke(self, block: BlockModel, arguments: Mapping[str, object]) -> object:
+    validated = self.validate(arguments)
+    resolver = self.owner(block)
+    if self.name == "read_media" and self.owner.media_kind:
+      return await resolver.media_input()
+    value = getattr(resolver, self.name)(
+      **{field: getattr(validated, field) for field in self.input_model.model_fields}
+    )
+    return await value if inspect.isawaitable(value) else value
+
+
+# Neither the key nor the value should keep an unloaded extension alive.
+_declarations: WeakValueDictionary[
+  tuple[ref[Callable[..., object]], str], ResolverMethodContract
+] = WeakValueDictionary()
 
 
 def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
@@ -80,11 +155,30 @@ def _argument_field(parameter: inspect.Parameter) -> tuple[object, object]:
     raise TypeError("Resolver methods require typed, non-variadic parameters")
   if typing.get_origin(annotation) is Collection:
     annotation = tuple[typing.get_args(annotation)[0], ...]
+  # Published readers may still default to fetching from a Source.
+  if (
+    parameter.name == "materialize_missing"
+    and annotation is bool
+    and type(parameter.default) is bool
+  ):
+    return _MaterializeMissing, False
   return annotation, ... if parameter.default is parameter.empty else parameter.default
 
 
 def _read_contract(
   owner: type["Resolver"], name: str, function: Callable[..., object]
+) -> _BoundRead:
+  key = ref(function), name
+  declaration = _declarations.get(key)
+  if declaration is None:
+    declaration = _declarations[key] = _declare(owner, name, function)
+  return _BoundRead(
+    name, declaration.description, declaration.input_model, owner, declaration
+  )
+
+
+def _declare(
+  owner: type, name: str, function: Callable[..., object]
 ) -> ResolverMethodContract:
   fields = {
     key: _argument_field(parameter)
@@ -92,8 +186,9 @@ def _read_contract(
     if key != "self"
   }
   create: Callable[..., type[pydantic.BaseModel]] = pydantic.create_model
+  base = next((cls for cls in owner.__mro__ if name in vars(cls)), owner)
   model = create(
-    f"{owner.__name__}_{name}_Arguments",
+    f"{base.__name__}_{name}_Arguments",
     __config__=pydantic.ConfigDict(extra="forbid"),
     **fields,
   )
@@ -103,6 +198,25 @@ def _read_contract(
   # Only publish methods whose arguments can be described to clients.
   _ = method._schema
   return method
+
+
+MEDIA_MODALITIES: dict[ResolverType, MediaModality] = {
+  "core.image.v1": "image",
+  "core.audio.v1": "audio",
+  "core.video.v1": "video",
+}
+
+_MEDIA_TYPES: dict[str, ResolverType] = {
+  "text/plain": "core.text.v1",
+  "text/markdown": "core.markdown.v1",
+  "text/html": "core.html.v1",
+  "application/xhtml+xml": "core.html.v1",
+  "application/pdf": "core.pdf.v1",
+  "application/epub+zip": "core.epub.v1",
+  "application/zip": "core.zip.v1",
+  "application/x-zip-compressed": "core.zip.v1",
+  **{modality: key for key, modality in MEDIA_MODALITIES.items()},
+}
 
 
 class ResolverManager:
@@ -141,52 +255,53 @@ class ResolverManager:
     )
 
   @classmethod
-  def get_draft_capabilities(cls) -> tuple[ResolverDraftCapability, ...]:
-    """Snapshot currently registered Resolvers that can draft rooted graphs."""
-    capabilities = (
-      ResolverDraftCapability(
-        resolver=resolver_id,
-        description=resolver_cls.draft_description,
-        input_model=resolver_cls.draft_input_model,
-        resolver_cls=resolver_cls,
-      )
-      for resolver_id, resolver_cls in cls.RESOLVER_CLS.items()
-      if resolver_cls.draft_description is not None
-      and resolver_cls.draft_input_model is not None
-      and can_execute(resolver_cls)
+  def _draft(cls, key: ResolverType) -> ResolverDraftCapability | None:
+    owner = cls.RESOLVER_CLS.get(key)
+    if (
+      owner is None
+      or owner.draft_description is None
+      or owner.draft_input_model is None
+      or not issubclass(owner, Draftable)
+      or not can_execute(owner)
+    ):
+      return None
+    return ResolverDraftCapability(
+      key, owner.draft_description, owner.draft_input_model, owner
     )
-    return tuple(sorted(capabilities, key=lambda capability: capability.resolver))
 
   @classmethod
-  def get_draft_capability(
-    cls,
-    resolver: ResolverType,
-  ) -> ResolverDraftCapability:
-    """Select one exact graph-drafting contract without fallback."""
-    for capability in cls.get_draft_capabilities():
-      if capability.resolver == resolver:
-        return capability
-    raise UnknownDraftResolverError(resolver)
+  def get_draft_capabilities(
+    cls, resolvers: Collection[ResolverType] | None = None
+  ) -> tuple[ResolverDraftCapability, ...]:
+    """Snapshot currently executable drafts, optionally restricted to requested IDs."""
+    keys = cls.RESOLVER_CLS if resolvers is None else set(resolvers)
+    return tuple(draft for key in sorted(keys) if (draft := cls._draft(key)) is not None)
+
+  @classmethod
+  def get_draft_capability(cls, resolver: ResolverType) -> ResolverDraftCapability:
+    draft = cls._draft(resolver)
+    if draft is None:
+      raise UnknownDraftResolverError(resolver)
+    return draft
+
+  @classmethod
+  def method_table(cls, resolver: ResolverType) -> Mapping[str, _BoundRead] | None:
+    """An empty method table is distinct from an unregistered Resolver."""
+    owner = cls.RESOLVER_CLS.get(resolver)
+    return owner._methods() if owner is not None else None
 
   @classmethod
   def get_method_contracts(
     cls, resolver: ResolverType
   ) -> tuple[ResolverMethodContract, ...]:
     """List typed public reads in method name order."""
-    owner = cls.RESOLVER_CLS.get(resolver)
-    return tuple(owner._methods().values()) if owner is not None else ()
+    methods = cls.method_table(resolver)
+    return tuple(methods.values()) if methods is not None else ()
 
   @classmethod
-  def get_common_method_contracts(cls) -> tuple[ResolverMethodContract, ...]:
-    """Common Resolver reads, available without per-type discovery."""
-    return tuple(Resolver._methods().values())
-
-  @classmethod
-  def get_method_contract(
-    cls, resolver: ResolverType, name: str
-  ) -> ResolverMethodContract | None:
-    owner = cls.RESOLVER_CLS.get(resolver)
-    return owner._methods().get(name) if owner is not None else None
+  def get_method_contract(cls, resolver: ResolverType, name: str) -> _BoundRead | None:
+    methods = cls.method_table(resolver)
+    return methods.get(name) if methods is not None else None
 
   @classmethod
   async def get_external_methods(
@@ -208,7 +323,7 @@ class ResolverManager:
   ) -> typing.Any:
     for method in await cls.get_external_methods(block):
       if method.name == name and (not require_text_query or method.accepts_text_query):
-        return await method.invoke(method.input_model.model_validate(arguments))
+        return await method.invoke(method.validate(arguments))
     raise UnknownResolverMethodError(f"Block has no available external method {name!r}")
 
   @classmethod
@@ -219,22 +334,15 @@ class ResolverManager:
     arguments: Mapping[str, object],
   ) -> typing.Any:
     """Validate and invoke one projected read method on an exact Block Resolver."""
-    resolver = cls.get(block)
-    contract = type(resolver)._methods().get(name)
+    methods = cls.method_table(block.resolver)
+    if methods is None:
+      raise UnknownResolverError(block.resolver)
+    contract = methods.get(name)
     if contract is None:
       raise UnknownResolverMethodError(
         f"Resolver {block.resolver!r} has no method {name!r}"
       )
-    try:
-      validated = contract.input_model.model_validate(arguments)
-    except pydantic.ValidationError as error:
-      raise ResolverMethodInputError.from_exception_data(
-        error.title, typing.cast(typing.Any, error.errors(include_url=False))
-      ) from error
-    value = getattr(resolver, name)(
-      **{field: getattr(validated, field) for field in contract.input_model.model_fields}
-    )
-    return await value if inspect.isawaitable(value) else value
+    return await contract.invoke(block, arguments)
 
   @classmethod
   def match_media_type(cls, media_type: str | None) -> ResolverType | None:
@@ -242,39 +350,20 @@ class ResolverManager:
 
     Evidence precedence and generic/file fallback remain extension-owned.
     """
-    if media_type is None:
-      return None
-    normalized = media_type.partition(";")[0].strip().lower()
-    if not normalized or normalized in {
-      "application/octet-stream",
-      "binary/octet-stream",
-      "application/binary",
-    }:
-      return None
-
-    exact = {
-      "text/plain": "core.text.v1",
-      "text/markdown": "core.markdown.v1",
-      "text/html": "core.html.v1",
-      "application/xhtml+xml": "core.html.v1",
-      "application/pdf": "core.pdf.v1",
-      "application/epub+zip": "core.epub.v1",
-      "application/zip": "core.zip.v1",
-      "application/x-zip-compressed": "core.zip.v1",
-    }
-    resolver_id = exact.get(normalized)
-    if resolver_id is None:
-      family = normalized.partition("/")[0]
-      resolver_id = {
-        "image": "core.image.v1",
-        "audio": "core.audio.v1",
-        "video": "core.video.v1",
-      }.get(family)
+    mime = (media_type or "").partition(";")[0].strip().lower()
+    resolver_id = _MEDIA_TYPES.get(mime) or _MEDIA_TYPES.get(mime.partition("/")[0])
     return resolver_id if resolver_id in cls.RESOLVER_CLS else None
 
 
 SolvedContentTV = typing.TypeVar("SolvedContentTV")
 RawContentTV = typing.TypeVar("RawContentTV")
+_Refresh = typing.Annotated[bool, pydantic.Field(description="Reread current content.")]
+_MaterializeMissing = typing.Annotated[
+  pydantic.StrictBool,
+  pydantic.Field(
+    description="Fetch or create missing content. May save data or incur model costs."
+  ),
+]
 _UNSET = object()
 
 
@@ -301,6 +390,13 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   vector_index: typing.ClassVar[bool] = True
   media_kind: typing.ClassVar[str | None] = None
 
+  async def media_input(self) -> tuple[str, bytes] | None:
+    """A media reader may need to fetch material that has never been stored."""
+    with execution_scope(type(self)) as active:
+      if not active:
+        raise UnsupportedResolverCapability(self.__rsotype__, "media acquisition here")
+      return await self.read_media()
+
   async def read_media(self) -> tuple[str, bytes] | None:
     """Return the original through the configured storage or source reader."""
     if not self.media_kind:
@@ -311,21 +407,25 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   draft_description: typing.ClassVar[str | None] = None
   draft_input_model: typing.ClassVar[type[pydantic.BaseModel] | None] = None
   has_external_methods: typing.ClassVar[bool] = False
-  # Lexical text is independent of whether this read creates child blocks.
+  # Preserve the legacy Peer marker for separately extracted text.
   materializes_lexical_children: typing.ClassVar[bool] = False
-  _read_methods: typing.ClassVar[dict[str, ResolverMethodContract] | None] = None
+  # Internal operations stay local even when every parameter has a JSON schema.
+  local_methods: typing.ClassVar[frozenset[str]] = frozenset({"get_existing_async"})
+  _read_methods: typing.ClassVar[Mapping[str, _BoundRead] | None] = None
   _discovery_lock = RLock()
 
   @classmethod
-  def _methods(cls) -> dict[str, ResolverMethodContract]:
+  def _methods(cls) -> Mapping[str, _BoundRead]:
     """Build once per concrete implementation, never per Block or persisted ID."""
     with cls._discovery_lock:
       if cls._read_methods is not None:
         return cls._read_methods
-      methods: dict[str, ResolverMethodContract] = {}
+      methods: dict[str, _BoundRead] = {}
       complete = True
       for name, function in inspect.getmembers(cls, predicate=inspect.isfunction):
-        if not name.startswith(("get_", "read_")):
+        if not name.startswith(("get_", "read_")) or name in cls.local_methods:
+          continue
+        if function is Resolver.read_media and not cls.media_kind:
           continue
         try:
           methods[name] = _read_contract(cls, name, function)
@@ -334,20 +434,23 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
           complete = False
         except (TypeError, pydantic.PydanticSchemaGenerationError):
           continue
+      table = MappingProxyType(methods)
       if complete:
-        cls._read_methods = methods
-      return methods
+        cls._read_methods = table
+      return table
 
   async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
     """Describe explicit external reads without contacting an external provider."""
     return ()
 
-  def __init_subclass__(cls, rso_type: str, **kwargs) -> None:
+  def __init_subclass__(cls, rso_type: str | None, **kwargs) -> None:
     cls._read_methods = None
-    cls._discovery_lock = RLock()
-    cls.__rsotype__ = rso_type
-    ResolverManager.register_resolver(cls)
-    return super().__init_subclass__(**kwargs)
+    if rso_type is not None:
+      cls.__rsotype__ = rso_type
+      if inputs := declared_models(cls, Draftable):
+        (cls.draft_input_model,) = inputs
+      ResolverManager.register_resolver(cls)
+    super().__init_subclass__(**kwargs)
 
   def __init__(self, block: BlockModel, relations: Opt[tuple[RelationModel, ...]] = None):
     """Should never override __init__ in subclasses, use __post_init__ instead.
@@ -356,9 +459,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     :param relations: Relations of the block.
     """
     self._block = block
-    self.__relations: dict[tuple[bool, bool], tuple[RelationModel, ...]] = {}
-    if relations is not None:
-      self.__relations[(True, True)] = relations
+    self.__relations = relations
     self.__solved_content: SolvedContentTV | object = _UNSET
     """Solved content is the content the resolver really works with,
     commonly from raw content.
@@ -371,17 +472,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     self.__post_init__(inline_content)
 
   def __post_init__(self, raw_content: Opt[RawContentTV] = None) -> None:
-    """Subclass post-initialization hook.
-
-    It's suggest to set __solved_content here if possible:
-    ```python
-    async def __post_init__(self, raw_content):
-      if raw_content is not None:
-        ... # anyhow from raw_content
-        self.set_solved_content(solved_content)
-    ```
-    """
-    ...
+    """Optionally decode inline content. Storage pointers arrive as None."""
 
   @property
   def block_id(self) -> BlockID:
@@ -391,9 +482,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_raw_content(
     self,
     *,
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
+    refresh: _Refresh = False,
   ) -> RawContentTV:
     """Read hydrated content: text or bytes, not a storage pointer."""
     return typing.cast(
@@ -413,15 +502,12 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_solved_content(
     self,
     *,
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
-    materialize_missing: typing.Annotated[
-      bool, pydantic.Field(description="Allow creation of missing derived information.")
-    ] = True,
+    refresh: _Refresh = False,
+    materialize_missing: _MaterializeMissing = False,
   ) -> SolvedContentTV:
     """Read the Resolver's typed interpretation of content."""
-    if refresh or self.__solved_content is _UNSET:
+    # An earlier read may have found only metadata. Honor an explicit acquisition.
+    if refresh or materialize_missing or self.__solved_content is _UNSET:
       with execution_scope(type(self)) as active:
         self.__solved_content = await self._get_solved_content(
           refresh=refresh, materialize_missing=materialize_missing and active
@@ -432,7 +518,7 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedContentTV:
     del materialize_missing
     return typing.cast(
@@ -455,29 +541,26 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
     refresh: bool = False,
   ) -> tuple[RelationModel, ...]:
     """Read direct relations of this Block."""
-    key = (include_in, include_out)
-    if refresh or key not in self.__relations:
-      all_relations = None if refresh else self.__relations.get((True, True))
-      if all_relations is not None:
-        self.__relations[key] = tuple(
-          relation
-          for relation in all_relations
-          if (include_in and relation.to_ == self.block_id)
-          or (include_out and relation.from_ == self.block_id)
-        )
-      else:
-        self.__relations[key] = await RelationService.get(
-          block_id=self.block_id,
-          include_in=include_in,
-          include_out=include_out,
-        )
-    return self.__relations[key]
+    if not include_in and not include_out:
+      return ()
+    both = include_in and include_out
+    if not refresh and self.__relations is not None:
+      if both:
+        return self.__relations
+      return tuple(
+        edge
+        for edge in self.__relations
+        if (edge.to_block_id if include_in else edge.from_block_id) == self.block_id
+      )
 
-  @classmethod
-  def create_block(cls, content, storage: Opt[StorageID] = None) -> BlockForm: ...
-
-  @classmethod
-  def create_graph(cls, *args, **kwargs) -> StarsGraphForm: ...
+    relations = await RelationService.get(
+      block_id=self.block_id, include_in=include_in, include_out=include_out
+    )
+    if both:
+      self.__relations = relations
+    elif refresh:
+      self.__relations = None
+    return relations
 
   @abc.abstractmethod
   async def get_text(
@@ -487,12 +570,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       TextProjectionContext,
       pydantic.Field(description="Lexical projection is Block-local and non-recursive."),
     ] = "default",
-    refresh: typing.Annotated[
-      bool, pydantic.Field(description="Reread current content.")
-    ] = False,
-    materialize_missing: typing.Annotated[
-      bool, pydantic.Field(description="Allow creation of missing derived information.")
-    ] = True,
+    refresh: _Refresh = False,
+    materialize_missing: _MaterializeMissing = False,
   ) -> str | None:
     """Read a text projection; unsupported, absent and empty are distinct."""
     ...
@@ -505,3 +584,61 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   async def get_existing_async(self, blocks: BlockRepository) -> Opt[BlockModel]:
     """Reconcile the exact resolver/content identity in the caller's transaction."""
     return await blocks.find_content(self._block.resolver, self._block.content)
+
+
+class JSONResolver[Content: pydantic.BaseModel](
+  Resolver[Content, str | bytes], rso_type=None
+):
+  """One JSON document is the complete solved content, without relation reads."""
+
+  content_model: typing.ClassVar[type[pydantic.BaseModel]]
+  decode_inline: typing.ClassVar[bool] = True
+
+  def __init_subclass__(cls, rso_type: str | None, **kwargs) -> None:
+    if rso_type is not None:
+      base = next(parent for parent in cls.__bases__ if issubclass(parent, JSONResolver))
+      cls.content_model = input_model(cls, base, getattr(cls, "content_model", None))
+    super().__init_subclass__(rso_type=rso_type, **kwargs)
+
+  @classmethod
+  def decode_json(cls, raw: str | bytes) -> Content:
+    return typing.cast(Content, cls.content_model.model_validate_json(raw))
+
+  def __post_init__(self, raw_content: str | bytes | None = None) -> None:
+    if self.decode_inline and raw_content is not None:
+      self.set_solved_content(self.decode_json(raw_content))
+
+  async def _get_solved_content(
+    self, *, refresh: bool = False, materialize_missing: bool = False
+  ) -> Content:
+    del materialize_missing
+    return self.decode_json(await self.get_raw_content(refresh=refresh))
+
+
+class DocumentResolver[Content: pydantic.BaseModel, Text: str | None](
+  JSONResolver[Content], rso_type=None
+):
+  """Text and label are pure projections of a single stored document."""
+
+  @abc.abstractmethod
+  def text_from(self, content: Content, /) -> Text: ...
+
+  @abc.abstractmethod
+  def label_from(self, content: Content, /) -> str: ...
+
+  async def get_text(
+    self,
+    *,
+    context: TextProjectionContext = "default",
+    refresh: bool = False,
+    materialize_missing: bool = False,
+  ) -> Text:
+    content = await self.get_solved_content(
+      refresh=refresh, materialize_missing=materialize_missing
+    )
+    return self.text_from(content)
+
+  async def get_label(self, *, refresh: bool = False) -> str:
+    return self.label_from(
+      await self.get_solved_content(refresh=refresh, materialize_missing=False)
+    )

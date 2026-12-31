@@ -1,43 +1,24 @@
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from uuid import uuid4
 
 import aiohttp
-import pydantic
-import sqlmodel
 from alibabacloud_oss_v2.signer.v4 import SignerV4
 from alibabacloud_oss_v2.types import Credentials, HttpRequest, SigningContext
 from yarl import URL
 
+from inkcre_core.database_contract.storage import (
+  AliyunOSSStorageConfig as AliyunOSSStorageConfig,
+  BUCKET_PATTERN as BUCKET_PATTERN,
+  REGION_PATTERN as REGION_PATTERN,
+  PREFIX_PATTERN as PREFIX_PATTERN,
+  PREFIX_MAX_LENGTH as PREFIX_MAX_LENGTH,
+)
 from inkcre_core.persistence.info_base.storage import StorageRepository
-from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
+from inkcre_core.utils.base import http_ssl_context
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import (
-  DEFAULT_MAX_RESPONSE_BYTES,
-  StorageContentTooLargeError,
-  read_response_bytes,
-)
+from .http import check_storage_size, read_response_bytes
 from .remote import RemoteObjectNotFound, StorageRequestError
-
-
-BUCKET_PATTERN = r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
-REGION_PATTERN = r"^[a-z0-9]+(-[a-z0-9]+)+$"
-PREFIX_PATTERN = r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$"
-PREFIX_MAX_LENGTH = 986
-
-
-class AliyunOSSStorageConfig(sqlmodel.SQLModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  bucket: str = pydantic.Field(pattern=BUCKET_PATTERN)
-  region: str = pydantic.Field(pattern=REGION_PATTERN)
-  prefix: str = pydantic.Field(pattern=PREFIX_PATTERN, max_length=PREFIX_MAX_LENGTH)
-  access_key_id: str = pydantic.Field(min_length=1)
-  secret_access_key: pydantic.SecretStr = pydantic.Field(min_length=1)
-  session_token: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-  timeout: int = pydantic.Field(default=30, gt=0, strict=True)
-  max_bytes: int = pydantic.Field(default=DEFAULT_MAX_RESPONSE_BYTES, gt=0, strict=True)
 
 
 class AliyunOSSStorage(
@@ -70,10 +51,7 @@ class AliyunOSSStorage(
       return await read_response_bytes(response, self._config.max_bytes)
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
+    check_storage_size(len(content), self._config.max_bytes)
     pointer = str(uuid4())
     async with self._request("PUT", pointer, content=content) as response:
       if response.status != 200:
@@ -95,10 +73,9 @@ class AliyunOSSStorage(
         raise StorageRequestError("OSS DELETE", response.status)
     return True
 
-  @asynccontextmanager
-  async def _request(
+  def _request(
     self, method: str, pointer: str, *, content: bytes | None = None
-  ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
     config = self._config
     key = f"{config.prefix}/{self.serialize_pointer(pointer)}"
     url = self._endpoint.with_path(f"/{key}")
@@ -119,11 +96,12 @@ class AliyunOSSStorage(
         credentials=self._credentials,
       )
     )
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
-      timeout=aiohttp.ClientTimeout(total=config.timeout),
-    ) as session:
-      async with session.request(
-        method, url, data=content, headers=request.headers.items(), allow_redirects=False
-      ) as response:
-        yield response
+    return aiohttp.request(
+      method,
+      url,
+      data=content,
+      headers=request.headers.items(),
+      allow_redirects=False,
+      timeout=aiohttp.ClientTimeout(total=self._config.timeout),
+      ssl=http_ssl_context(),
+    )

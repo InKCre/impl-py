@@ -1,6 +1,7 @@
 """Shared HTTP Peer contract for ranked retrieval."""
 
-from pydantic import ValidationError
+from typing import override
+from inkcre_core.business.peer.delegation import PeerCall
 
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.feature_retrieval import (
@@ -8,7 +9,7 @@ from inkcre_core.schemas.feature_retrieval import (
   FeatureQuery,
   FeatureResult,
 )
-from inkcre_core.schemas.peer import PeerProtocolRequest, PeerProtocolResponse, PeerRef
+from inkcre_core.schemas.peer import PeerRef
 
 
 class RetrievalDelegationError(RuntimeError):
@@ -18,6 +19,17 @@ class RetrievalDelegationError(RuntimeError):
     super().__init__(f"Feature retrieval Peer returned {reason}")
 
 
+class _FeatureCall(PeerCall):
+  @override
+  def _rejected(self, status: int | None = None) -> RetrievalDelegationError:
+    return RetrievalDelegationError(status)
+
+
+feature_call = _FeatureCall(
+  FEATURE_RETRIEVAL_CAPABILITY, "Feature retrieval", RetrievalDelegationError
+)
+
+
 async def delegate_features(
   request: FeatureQuery, route_to_peer: PeerRef
 ) -> FeatureResult | None:
@@ -25,16 +37,6 @@ async def delegate_features(
   if route_to_peer == PeerManager.get_current_peer_ref():
     return None
 
-  payload = PeerProtocolRequest(body=request.model_dump(mode="json", exclude_none=True))
-  result = await PeerManager.delegate(
-    FEATURE_RETRIEVAL_CAPABILITY,
-    payload.model_dump(mode="json", exclude_unset=True),
-    route_to_peer=route_to_peer,
+  return await feature_call.result(
+    route_to_peer, request.model_dump(mode="json", exclude_none=True), FeatureResult
   )
-  try:
-    response = PeerProtocolResponse.model_validate(result)
-    if response.status != 200:
-      raise RetrievalDelegationError(response.status)
-    return FeatureResult.model_validate(response.body)
-  except ValidationError as error:
-    raise RetrievalDelegationError() from error

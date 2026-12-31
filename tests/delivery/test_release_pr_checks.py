@@ -1,12 +1,8 @@
 import json
-import os
-from pathlib import Path
-import subprocess
-
 import pytest
 
+from tests.delivery.command_stubs import run_script
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts/automation/release_pr_checks.sh"
 HEAD = "a" * 40
 REPO = "example/core"
 WORKFLOWS = ("ci.yml", "branching-database.yml", "preview-build.yml")
@@ -30,71 +26,71 @@ def run_data(run_id, workflow, **fields):
 
 @pytest.fixture
 def fake_github(tmp_path):
-  cli = tmp_path / "gh"
-  cli.write_text("""#!/bin/sh
-case "$*" in
-  'pr list --base main --head release/next --state open '*)
-    head="$PR_HEAD"
-    if test -f "$APPROVED" && test "$CHANGE_PR" = yes; then
-      head=changed
-    fi
-    jq -n --arg head "$head" '{number: 42, createdAt: "2026-12-25T00:09:00Z",
-        headRefOid: $head, isCrossRepository: false}' ;;
-  'pr list --head release/next --state open --limit 2 '*)
-    other_pr=no
-    if test "$OTHER_PR" = yes ||
-      { test "$OTHER_PR" = after_approval && test -f "$APPROVED"; }; then
-      other_pr=yes
-    fi
-    jq -n --arg head "$PR_HEAD" --arg other_pr "$other_pr" '
-      [{number: 42, baseRefName: "main", headRefOid: $head, isCrossRepository: false}]
-      | if $other_pr == "yes" then . + [.[0] | .number = 43 | .baseRefName = "staging"]
-        else . end' ;;
-  'api graphql --paginate '*)
-    test "$4 $5 $6 $7 $8 $9" = "-f owner=example -f repo=core -f head=$HEAD" || exit 89
-    # An installed app's organization can block this field with an IP allow list.
-    case "${11}" in *'app {'*) echo 'gh: IP allow list enabled' >&2; exit 1 ;; esac
-    if test -f "$POLLS"; then
-      polls="$(cat "$POLLS")"
-    else
-      polls=0
-    fi
-    printf '%s' "$((polls + 1))" > "$POLLS"
-    shift 11
-    test "$1" = --jq || exit 89
-    jq -c --argjson polls "$polls" --arg stagger "$STAGGER" '
-      map(select($stagger != "yes" or .id > 3 or (.id - 1) * 4 <= $polls))
-      | map({workflowRun: {databaseId: .id}})
-      | . + [{workflowRun: null}]
-      | {data: {repository: {object: {checkSuites: {nodes: .}}}}}
-    ' <<EOF | jq -r "$2"
+  (tmp_path / "bash_env").write_text(r"""
+gh() (
+  set +u
+  case "$*" in
+    'pr list --base main --head release/next --state open '*)
+      head="$PR_HEAD"
+      if test -f "$APPROVED" && test "$CHANGE_PR" = yes; then
+        head=changed
+      fi
+      jq -n --arg head "$head" '{number: 42, createdAt: "2026-12-25T00:09:00Z",
+          headRefOid: $head, isCrossRepository: false}' ;;
+    'pr list --head release/next --state open --limit 2 '*)
+      other_pr=no
+      if test "$OTHER_PR" = yes ||
+        { test "$OTHER_PR" = after_approval && test -f "$APPROVED"; }; then
+        other_pr=yes
+      fi
+      jq -n --arg head "$PR_HEAD" --arg other_pr "$other_pr" '
+        [{number: 42, baseRefName: "main", headRefOid: $head, isCrossRepository: false}]
+        | if $other_pr == "yes" then . + [.[0] | .number = 43 | .baseRefName = "staging"]
+          else . end' ;;
+    'api graphql --paginate '*)
+      test "$4 $5 $6 $7 $8 $9" = "-f owner=example -f repo=core -f head=$HEAD" || exit 89
+      # An installed app's organization can block this field with an IP allow list.
+      case "${11}" in *'app {'*) echo 'gh: IP allow list enabled' >&2; exit 1 ;; esac
+      if test -f "$POLLS"; then
+        polls="$(<"$POLLS")"
+      else
+        polls=0
+      fi
+      printf '%s' "$((polls + 1))" > "$POLLS"
+      shift 11
+      test "$1" = --jq || exit 89
+      jq -c --argjson polls "$polls" --arg stagger "$STAGGER" '
+        map(select($stagger != "yes" or .id > 3 or (.id - 1) * 4 <= $polls))
+        | map({workflowRun: {databaseId: .id}})
+        | . + [{workflowRun: null}]
+        | {data: {repository: {object: {checkSuites: {nodes: .}}}}}
+      ' <<EOF | jq -r "$2"
 $RUNS
 EOF
-    ;;
-  'api repos/example/core/actions/runs/'*)
-    id="${2##*/}"
-    ids=""
-    if test -f "$APPROVED" && test "$STICKY" != yes; then
-      ids="$(awk -F/ '{print $(NF-1)}' "$APPROVED")"
-    fi
-    polls="$(cat "$POLLS")"
-    jq -ce --arg id "$id" --arg ids "$ids" --arg flap "$FLAP" --argjson polls "$polls" '
-      .[] | select((.id | tostring) == $id)
-      | if ($ids | split("\n") | index($id)) != null
-        then .status = "queued" | .conclusion = null else . end
-      | if $flap == "yes" and $polls < 20 and $polls % 2 == 0
-        then .status = "requested" else . end' <<EOF
+      ;;
+    'api repos/example/core/actions/runs/'*)
+      id="${2##*/}"
+      ids=""
+      if test -f "$APPROVED" && test "$STICKY" != yes; then
+        ids="$(awk -F/ '{print $(NF-1)}' "$APPROVED")"
+      fi
+      polls="$(<"$POLLS")"
+      jq -ce --arg id "$id" --arg ids "$ids" --arg flap "$FLAP" --argjson polls "$polls" '
+        .[] | select((.id | tostring) == $id)
+        | if ($ids | split("\n") | index($id)) != null
+          then .status = "queued" | .conclusion = null else . end
+        | if $flap == "yes" and $polls < 20 and $polls % 2 == 0
+          then .status = "requested" else . end' <<EOF
 $RUNS
 EOF
-    ;;
-  'api --method POST repos/example/core/actions/runs/'*'/approve')
-    printf '%s\n' "$4" >> "$APPROVED"
-    test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
-  *) exit 88 ;;
-esac
-""")
-  cli.chmod(0o700)
-  (tmp_path / "bash_env").write_text("""sleep() { SECONDS=$((SECONDS + 120)); }
+      ;;
+    'api --method POST repos/example/core/actions/runs/'*'/approve')
+      printf '%s\n' "$4" >> "$APPROVED"
+      test "${4#*/runs/}" != "${FAIL_ID:-never}/approve" ;;
+    *) exit 88 ;;
+  esac
+)
+sleep() { SECONDS=$((SECONDS + 120)); }
 jq() {
   if [[ "${FAIL_WAITING_IDS:-}" == yes &&
         "$2" == '.[] | select(.waiting) | .id | numbers' ]]; then
@@ -125,10 +121,11 @@ def selected_runs():
 
 def approval(fake_dir, runs, **scenario):
   log = fake_dir / "approved"
-  result = subprocess.run(  # noqa: S603
-    ["bash", str(SCRIPT), HEAD],
+  result = run_script(
+    fake_dir,
+    "release_pr_checks.sh",
+    HEAD,
     env={
-      "PATH": f"{fake_dir}:{os.environ['PATH']}",
       "GH_REPO": REPO,
       "HEAD": HEAD,
       "PR_HEAD": HEAD,
@@ -138,9 +135,6 @@ def approval(fake_dir, runs, **scenario):
       "BASH_ENV": str(fake_dir / "bash_env"),
       **scenario,
     },
-    capture_output=True,
-    text=True,
-    check=False,
   )
   ids = (
     [path.split("/")[-2] for path in log.read_text().splitlines()] if log.exists() else []
@@ -154,11 +148,30 @@ def test_starts_only_waiting_original_pr_runs_for_current_head(fake_github):
   assert ids == ["2", "3"]
 
 
-def test_does_not_approve_if_open_pr_points_to_another_head(fake_github):
-  result, ids = approval(fake_github, selected_runs(), PR_HEAD="b" * 40)
+@pytest.mark.parametrize(
+  "scenario,reason,approved",
+  [
+    ({"PR_HEAD": "b" * 40}, "does not point", []),
+    ({"CHANGE_PR": "yes"}, "PR changed", ["2"]),
+    ({"OTHER_PR": "yes"}, "branching-database.yml: not found", []),
+    ({"OTHER_PR": "after_approval"}, "preview-build.yml: not found", ["2"]),
+    ({"STICKY": "yes"}, "leave approval", ["2", "3"]),
+    ({"FAIL_ID": "2"}, "rejected approval for pull_request run 2", ["2"]),
+  ],
+  ids=[
+    "wrong-head",
+    "new-head-after-approval",
+    "shared-head",
+    "shared-after-approval",
+    "still-waiting",
+    "api-rejection",
+  ],
+)
+def test_approval_stops_at_the_first_unsafe_run(fake_github, scenario, reason, approved):
+  result, ids = approval(fake_github, selected_runs(), **scenario)
   assert result.returncode != 0
-  assert "does not point" in result.stderr
-  assert ids == []
+  assert reason in result.stderr
+  assert ids == approved
 
 
 def test_missing_workflow_does_not_leave_a_partially_started_set(fake_github):
@@ -178,38 +191,11 @@ def test_missing_workflow_does_not_leave_a_partially_started_set(fake_github):
   assert ids == []
 
 
-def test_reports_approval_api_rejection_without_starting_more_runs(fake_github):
-  result, ids = approval(fake_github, selected_runs(), FAIL_ID="2")
-  assert result.returncode != 0
-  assert ids == ["2"]
-
-
-def test_approval_request_is_not_success_until_runs_leave_waiting(fake_github):
-  result, ids = approval(fake_github, selected_runs(), STICKY="yes")
-  assert result.returncode != 0
-  assert "leave approval" in result.stderr
-  assert ids == ["2", "3"]
-
-
 def test_progress_extends_the_wait_beyond_the_initial_window(fake_github):
   runs = [run_data(index, workflow) for index, workflow in enumerate(WORKFLOWS, 1)]
   result, ids = approval(fake_github, runs, STAGGER="yes")
   assert result.returncode == 0, result.stderr
   assert ids == ["1", "2", "3"]
-
-
-def test_revalidates_pr_before_each_approval(fake_github):
-  result, ids = approval(fake_github, selected_runs(), CHANGE_PR="yes")
-  assert result.returncode != 0
-  assert "PR changed" in result.stderr
-  assert ids == ["2"]
-
-
-def test_waits_for_pr_links_when_another_base_shares_the_head(fake_github):
-  result, ids = approval(fake_github, selected_runs(), OTHER_PR="yes")
-  assert result.returncode != 0
-  assert "branching-database.yml: not found" in result.stderr
-  assert ids == []
 
 
 def test_approves_runs_linked_to_main_pr_when_head_is_shared(fake_github):
@@ -221,13 +207,6 @@ def test_approves_runs_linked_to_main_pr_when_head_is_shared(fake_github):
   result, ids = approval(fake_github, runs, OTHER_PR="yes")
   assert result.returncode == 0, result.stderr
   assert ids == ["1", "2", "3"]
-
-
-def test_rechecks_unlinked_scope_before_each_approval(fake_github):
-  result, ids = approval(fake_github, selected_runs(), OTHER_PR="after_approval")
-  assert result.returncode != 0
-  assert "preview-build.yml: not found" in result.stderr
-  assert ids == ["2"]
 
 
 def test_stops_at_total_limit_even_when_state_keeps_changing(fake_github):

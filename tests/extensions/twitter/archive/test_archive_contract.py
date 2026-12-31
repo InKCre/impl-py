@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from pathlib import Path
 from typing import Any
 
 import pydantic
@@ -27,12 +26,6 @@ from extensions.twitter.x_monkey import (
   encode_submission,
   export_record,
 )
-
-
-@pytest.fixture
-def full_archive() -> dict[str, Any]:
-  fixture_path = Path(__file__).parent / "fixtures" / "native_archive.json"
-  return json.loads(fixture_path.read_text(encoding="utf-8"))
 
 
 def test_native_batch_preserves_complete_source_and_field_presence(full_archive):
@@ -95,13 +88,6 @@ def test_fixed_protocol_roundtrips_through_owned_facts_and_neutral_results(full_
   assert replayed.summary.unchanged == 3
 
 
-def test_capture_batch_does_not_inherit_remote_request_limits(full_archive):
-  records = {"posts": [full_archive["posts"][0]] * 1001}
-  assert len(TwitterBatch.model_validate(records).posts) == 1001
-  with pytest.raises(pydantic.ValidationError):
-    ArchiveBatch.model_validate(records)
-
-
 def test_fixed_export_projects_additive_native_fields_and_retains_open_json(full_archive):
   class ExtendedText(RichText):
     readingHint: str
@@ -138,6 +124,7 @@ def test_ids_are_positive_decimal_strings(invalid_id):
     (("users", 0, "counts", "likes"), -1),
     (("users", 0, "counts", "likes"), 1.0),
     (("users", 0, "counts", "likes"), "1"),
+    (("posts", 0, "createdAt"), None),
     (("posts", 0, "createdAt"), "2026-02-29T00:00:00Z"),
     (("posts", 0, "createdAt"), "2026-10-19T00:00:00.123Z"),
     (("posts", 0, "createdAt"), "2026-10-19T00:00:00+00:00"),
@@ -176,14 +163,16 @@ def test_invalid_native_records_fail_instead_of_coercing_or_discarding(
 
 
 @pytest.mark.parametrize("kind", ["users", "posts", "media"])
-def test_query_and_submission_have_per_kind_limits(full_archive, kind):
+def test_only_wire_requests_limit_each_kind_to_1000(full_archive, kind):
+  record = full_archive[kind][0]
   assert len(getattr(ArchiveQuery.model_validate({kind: ["1"] * 1000}), kind)) == 1000
   with pytest.raises(pydantic.ValidationError):
     ArchiveQuery.model_validate({kind: ["1"] * 1001})
-  record = full_archive[kind][0]
   assert len(getattr(ArchiveBatch.model_validate({kind: [record] * 1000}), kind)) == 1000
   with pytest.raises(pydantic.ValidationError):
     ArchiveBatch.model_validate({kind: [record] * 1001})
+  native = TwitterBatch.model_validate({kind: [record] * 1001})
+  assert len(getattr(native, kind)) == 1001
 
 
 def test_query_submit_and_session_wire_roundtrip(full_archive):
@@ -213,8 +202,6 @@ def test_query_submit_and_session_wire_roundtrip(full_archive):
     "account_url": None,
   }
   assert SessionResponse.model_validate(session).model_dump(mode="json") == session
-  with pytest.raises(pydantic.ValidationError):
-    ArchivePost.model_validate({"id": "31", "authorId": "17", "createdAt": None})
 
 
 def test_merge_is_recursive_replaces_arrays_and_does_not_mutate_inputs():
@@ -240,8 +227,11 @@ def test_merge_is_recursive_replaces_arrays_and_does_not_mutate_inputs():
   assert incoming == old_incoming
 
 
+type Observation = dict[str, pydantic.JsonValue]
+
+
 def test_counter_observations_merge_independently_and_compare_instants():
-  existing: dict[str, Any] = {
+  existing: Observation = {
     "counts": {"likes": 10, "views": 100, "quotes": 3},
     "countsObservedAt": {
       "likes": "2026-10-19T01:00:00.900Z",
@@ -273,7 +263,7 @@ def test_counter_observations_merge_independently_and_compare_instants():
 
 
 def test_untimed_changes_remove_only_the_changed_counters_previous_time():
-  existing: dict[str, Any] = {
+  existing: Observation = {
     "counts": {"likes": 10, "views": 100},
     "countsObservedAt": {"likes": "2026-10-19T01:00:00Z", "views": "2026-10-19T01:00:00Z"},
   }
@@ -287,30 +277,23 @@ def test_untimed_changes_remove_only_the_changed_counters_previous_time():
 
 
 def test_equal_counts_keep_new_observation_metadata_and_replay_is_unchanged():
-  existing: dict[str, Any] = {
+  existing: Observation = {
     "counts": {"likes": 10},
     "countsObservedAt": {"likes": "2026-10-19T01:00:00Z"},
   }
-  incoming: dict[str, Any] = {
-    "counts": {"likes": 10},
-    "countsObservedAt": {"likes": "2026-10-19T01:00:00.001Z"},
-  }
-  merged = merge_archive_record(existing, incoming)
-  assert merged == incoming
-  assert merged != existing
-  assert merge_archive_record(merged, incoming) == merged
-  assert (
-    merge_archive_record(existing, {"countsObservedAt": incoming["countsObservedAt"]})
-    == existing
-  )
+  times: Observation = {"countsObservedAt": {"likes": "2026-10-19T01:00:00.001Z"}}
+  incoming: Observation = {**existing, **times}
+  assert merge_archive_record(existing, times) == existing
+  assert merge_archive_record(existing, incoming) == incoming
+  assert merge_archive_record(incoming, incoming) == incoming
 
 
 def test_capture_time_comparison_matches_javascript_millisecond_precision():
-  existing: dict[str, Any] = {
+  existing: Observation = {
     "counts": {"likes": 10},
     "countsObservedAt": {"likes": "2026-10-19T01:00:00.1009Z"},
   }
-  incoming: dict[str, Any] = {
+  incoming: Observation = {
     "counts": {"likes": 11},
     "countsObservedAt": {"likes": "2026-10-19T01:00:00.1001Z"},
   }

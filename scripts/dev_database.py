@@ -4,9 +4,10 @@ from collections.abc import Mapping
 import datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 import argparse
 import json
 import re
@@ -24,14 +25,14 @@ from scripts.dev_database_provider import (
   ProviderDiagnostics,
   available_port,
   close_database_access,
+  control_socket,
   database_access_ready,
   diagnose_database_provider,
   iter_build_context_files,
   open_database_access,
-  quote_environment_value,
   resolve_database_provider,
-  run_database_compose,
-  same_database_provider,
+  ComposeProject,
+  write_runtime_file,
 )
 
 
@@ -39,12 +40,6 @@ STATE_FORMAT = 1
 PROFILE_FORMAT = 1
 OWNER_REPOSITORY = "InKCre/impl-py"
 DEVELOPMENT_PEER_ID = "00000000-0000-4000-8000-000000000002"
-DEVELOPMENT_CAPABILITIES = {
-  "core.extension.management.v2": "/extension-management/v2",
-  "core.organization.rumination.v1": "/organization/ruminate",
-  "core.feature_retrieval.v1": "/retrieval/features",
-  "core.retrieval_program.v4": "/retrieval/programs",
-}
 INSTANCE_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 
 
@@ -81,19 +76,26 @@ def _source_revision() -> str:
   return result.stdout.strip()
 
 
-def _source_fingerprint() -> str:
+def _source_fingerprint(context: Path | None = None) -> str:
+  """Hash the same bytes we stage for Docker, without exposing the worktree."""
   digest = sha256()
   runtime_paths = [PROJECT_ROOT / "docker-compose.yml", *iter_build_context_files()]
   for path in sorted(runtime_paths):
     relative_path = path.relative_to(PROJECT_ROOT)
     digest.update(str(relative_path).encode())
     digest.update(b"\0")
-    digest.update(path.read_bytes())
+    content = path.read_bytes()
+    if context is not None and relative_path != Path("docker-compose.yml"):
+      target = context / relative_path
+      target.parent.mkdir(parents=True, exist_ok=True)
+      target.write_bytes(content)
+      shutil.copymode(path, target)
+    digest.update(content)
     digest.update(b"\0")
   return digest.hexdigest()
 
 
-def _refresh_artifact_state(state: dict[str, Any]) -> None:
+def _refresh_artifact_state(state: dict[str, Any], context: Path) -> None:
   from app.database_contract.readiness import get_repository_heads
   from inkcre_core.database_contract.constants import CONTRACT_REVISION
 
@@ -101,7 +103,7 @@ def _refresh_artifact_state(state: dict[str, Any]) -> None:
   state["contract_revision"] = CONTRACT_REVISION
   state["migration_head"] = get_repository_heads()[0]
   state["source_revision"] = source_revision
-  source_fingerprint = _source_fingerprint()
+  source_fingerprint = _source_fingerprint(context)
   state["source_fingerprint"] = source_fingerprint
   state["core_image"] = (
     f"inkcre-core-py-development:{state['identity']}-{source_revision[:12]}-{source_fingerprint}"
@@ -120,14 +122,19 @@ def _provider_from_state(state: Mapping[str, Any]) -> DatabaseProvider:
   )
 
 
-def _write_runtime_files(
-  state: dict[str, Any],
-  credentials: dict[str, str | int],
-) -> None:
-  directory = _runtime_directory(str(state["identity"]))
-  directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _provenance(state: Mapping[str, Any]) -> dict[str, str]:
+  return {
+    "instance": state["identity"],
+    "owner_repository": OWNER_REPOSITORY,
+    "compose_project": state["project"],
+    "docker_daemon_id": state["docker"]["daemon_id"],
+    "source_revision": state["source_revision"],
+    "source_fingerprint": state["source_fingerprint"],
+  }
 
-  profile = {
+
+def _profile(state: Mapping[str, Any]) -> dict[str, Any]:
+  return {
     "format": PROFILE_FORMAT,
     "environment": "development",
     "database_contract": {
@@ -135,14 +142,7 @@ def _write_runtime_files(
       "migration_head": state["migration_head"],
       "protocol_schema": "inkcre",
     },
-    "runtime": {
-      "instance": state["identity"],
-      "owner_repository": OWNER_REPOSITORY,
-      "compose_project": state["project"],
-      "docker_daemon_id": state.get("docker", {}).get("daemon_id"),
-      "source_revision": state["source_revision"],
-      "source_fingerprint": state["source_fingerprint"],
-    },
+    "runtime": _provenance(state),
     "core": {
       "peer_id": DEVELOPMENT_PEER_ID,
       "url": state["urls"]["core"],
@@ -160,37 +160,31 @@ def _write_runtime_files(
       "required_claims": ["role", "iss", "aud", "iat", "exp"],
     },
   }
+
+
+def _configure_compose(
+  state: Mapping[str, Any], credentials: Mapping[str, Any], context: Path
+) -> ComposeProject:
   published_ports = (
     state["local_ports"]
     if state["provider"]["kind"] == "local"
     else {"postgres": 0, "core": 0, "postgrest": 0}
   )
   environment = {
-    "INKCRE_COMPOSE_PROJECT_NAME": state["project"],
-    "INKCRE_BUILD_CONTEXT": (
-      str(PROJECT_ROOT) if state["provider"]["kind"] == "local" else "./context"
-    ),
+    "INKCRE_BUILD_CONTEXT": str(context),
     "INKCRE_CORE_IMAGE": state["core_image"],
     "INKCRE_SOURCE_REVISION": state["source_revision"],
-    "INKCRE_REMOTE_DOCKER_BIN": state["provider"].get("docker_bin") or "docker",
+    "POSTGRES_DB": "inkcre",
+    "POSTGRES_USER": "postgres",
     "POSTGRES_PORT": str(published_ports["postgres"]),
     "CORE_PORT": str(published_ports["core"]),
     "POSTGREST_PORT": str(published_ports["postgrest"]),
     **{name: str(value) for name, value in credentials.items() if name != "format"},
   }
 
-  (directory / "runtime.json").write_text(_stable_json(state))
-  (directory / "profile.json").write_text(_stable_json(profile))
-  credential_path = directory / "credential.json"
-  credential_path.write_text(_stable_json(credentials))
-  credential_path.chmod(0o600)
-  compose_environment = directory / "compose.env"
-  compose_environment.write_text(
-    "".join(
-      f"{name}={quote_environment_value(value)}\n" for name, value in environment.items()
-    )
-  )
-  compose_environment.chmod(0o600)
+  project = _project(state)
+  project.configure(environment)
+  return project
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -202,12 +196,23 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _read_state(instance: str) -> dict[str, Any]:
   state = _read_json(_runtime_directory(instance) / "runtime.json")
-  if state.get("format") != STATE_FORMAT or state.get("identity") != instance:
+  if (
+    state.get("format") != STATE_FORMAT
+    or state.get("identity") != instance
+    or state.get("project") != _project_name(instance)
+    or state.get("profile") != "development"
+  ):
     raise ValueError(
-      f"database runtime {instance} uses obsolete or mismatched state; stop it first"
+      f"Check the runtime identity and Compose project in {_runtime_directory(instance)}"
     )
   if state.get("owner_repository") != OWNER_REPOSITORY:
     raise ValueError(f"database runtime {instance} belongs to another repository")
+  tunnel = state.get("tunnel")
+  if not isinstance(tunnel, dict) or (
+    (saved := tunnel.get("control_socket")) is not None
+    and saved != str(control_socket(instance))
+  ):
+    raise ValueError(f"Check SSH tunnel ownership for database runtime {instance}")
   return state
 
 
@@ -238,7 +243,6 @@ def _new_state(
     },
     "tunnel": {"control_socket": None},
   }
-  _refresh_artifact_state(state)
   credentials: dict[str, str | int] = {
     "format": 1,
     "JWT_SECRET": _local_secret(instance, "jwt"),
@@ -249,28 +253,12 @@ def _new_state(
   return state, credentials
 
 
-def _compose(
-  state: Mapping[str, Any],
-  arguments: tuple[str, ...],
-  *,
-  timeout: int = 180,
-) -> str:
-  instance = str(state["identity"])
-  return run_database_compose(
+def _project(state: Mapping[str, Any]) -> ComposeProject:
+  return ComposeProject(
     _provider_from_state(state),
-    str(state["project"]),
-    _runtime_directory(instance) / "compose.env",
-    arguments,
-    timeout=timeout,
+    state["project"],
+    _runtime_directory(state["identity"]) / "compose.env",
   )
-
-
-def _published_port(state: Mapping[str, Any], service: str, target: int) -> int:
-  output = _compose(state, ("port", service, str(target)), timeout=20).strip()
-  match = re.search(r":([0-9]+)$", output)
-  if match is None:
-    raise RuntimeError(f"could not resolve published port for {service}:{target}")
-  return int(match.group(1))
 
 
 def _fetch_status(url: str, expected: set[int], timeout: float = 3) -> bool:
@@ -285,9 +273,7 @@ def _fetch_status(url: str, expected: set[int], timeout: float = 3) -> bool:
 
 def _runtime_is_ready(state: Mapping[str, Any]) -> bool:
   provider = _provider_from_state(state)
-  tunnel = state.get("tunnel")
-  control_socket_path = tunnel.get("control_socket") if isinstance(tunnel, dict) else None
-  if not database_access_ready(provider, control_socket_path):
+  if not database_access_ready(provider, state["tunnel"].get("control_socket")):
     return False
   return _fetch_status(f"{state['urls']['core']}readyz", {200}) and _fetch_status(
     str(state["urls"]["postgrest"]),
@@ -304,63 +290,28 @@ def _wait_for_runtime(state: Mapping[str, Any], timeout: int = 180) -> None:
   raise TimeoutError(f"database runtime {state['identity']} did not become ready")
 
 
-def _peer_authorization(credentials: Mapping[str, Any]) -> str:
-  import jwt
-
-  from inkcre_core.database_contract.constants import (
-    JWT_ALGORITHM,
-    JWT_AUDIENCE,
-    JWT_ISSUER,
-    JWT_ROLE,
-  )
-
-  now = int(time.time())
-  token = jwt.encode(
-    {
-      "role": JWT_ROLE,
-      "iss": JWT_ISSUER,
-      "aud": JWT_AUDIENCE,
-      "iat": now,
-      "exp": now + 60,
-    },
-    str(credentials["JWT_SECRET"]),
-    algorithm=JWT_ALGORITHM,
-  )
-  return f"Bearer {token}"
-
-
 def _peer_snapshot_ready(peer: Mapping[str, Any], core_url: str) -> bool:
-  lease_expires_at = peer.get("lease_expires_at")
-  capabilities = peer.get("capabilities")
-  if not isinstance(lease_expires_at, str) or not isinstance(capabilities, list):
+  from scripts.configure_peer_runtime import (
+    expected_capability_snapshot,
+    published_capabilities,
+  )
+
+  expires = peer.get("lease_expires_at")
+  if not isinstance(expires, str):
     return False
   try:
-    lease = datetime.datetime.fromisoformat(lease_expires_at.replace("Z", "+00:00"))
+    lease = datetime.datetime.fromisoformat(expires.replace("Z", "+00:00"))
   except ValueError:
     return False
-  if lease <= datetime.datetime.now(datetime.UTC):
+  if lease.tzinfo is None or lease <= datetime.datetime.now(datetime.UTC):
     return False
-
-  base_url = core_url.rstrip("/")
-  advertisements = {
-    capability.get("id"): capability
-    for capability in capabilities
-    if isinstance(capability, dict)
-  }
-  if not set(DEVELOPMENT_CAPABILITIES).issubset(advertisements):
-    return False
-  for capability, path in DEVELOPMENT_CAPABILITIES.items():
-    inbound = advertisements[capability].get("inbound")
-    if (
-      not isinstance(inbound, dict)
-      or inbound.get("protocol") != "core.peer.protocol.http.v1"
+  # Development tolerates extra metadata. The deployed profile checks exact records.
+  published = published_capabilities(peer.get("capabilities")) or {}
+  for item in expected_capability_snapshot(core_url):
+    inbound = published.get(item["id"], {}).get("inbound")
+    if not isinstance(inbound, dict) or any(
+      inbound.get(k) != v for k, v in item["inbound"].items()
     ):
-      return False
-    parameters = inbound.get("parameters")
-    if not isinstance(parameters, dict) or parameters != {
-      "method": "POST",
-      "url": f"{base_url}{path}",
-    }:
       return False
   return True
 
@@ -370,84 +321,71 @@ def _configure_peer_advertisement(
   credentials: Mapping[str, Any],
   timeout: int = 40,
 ) -> None:
-  authorization = _peer_authorization(credentials)
-  headers = {
-    "Authorization": authorization,
-    "Content-Profile": "inkcre",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-  }
-  peer_url = f"{state['urls']['postgrest']}peers?id=eq.{DEVELOPMENT_PEER_ID}"
-  request = Request(
-    peer_url,
-    method="PATCH",
-    headers=headers,
-    data=json.dumps(
-      {
-        "config": {
-          "http_public_base_url": str(state["urls"]["core"]).rstrip("/"),
-        }
-      }
-    ).encode(),
-  )
-  with urlopen(request, timeout=5) as response:
-    updated = json.load(response)
-  if not isinstance(updated, list) or len(updated) != 1:
-    raise RuntimeError("core Peer registration was not available for runtime configuration")
+  import httpx
 
-  query_url = (
-    f"{state['urls']['postgrest']}peers?select=capabilities,lease_expires_at"
-    f"&id=eq.{DEVELOPMENT_PEER_ID}"
-  )
+  from inkcre_core.auth import create_peer_jwt
+
+  core_url = str(state["urls"]["core"])
+  base_url = core_url.rstrip("/")
+  peer = {"id": f"eq.{DEVELOPMENT_PEER_ID}"}
+  fields = "config,updated_at,capabilities,lease_expires_at"
   deadline = time.monotonic() + timeout
-  query_headers = {"Authorization": authorization}
-  while time.monotonic() < deadline:
-    with urlopen(Request(query_url, headers=query_headers), timeout=5) as response:
-      peers = json.load(response)
-    if (
-      isinstance(peers, list)
-      and len(peers) == 1
-      and isinstance(peers[0], dict)
-      and _peer_snapshot_ready(peers[0], str(state["urls"]["core"]))
-    ):
-      return
-    time.sleep(0.25)
+  token = create_peer_jwt(str(credentials["JWT_SECRET"]))
+  try:
+    with httpx.Client(
+      base_url=state["urls"]["postgrest"],
+      headers={"Authorization": f"Bearer {token}"},
+      trust_env=False,
+      timeout=5,
+    ) as client:
+      while time.monotonic() < deadline:
+        response = client.get("peers", params={**peer, "select": fields})
+        rows = response.raise_for_status().json()
+        if len(rows) != 1:
+          raise RuntimeError("core Peer registration is missing")
+        row = rows[0]
+        config = row["config"]
+        if not isinstance(config, dict):
+          raise RuntimeError("core Peer config must be a JSON object")
+        if config.get("http_public_base_url") != base_url:
+          # Re-read after a concurrent edit or lease renewal instead of replacing it.
+          client.patch(
+            "peers",
+            params={**peer, "updated_at": f"eq.{row['updated_at']}"},
+            headers={"Content-Profile": "inkcre"},
+            json={"config": {**config, "http_public_base_url": base_url}},
+          ).raise_for_status()
+        elif _peer_snapshot_ready(row, core_url):
+          return
+        time.sleep(0.25)
+  except httpx.HTTPError as error:
+    raise RuntimeError(
+      f"Could not configure development Peer via PostgREST. {error}"
+    ) from error
   raise TimeoutError("core Peer did not publish the expected development capabilities")
+
+
+def _database(project: ComposeProject, *args: str, timeout: int) -> str:
+  return project.run(
+    "run",
+    "--rm",
+    "--no-deps",
+    "init",
+    "python",
+    "scripts/container.py",
+    "db",
+    *args,
+    timeout=timeout,
+  )
 
 
 def _readiness(state: Mapping[str, Any]) -> dict[str, Any]:
   result = json.loads(
-    _compose(
-      state,
-      (
-        "run",
-        "--rm",
-        "--no-deps",
-        "init",
-        "python",
-        "scripts/container.py",
-        "db",
-        "ready",
-        "--profile",
-        "development",
-        "--json",
-      ),
-      timeout=45,
-    )
+    _database(_project(state), "ready", "--profile", "development", "--json", timeout=45)
   )
   if not isinstance(result, dict):
     raise RuntimeError("database readiness returned an invalid payload")
-  return {
-    **result,
-    "runtime": {
-      "instance": state["identity"],
-      "owner_repository": OWNER_REPOSITORY,
-      "compose_project": state["project"],
-      "docker_daemon_id": state["docker"]["daemon_id"],
-      "source_revision": state["source_revision"],
-      "source_fingerprint": state["source_fingerprint"],
-    },
-  }
+  return {**result, "runtime": _provenance(state)}
 
 
 def _describe_instance(instance: str) -> dict[str, Any]:
@@ -457,7 +395,7 @@ def _describe_instance(instance: str) -> dict[str, Any]:
     "worktree": str(PROJECT_ROOT),
     "checkout_revision": _source_revision(),
     "runtime_file": str(directory / "runtime.json"),
-    "stop_command": ["svc", "dev", "stop", "database", "--workspace", str(PROJECT_ROOT)],
+    "stop_command": ["svc", "dev", "down", "database", "--workspace", str(PROJECT_ROOT)],
     "stop_data_effect": "deletes the development database volume",
   }
 
@@ -474,34 +412,95 @@ def _diagnose_provider(provider: DatabaseProvider, sources: Mapping[str, str]):
     ) from error
 
 
+def _owned_state(instance: str) -> tuple[dict[str, Any], dict[str, str]]:
+  """Check ownership before using credentials or running Compose."""
+  state = _read_state(instance)
+  provider, sources = resolve_database_provider()
+  if _provider_from_state(state) != provider:
+    raise RuntimeError(
+      f"database runtime {instance} belongs to another provider. "
+      "Restore the original INKCRE_DATABASE_* settings in .svc.env.local."
+    )
+  saved = state.get("docker")
+  current = _diagnose_provider(provider, sources)
+  if not isinstance(saved, dict) or saved.get("daemon_id") != current.daemon_id:
+    raise RuntimeError(
+      f"Docker daemon for database runtime {instance} has changed. "
+      "Restore the original Docker context or SSH target before continuing."
+    )
+  state["docker"] = current.as_dict()
+  return state, sources
+
+
+def _save_runtime(state: dict[str, Any], *, converging: bool) -> None:
+  state["converging"] = converging
+  directory = _runtime_directory(state["identity"])
+  write_runtime_file(directory / "runtime.json", _stable_json(state))
+
+
+def _expose_runtime(
+  project: ComposeProject, state: dict[str, Any], credentials: Mapping[str, Any]
+) -> dict[str, Any]:
+  """Reconnect the published ports and wait for this Core to advertise them."""
+  instance = state["identity"]
+  directory = _runtime_directory(instance)
+  remote_ports = {
+    "postgres": project.port("postgres", 5432),
+    "core": project.port("core", 8000),
+    "postgrest": project.port("postgrest", 3000),
+  }
+  if project.provider.kind == "local":
+    state["local_ports"] = remote_ports
+  state["urls"] = {
+    name: f"http://127.0.0.1:{state['local_ports'][name]}/"
+    for name in ("core", "postgrest")
+  }
+  state["tunnel"]["control_socket"] = open_database_access(
+    project.provider,
+    instance,
+    state["local_ports"],
+    remote_ports,
+    state["tunnel"].get("control_socket")
+    if state.get("remote_ports") == remote_ports
+    else None,
+  )
+  state["remote_ports"] = remote_ports
+  _save_runtime(state, converging=True)
+  print("Verifying Core, PostgREST and Peer capabilities", file=sys.stderr)
+  _wait_for_runtime(state)
+  _configure_peer_advertisement(state, credentials)
+  readiness = _readiness(state)
+  if readiness.get("status") != "ok":
+    raise RuntimeError("development database contract readiness failed")
+  write_runtime_file(directory / "readiness.json", _stable_json(readiness))
+  write_runtime_file(directory / "profile.json", _stable_json(_profile(state)))
+  _save_runtime(state, converging=False)
+  return readiness
+
+
 def ensure(instance: str) -> dict[str, Any]:
   """Create or converge the exact runtime owned by this core-py worktree."""
   instance = _validate_instance(instance)
-  configured_provider, sources = resolve_database_provider()
   directory = _runtime_directory(instance)
-
   if (directory / "runtime.json").is_file():
-    state = _read_state(instance)
-    if not same_database_provider(
-      _provider_from_state(state),
-      configured_provider,
-    ):
-      raise RuntimeError(
-        f"database runtime {instance} belongs to another provider; stop it first"
-      )
+    state, sources = _owned_state(instance)
     credentials = _read_json(directory / "credential.json")
-    state["docker"] = _diagnose_provider(configured_provider, sources).as_dict()
-    _refresh_artifact_state(state)
   else:
+    configured_provider, sources = resolve_database_provider()
     diagnostics = _diagnose_provider(configured_provider, sources)
     state, credentials = _new_state(instance, configured_provider, diagnostics)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_runtime_file(directory / "credential.json", _stable_json(credentials))
 
-  state["converging"] = True
-  _write_runtime_files(state, credentials)
-  previous_remote_ports = state.get("remote_ports")
-  _compose(
-    state,
-    (
+  with TemporaryDirectory(prefix="inkcre-core-") as build_dir:
+    context = Path(build_dir)
+    _refresh_artifact_state(state, context)
+    _save_runtime(state, converging=True)
+    project = _configure_compose(state, credentials, context)
+    print(
+      f"Building and starting {project.name} ({project.provider.kind})", file=sys.stderr
+    )
+    project.run(
       "up",
       "--build",
       "--detach",
@@ -510,43 +509,9 @@ def ensure(instance: str) -> dict[str, Any]:
       "init",
       "core",
       "postgrest",
-    ),
-    timeout=600,
-  )
-  remote_ports = {
-    "postgres": _published_port(state, "postgres", 5432),
-    "core": _published_port(state, "core", 8000),
-    "postgrest": _published_port(state, "postgrest", 3000),
-  }
-  if state["provider"]["kind"] == "local":
-    state["local_ports"] = remote_ports
-  elif previous_remote_ports != remote_ports:
-    close_database_access(
-      configured_provider,
-      state["tunnel"].get("control_socket"),
+      timeout=600,
     )
-    state["tunnel"]["control_socket"] = None
-  state["urls"] = {
-    name: f"http://127.0.0.1:{state['local_ports'][name]}/"
-    for name in ("core", "postgrest")
-  }
-  state["remote_ports"] = remote_ports
-  state["tunnel"]["control_socket"] = open_database_access(
-    configured_provider,
-    instance,
-    state["local_ports"],
-    remote_ports,
-    state["tunnel"].get("control_socket"),
-  )
-  _write_runtime_files(state, credentials)
-  _wait_for_runtime(state)
-  _configure_peer_advertisement(state, credentials)
-  readiness = _readiness(state)
-  if readiness.get("status") != "ok":
-    raise RuntimeError("development database contract readiness failed")
-  state["converging"] = False
-  _write_runtime_files(state, credentials)
-  (directory / "readiness.json").write_text(_stable_json(readiness))
+  _expose_runtime(project, state, credentials)
   return {
     "status": "ok",
     "runtime": state,
@@ -555,7 +520,7 @@ def ensure(instance: str) -> dict[str, Any]:
     "readiness": str(directory / "readiness.json"),
     "selection": {
       **_describe_instance(instance),
-      "provider": configured_provider.kind,
+      "provider": project.provider.kind,
       "configuration_sources": sources,
     },
   }
@@ -577,9 +542,7 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
     configured_provider, sources = resolve_database_provider()
     selection.update(provider=configured_provider.kind, configuration_sources=sources)
     state = _read_state(instance)
-    provider_matches = same_database_provider(
-      _provider_from_state(state), configured_provider
-    )
+    provider_matches = _provider_from_state(state) == configured_provider
     source_matches = state.get("source_fingerprint") == _source_fingerprint()
     ready = provider_matches and _runtime_is_ready(state)
     converged = not state.get("converging", False)
@@ -593,15 +556,22 @@ def status(instance: str, *, probe: bool = False) -> tuple[int, dict[str, Any]]:
       profile=str(_runtime_directory(instance) / "profile.json"),
     )
     if not provider_matches:
-      result["reason"] = "configured provider differs from the running instance"
+      result["reason"] = (
+        "Configured provider differs from the running instance. "
+        "Check selection.configuration_sources and .svc.env.local."
+      )
     elif not source_matches:
-      result["reason"] = "running Core does not match the working source"
+      result["reason"] = (
+        "Core source changed. Run pdm run dev:database ensure to update it in place."
+      )
     elif not converged:
-      result["reason"] = "runtime setup has not finished"
+      result["reason"] = (
+        "Runtime setup has not finished. If interrupted, retry pdm run dev:database ensure."
+      )
     elif not ready:
       result["reason"] = "Core or PostgREST is not reachable on the runtime endpoints"
   except FileNotFoundError:
-    result["reason"] = "runtime files are missing; run svc dev start database --workspace ."
+    result["reason"] = "runtime files are missing; run svc dev up database --workspace ."
   except (ValueError, RuntimeError) as error:
     result["reason"] = str(error)
   return (0 if result["status"] == "ok" or not probe else 1), result
@@ -611,41 +581,27 @@ def reset(instance: str, confirmed: bool) -> dict[str, Any]:
   """Reset only this owner-controlled development database."""
   if not confirmed:
     raise ValueError("reset requires --yes")
-  state = _read_state(_validate_instance(instance))
-  _compose(
-    state,
-    (
-      "run",
-      "--rm",
-      "--no-deps",
-      "init",
-      "python",
-      "scripts/container.py",
-      "db",
-      "reset-dev",
-      "--confirm",
-      "reset-development-data",
-    ),
-    timeout=120,
-  )
-  readiness = _readiness(state)
-  (_runtime_directory(instance) / "readiness.json").write_text(_stable_json(readiness))
-  return readiness
+  state, _ = _owned_state(_validate_instance(instance))
+  credentials = _read_json(_runtime_directory(instance) / "credential.json")
+  project = _project(state)
+  _save_runtime(state, converging=True)
+  # Reset removes the serving Peer as well as application data. Stop writers
+  # first, then register a fresh Core against the same volume and image.
+  project.run("stop", "core", "postgrest")
+  _database(project, "reset-dev", "--confirm", "reset-development-data", timeout=120)
+  project.run("up", "--detach", "--no-build", "--no-deps", "core", "postgrest")
+  return _expose_runtime(project, state, credentials)
 
 
 def stop(instance: str) -> dict[str, Any]:
   """Remove only the exact Compose project, volume, state, and tunnel."""
   instance = _validate_instance(instance)
-  state = _read_state(instance)
-  provider = _provider_from_state(state)
+  state, _ = _owned_state(instance)
+  project = _project(state)
   try:
-    _compose(
-      state,
-      ("down", "--volumes", "--remove-orphans"),
-      timeout=180,
-    )
+    project.run("down", "--volumes", "--remove-orphans")
   finally:
-    close_database_access(provider, state["tunnel"].get("control_socket"))
+    close_database_access(project.provider, state["tunnel"].get("control_socket"))
   shutil.rmtree(_runtime_directory(instance))
   return {
     "status": "ok",
@@ -659,43 +615,31 @@ def stop(instance: str) -> dict[str, Any]:
 
 
 def _svc_instance() -> str:
-  try:
-    result = subprocess.run(  # noqa: S603
-      ("svc", "status", str(PROJECT_ROOT), "--json"),
-      cwd=PROJECT_ROOT,
-      check=False,
-      capture_output=True,
-      text=True,
-    )
-  except FileNotFoundError as error:
-    raise RuntimeError(
-      "SVC is required to select this worktree's database instance; "
-      "see https://github.com/xiaoland/svc or pass the known instance ID for status."
-    ) from error
-  if result.returncode in (0, 3):
+  for command, valid_codes in (
+    (("status", str(PROJECT_ROOT)), (0, 3)),
+    (("dev", "identity", "--repo", str(PROJECT_ROOT)), (0,)),
+  ):
     try:
-      status_payload = json.loads(result.stdout)
-      return _validate_instance(status_payload["workspace"]["instance"])
-    except (KeyError, TypeError, ValueError):
-      pass
-  try:
-    legacy = subprocess.run(  # noqa: S603
-      ("svc", "dev", "identity", "--repo", str(PROJECT_ROOT), "--json"),
-      cwd=PROJECT_ROOT,
-      check=True,
-      capture_output=True,
-      text=True,
-    )
-  except subprocess.CalledProcessError as error:
-    raise RuntimeError(
-      "SVC could not determine the worktree identity; run "
-      "svc status . --json to inspect the error."
-    ) from error
-  try:
-    identity = json.loads(legacy.stdout)
-    return _validate_instance(identity["workspace"]["instance"])
-  except (KeyError, TypeError, ValueError) as error:
-    raise RuntimeError("SVC did not return a valid database worktree instance") from error
+      result = subprocess.run(  # noqa: S603
+        ("svc", *command, "--json"),
+        cwd=PROJECT_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+      )
+    except FileNotFoundError as error:
+      raise RuntimeError(
+        "SVC is required to select this worktree's database instance; "
+        "see https://github.com/xiaoland/svc or pass the known instance ID for status."
+      ) from error
+    if result.returncode in valid_codes:
+      try:
+        return _validate_instance(json.loads(result.stdout)["workspace"]["instance"])
+      except (KeyError, TypeError, ValueError):
+        continue
+  raise RuntimeError(
+    "SVC could not determine this worktree's instance. Run svc status . --json."
+  )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -723,6 +667,27 @@ def _single_runtime_instance() -> str | None:
   return candidates[0] if len(candidates) == 1 else None
 
 
+def _change(command: str, instance: str, confirmed: bool) -> dict[str, Any]:
+  # SVC runs the read-only probe with system Python, outside the dev environment.
+  from filelock import FileLock, Timeout
+
+  # Keep the lock outside the directory removed by stop.
+  lock = _runtime_directory(instance).with_suffix(".lock")
+  try:
+    with FileLock(lock, timeout=0):
+      if command == "ensure":
+        return ensure(instance)
+      if command == "stop":
+        return stop(instance)
+      if command == "reset":
+        return reset(instance, confirmed)
+      raise ValueError(f"Unknown database operation: {command}")
+  except Timeout as error:
+    raise RuntimeError(
+      f"An operation is in progress for {instance}. Check pdm run dev:database status."
+    ) from error
+
+
 def main(argv: list[str] | None = None) -> int:
   """Execute the development runtime owner command surface."""
   arguments = _parser().parse_args(argv)
@@ -730,23 +695,16 @@ def main(argv: list[str] | None = None) -> int:
     raw_instance = arguments.instance
     if raw_instance is None and arguments.command == "probe":
       raw_instance = _single_runtime_instance()
-    instance = _validate_instance(raw_instance or _svc_instance())
-    if arguments.command == "ensure":
-      result = ensure(instance)
-      exit_code = 0
-    elif arguments.command == "probe":
-      exit_code, result = status(instance, probe=True)
-    elif arguments.command == "ready":
-      result = _readiness(_read_state(instance))
-      exit_code = 0 if result.get("status") == "ok" else 1
-    elif arguments.command == "reset":
-      result = reset(instance, arguments.yes)
-      exit_code = 0 if result.get("status") == "ok" else 1
-    elif arguments.command == "status":
-      exit_code, result = status(instance)
+    instance = _validate_instance(_svc_instance() if raw_instance is None else raw_instance)
+    if arguments.command in ("probe", "status"):
+      exit_code, result = status(instance, probe=arguments.command == "probe")
     else:
-      result = stop(instance)
-      exit_code = 0
+      result = (
+        _readiness(_owned_state(instance)[0])
+        if arguments.command == "ready"
+        else _change(arguments.command, instance, arguments.yes)
+      )
+      exit_code = 0 if result.get("status") == "ok" else 1
   except (
     FileNotFoundError,
     OSError,

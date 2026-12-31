@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.database_contract.connection import database_connection
-from inkcre_core.schemas.peer import CorePeerConfig, PEER_HTTP_PROTOCOL
+from inkcre_core.schemas.peer import CorePeerConfig, PeerHTTPInboundParameters
 from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 
@@ -28,41 +28,46 @@ CAPABILITY_PATHS = {
   "core.feature_retrieval.v1": "/retrieval/features",
   "core.retrieval_program.v4": "/retrieval/programs",
 }
+_CapabilitySnapshot = list[dict[str, typing.Any]]
 
 
-def expected_capability_snapshot(base_url: str) -> list[dict[str, typing.Any]]:
-  config = CorePeerConfig(http_public_base_url=base_url)
-  normalized = config.http_public_base_url
-  if normalized is None:  # pragma: no cover - non-null caller invariant
+def _publication(base_url: str) -> tuple[str, _CapabilitySnapshot]:
+  normalized = CorePeerConfig(http_public_base_url=base_url).http_public_base_url
+  if normalized is None:
     raise ValueError("deployed Peer HTTP base URL is required")
-  return [
-    {
-      "id": capability,
-      "inbound": {
-        "protocol": PEER_HTTP_PROTOCOL,
-        "parameters": {
-          "method": "POST",
-          "url": f"{normalized}{path}",
-        },
-      },
-    }
+  return normalized, [
+    PeerHTTPInboundParameters(method="POST", url=normalized + path)
+    .advertise(capability)
+    .model_dump(mode="json")
     for capability, path in sorted(CAPABILITY_PATHS.items())
   ]
 
 
-def snapshot_is_ready(
-  capabilities: typing.Any,
-  lease_is_live: bool,
-  expected: list[dict[str, typing.Any]],
-) -> bool:
-  if not lease_is_live or not isinstance(capabilities, list):
-    return False
-  published = {
-    capability.get("id"): capability
-    for capability in capabilities
-    if isinstance(capability, dict) and isinstance(capability.get("id"), str)
+def expected_capability_snapshot(base_url: str) -> _CapabilitySnapshot:
+  return _publication(base_url)[1]
+
+
+def published_capabilities(values: object) -> dict[str, dict[str, object]] | None:
+  if not isinstance(values, list):
+    return None
+  return {
+    row["id"]: row
+    for row in values
+    if isinstance(row, dict) and isinstance(row.get("id"), str)
   }
-  return all(published.get(capability["id"]) == capability for capability in expected)
+
+
+def snapshot_is_ready(
+  capabilities: object,
+  lease_is_live: bool,
+  expected: _CapabilitySnapshot,
+) -> bool:
+  published = published_capabilities(capabilities)
+  return (
+    lease_is_live
+    and published is not None
+    and all(published.get(item["id"]) == item for item in expected)
+  )
 
 
 def read_runtime(base_url: str) -> dict[str, object]:
@@ -105,11 +110,7 @@ def configure_peer_runtime(
   wait_seconds: float,
   total_wait_seconds: float = DEFAULT_TOTAL_WAIT_SECONDS,
 ) -> None:
-  expected = expected_capability_snapshot(http_public_base_url)
-  normalized_url = typing.cast(
-    str,
-    CorePeerConfig(http_public_base_url=http_public_base_url).http_public_base_url,
-  )
+  normalized_url, expected = _publication(http_public_base_url)
   progress = StartupProgress(wait_seconds, total_wait_seconds)
   with database_connection(database_url) as connection:
     while True:

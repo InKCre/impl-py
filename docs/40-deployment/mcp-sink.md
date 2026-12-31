@@ -25,7 +25,11 @@
 
 诊断事件只保留已知分类和计数等元数据。未识别的来源错误码归入 `other`。不采集检索词、脚本、密码、标签内容、游标、资源 URI 或原始错误消息。请求标识不作为指标标签。
 
-自动维护若只剩上一轮已报告 HTTP 403、404 或 410 且未改动的块，下一轮最多延后至上次完成后六小时。出现其他待处理块或编辑时仍按常规调度，届时可能一起重试。手动维护不受此延迟影响。
+### 文件正文何时重试
+
+同一版资料在自动词法维护中遇到 HTTP 403、404 或 410，会等六小时再试。其他暂时失败等五分钟。等待期间，保存新笔记不会让这些旧文件重读，编辑失败的资料则可在下次维护处理新版本。手动维护和重建仍可主动重试。
+
+等待时间由数据库记录，作业只展示有限的故障样本。清除作业历史或调整样本上限都不会提前重试。排查时看资料是否已更新、解释器是否已加载和文件是否仍可取得。等候结束后还要等有能力的 Peer 执行维护。
 
 ### 连接失败时查什么
 
@@ -81,9 +85,27 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ## 解压 Core 文件块
 
-用 `read_blocks` 的 `solved` 模式读取邮件附件。它会在需要时从邮件源取回附件，并返回关联的文件块 ID。结果中的文字和 JSON 在 64 KiB 的单项预算内直接返回。超预算的正文以普通资源 URI 表示，关联文件的 ID 与可用元数据仍在结果中。二进制内容（含图片）也以 URI 表示，客户端可按需调用 `resources/read`。显式调用 Resolver 方法时保留原有资源链接。
+先用 `read_blocks` 打开邮件。`mime_parts` 只列附件目录，文件名和类型在每项的 `solved_content.root` 中。选择其中的 `block.id`，再用 `read_blocks` 打开这个附件块。`results[0].content.content.block.id` 指向已经保存的文件。开信、读附件块和重读资源 URI 都不会向邮件源补取。
 
-在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，先用 `read_blocks` 读取该附件的 `solved` 内容，再用返回的文件块 ID 重试。若发现多个文件，选定其中一个文件块 ID 后再试。
+若打开附件块后 `results[0].content.content` 为 `null`，且你确实要从原邮箱下载并保存附件，用完整 MCP 入口的 `invoke_resolver_methods` 调用以下参数。这里的 `123` 是附件块 ID。仅授权账簿的入口不能读取邮箱。
+
+```json
+{"calls":[{"block":123,"method":"get_solved_content","arguments":{"materialize_missing":true}}]}
+```
+
+`results[0].result.content.block.id` 是文件块 ID。直接处理账单或解压时可以沿用附件块 ID。需要查看文件时，再把文件块 ID 交给 `read_blocks`。无法解析文件格式时，已保存的副本仍在。按用途选择读取方式。
+
+| 目的 | 对文件块的操作 | 会发生什么 |
+| --- | --- | --- |
+| 查原始记录 | `read_blocks` 指定 `content="raw"` | 返回库中记录，可能是存储指针 |
+| 取原件 | `read_blocks` 指定 `content="hydrated"` | 存储型文件先返回 `content.resource`，用 `resources/read` 打开才下载。不可用的存储会在此时报告错误 |
+| 看格式与内容 | `read_blocks` 使用默认 `solved` | 解析器读取所需内容，可能访问远端存储。再打开原件会重新读取当前字节 |
+
+`file_metadata` 记录保存时的属性，不能证明当前文件的大小和类型。`invoke_resolver_methods` 调用标准 `get_raw_content` 同样只提供原件链接。扩展自定义的方法按各自定义执行。
+
+单项文字与 JSON 以 64 KiB 为内联上限，批量读取时逐项计算。`read_blocks` 默认的 `solved` 模式会把放不下的文字字段替换为资源链接，优先保留其余内容。若剩余结构仍放不下，整项返回链接。通过 `resources/read` 打开文字或二进制资源。资源返回当前可读取的内容。即使 URI 中保留了旧调用的参数，也不会再次请求补取。若升级后旧链接指向邮件内嵌的附件内容，请改用文件块 ID 重新获取。
+
+在 Sink 的 `extensions` 添加 `"inkcre/core": {"write": true}`。这是内置授权项，可直接使用。用 `query_extensions` 执行 `help("core")` 发现函数。给 `run_extension_action` 提交以下参数，其中 `123` 可以是 ZIP 文件块 ID，也可以是已取回的邮件附件块 ID。若提示没有关联文件，按上一步补取后重试。若发现多个文件，选定其中一个文件块 ID 后再试。
 
 ```json
 {
@@ -115,7 +137,7 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 
 ## 从名片查往来，按需启用人物整理
 
-在同一个 Peer 上启用所需扩展。先核对 Core 的 Python Host SDK 和扩展声明。提供往来查询的 Mail 版本需要 SDK 0.3.23 或更高的兼容版本。升级时先更新 Core，再更新 Mail。
+在同一个 Peer 上启用所需扩展。先核对 Core 的 Python Host SDK 和扩展声明。Mail 0.10.0 提供往来查询，最低需要 SDK 0.3.23。当前源码的要求见 [Mail 发布配置](../../extensions/mail/pyproject.toml) 中的 `host-sdk-version`。升级时先更新 Core，再更新 Mail。
 
 把下列需要的项目合入目标 Sink 现有的 `extensions`。保留其他扩展的授权和原 PAT。不要把 PAT 贴进对话或日志。
 

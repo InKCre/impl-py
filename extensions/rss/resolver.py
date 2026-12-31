@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from typing import Protocol, cast
+
 from lxml import html as lxml_html
 
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import (
+  DocumentResolver,
   Resolver,
   ResolverManager,
   TextProjectionContext,
@@ -12,6 +15,11 @@ from app.business.info_base.resolver.label import format_label
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
 
+from .enrichment import (
+  EnclosureMaterializationService,
+  MaterializationResult,
+  materialize_full_text,
+)
 from .reconcile import (
   CONTENT_RELATION,
   ENCLOSURE_RELATION,
@@ -46,58 +54,37 @@ def _plain_text(value: str | None, media_type: str | None = None) -> str | None:
   return normalized
 
 
-class FeedResolver(Resolver[CanonicalFeed, str], rso_type=FEED_RESOLVER_ID):
-  """Resolve canonical feed metadata."""
-
-  def __post_init__(self, raw_content: str | None = None) -> None:
-    if raw_content is not None:
-      self.set_solved_content(CanonicalFeed.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> CanonicalFeed:
-    del materialize_missing
-    return CanonicalFeed.model_validate_json(await self.get_raw_content(refresh=refresh))
+class _FeedDocument[Content: CanonicalFeed | CanonicalFeedItem | CanonicalEnclosure]:
+  __rsotype__: str
 
   @classmethod
-  def create_block(cls, content: CanonicalFeed, storage=None) -> BlockForm:
+  def create_block(cls, content: Content, storage: int | None = None) -> BlockForm:
     return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
+      resolver=cls.__rsotype__, content=content.model_dump_json(), storage=storage
     )
 
   @classmethod
-  def create_graph(cls, content: CanonicalFeed) -> StarsGraphForm:
+  def create_graph(cls, content: Content) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(content))
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str | None:
-    del context
-    feed = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+
+class FeedResolver(
+  _FeedDocument[CanonicalFeed],
+  DocumentResolver[CanonicalFeed, str | None],
+  rso_type=FEED_RESOLVER_ID,
+):
+  """Resolve canonical feed metadata."""
+
+  def text_from(self, feed: CanonicalFeed) -> str | None:
     parts = [part for part in (feed.title, feed.description) if part]
     return "\n\n".join(parts) or None
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    feed = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=False,
-    )
+  def label_from(self, feed: CanonicalFeed) -> str:
     return format_label("feed", feed.title or feed.configured_url)
 
 
 class FeedItemResolver(
+  _FeedDocument[CanonicalFeedItem],
   Resolver[SolvedFeedItem, str],
   rso_type=FEED_ITEM_RESOLVER_ID,
 ):
@@ -107,7 +94,7 @@ class FeedItemResolver(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedFeedItem:
     root = CanonicalFeedItem.model_validate_json(
       await self.get_raw_content(refresh=refresh)
@@ -117,21 +104,16 @@ class FeedItemResolver(
       include_out=True,
       refresh=refresh,
     )
-    feed_ids = [r.to_ for r in relations if r.content == FEED_RELATION]
-    enclosure_ids = [r.to_ for r in relations if r.content == ENCLOSURE_RELATION]
-    full_text_ids = [r.to_ for r in relations if r.content == FULL_TEXT_RELATION]
+    feed_ids = [r.to_block_id for r in relations if r.content == FEED_RELATION]
+    enclosure_ids = [r.to_block_id for r in relations if r.content == ENCLOSURE_RELATION]
+    full_text_ids = [r.to_block_id for r in relations if r.content == FULL_TEXT_RELATION]
     if len(feed_ids) > 1 or len(full_text_ids) > 1:
       raise FeedGraphIntegrityError(
         f"feed item {self.block_id} has ambiguous graph-owned projections"
       )
     full_text_block_id = full_text_ids[0] if full_text_ids else None
     if full_text_block_id is None and materialize_missing:
-      from .enrichment import FullTextEnrichmentService
-
-      materialized = await FullTextEnrichmentService.materialize(
-        self.block_id,
-        require_enabled=True,
-      )
+      materialized = await materialize_full_text(self.block_id, require_enabled=True)
       full_text_block_id = materialized.content_block_id
     return SolvedFeedItem(
       root=root,
@@ -139,18 +121,6 @@ class FeedItemResolver(
       enclosure_block_ids=tuple(enclosure_ids),
       full_text_block_id=full_text_block_id,
     )
-
-  @classmethod
-  def create_block(cls, content: CanonicalFeedItem, storage=None) -> BlockForm:
-    return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
-    )
-
-  @classmethod
-  def create_graph(cls, content: CanonicalFeedItem) -> StarsGraphForm:
-    return StarsGraphForm(block=cls.create_block(content))
 
   async def _full_text(
     self,
@@ -176,7 +146,7 @@ class FeedItemResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str | None:
     full_text = None
     if context == "lexical":
@@ -212,28 +182,32 @@ class FeedItemResolver(
 
 
 class EnclosureResolver(
+  _FeedDocument[CanonicalEnclosure],
   Resolver[SolvedEnclosure, str],
   rso_type=ENCLOSURE_RESOLVER_ID,
 ):
   """Resolve protocol metadata and an optional materialized semantic child."""
 
+  async def _metadata(self, refresh: bool) -> CanonicalEnclosure:
+    return CanonicalEnclosure.model_validate_json(
+      await self.get_raw_content(refresh=refresh)
+    )
+
   async def _get_solved_content(
     self,
     *,
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> SolvedEnclosure:
     del materialize_missing
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     relations = await self.get_relations(
       include_in=False,
       include_out=True,
       refresh=refresh,
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise FeedGraphIntegrityError(
@@ -244,45 +218,50 @@ class EnclosureResolver(
       content_block_id=content_ids[0] if content_ids else None,
     )
 
-  @classmethod
-  def create_block(cls, content: CanonicalEnclosure, storage=None) -> BlockForm:
-    return BlockForm(
-      resolver=cls.__rsotype__,
-      content=content.model_dump_json(),
-      storage=storage,
-    )
-
-  @classmethod
-  def create_graph(cls, content: CanonicalEnclosure) -> StarsGraphForm:
-    return StarsGraphForm(block=cls.create_block(content))
-
   async def get_text(
     self,
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str | None:
     del context, materialize_missing
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     return root.title
 
   async def get_label(self, *, refresh: bool = False) -> str:
-    root = CanonicalEnclosure.model_validate_json(
-      await self.get_raw_content(refresh=refresh)
-    )
+    root = await self._metadata(refresh)
     return format_label("feed enclosure", root.title or root.url)
 
-  async def materialize_content(self, *, target_storage_id: int):
+  async def materialize_content(self, *, target_storage_id: int) -> MaterializationResult:
     """Execute the enclosure-specific lazy materialization command."""
-    from .enrichment import EnclosureMaterializationService
-
     return await EnclosureMaterializationService.materialize(
-      self.block_id,
-      target_storage_id=target_storage_id,
+      self.block_id, target_storage_id=target_storage_id
     )
+
+
+class _Download(Protocol):
+  async def materialize_content(
+    self, *, target_storage_id: int
+  ) -> MaterializationResult: ...
+
+
+async def load_enclosure(block_id: int) -> Resolver | None:
+  block = await BlockService.get(block_id)
+  return ResolverManager.get(block) if block is not None else None
+
+
+async def materialize_loaded(
+  resolver: Resolver, target_storage_id: int
+) -> MaterializationResult:
+  """Use only the resolver just loaded for this command. Plugins own their reads."""
+  if type(resolver) is EnclosureResolver:
+    return await EnclosureMaterializationService.materialize(
+      resolver._block, target_storage_id=target_storage_id
+    )
+  return await cast(_Download, resolver).materialize_content(
+    target_storage_id=target_storage_id
+  )
 
 
 __all__ = ["EnclosureResolver", "FeedItemResolver", "FeedResolver"]

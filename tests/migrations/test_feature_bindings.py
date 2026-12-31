@@ -1,4 +1,4 @@
-"""Plain relation names must survive both the backfill and later writes."""
+"""Preserve the source graph. Project only complete, recognized relationships."""
 
 from alembic import command
 import psycopg
@@ -20,13 +20,17 @@ def test_backfill_and_edit_mixed_relation_content(historical_database):
     for value in ("owns", "{bad", "subtitle:en", '{"section":1}'):
       db.execute(insert, (a[0], b[0], value))
 
-    command.upgrade(config, "d9234cb0e825")
+    db.execute(insert, (None, b[0], "ocr"))
+    db.execute(insert, (a[0], None, "transcript"))
+    # The released file indexing revision did not require the trigger fix.
+    command.upgrade(config, "31284f85c9aa")
     bindings = "SELECT role,fields FROM inkcre_internal.feature_bindings ORDER BY relation"
     assert db.execute(bindings).fetchall() == [
       ("subtitle", None),
       ("fields", {"section": 1}),
     ]
 
+    command.upgrade(config, "head")
     db.execute("SET plan_cache_mode = force_custom_plan")
     db.execute(insert, (a[0], b[0], "owns"))
     db.execute(insert, (a[0], b[0], "content"))
@@ -35,4 +39,9 @@ def test_backfill_and_edit_mixed_relation_content(historical_database):
       ("fields", {"section": 1}),
       ("content", None),
     ]
-    assert db.execute("SELECT count(*) FROM inkcre.relations").fetchone() == (6,)
+    db.execute("UPDATE inkcre.relations SET to_ = NULL WHERE content='content'")
+    db.execute(insert, (None, b[0], "text"))
+    assert db.execute(bindings).fetchall() == [("fields", {"section": 1})]
+    db.execute("UPDATE inkcre.relations SET from_ = %s WHERE content='ocr'", (a[0],))
+    assert db.execute(bindings).fetchall() == [("fields", {"section": 1}), ("ocr", None)]
+    assert db.execute("SELECT count(*) FROM inkcre.relations").fetchone() == (9,)

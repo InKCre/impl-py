@@ -1,8 +1,8 @@
-from __future__ import annotations
-
-from typing import Any, cast
+from operator import itemgetter
+from typing import Literal, NamedTuple
 
 import sqlalchemy
+from pgvector.sqlalchemy import VECTOR
 from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
 from sqlalchemy.sql.schema import Column, ForeignKeyConstraint, Table
 from sqlalchemy.sql.type_api import TypeEngine
@@ -13,155 +13,115 @@ from .constants import PROTOCOL_SCHEMA
 
 
 PROTOCOL_DOCUMENT_FORMAT = 1
-POSTGREST_OCTET_STREAM_TYPE = f'{PROTOCOL_SCHEMA}."application/octet-stream"'
+OCTET_STREAM = "application/octet-stream"
+POSTGREST_OCTET_STREAM_TYPE = f'{PROTOCOL_SCHEMA}."{OCTET_STREAM}"'
 
-PROTOCOL_FUNCTIONS: dict[str, dict[str, object]] = {
-  "patch_extension_installation": {
-    "arguments": [
-      {"name": "p_name", "type": {"kind": "string"}},
-      {"name": "p_peer_id", "type": {"kind": "string", "format": "uuid"}},
-      {"name": "p_patch", "type": {"kind": "json", "database_type": "jsonb"}},
-      {"name": "p_expected", "type": {"kind": "json", "database_type": "jsonb"}},
-    ],
-    "returns": {"kind": "json", "database_type": "jsonb"},
-    "returns_set": False,
-    "volatility": "volatile",
-  },
-  "create_storage_blob": {
-    "arguments": [
-      {
-        "name": None,
-        "type": {"kind": "string", "format": "bytea"},
-      }
-    ],
-    "returns": {"kind": "string", "format": "uuid"},
-    "returns_set": False,
-    "volatility": "volatile",
-    "request_media_type": "application/octet-stream",
-  },
-  "read_storage_blob": {
-    "arguments": [
-      {
-        "name": "blob_id",
-        "type": {"kind": "string", "format": "uuid"},
-      }
-    ],
-    "returns": {
-      "kind": "string",
-      "format": "bytea",
-      "database_type": POSTGREST_OCTET_STREAM_TYPE,
-    },
-    "returns_set": False,
-    "volatility": "stable",
-    "response_media_type": "application/octet-stream",
-  },
-  "renew_peer_lease": {
-    "arguments": [
-      {
-        "name": "peer",
-        "type": {"kind": "string", "format": "uuid"},
-      },
-      {
-        "name": "ttl_seconds",
-        "type": {"kind": "number", "format": "integer"},
-      },
-    ],
-    "returns": {
-      "kind": "string",
-      "format": "date-time",
-      "database_type": "timestamp with time zone",
-    },
-    "returns_set": False,
-    "volatility": "volatile",
-  },
+
+class _Scalar(NamedTuple):
+  postgres: str
+  document: dict[str, str]
+
+
+_TEXT = _Scalar("text", {"kind": "string"})
+_UUID = _Scalar("uuid", {"kind": "string", "format": "uuid"})
+_INTEGER = _Scalar("integer", {"kind": "number", "format": "integer"})
+_JSONB = _Scalar("jsonb", {"kind": "json", "database_type": "jsonb"})
+_BYTES = _Scalar("bytea", {"kind": "string", "format": "bytea"})
+_STREAM = _Scalar(
+  POSTGREST_OCTET_STREAM_TYPE,
+  {**_BYTES.document, "database_type": POSTGREST_OCTET_STREAM_TYPE},
+)
+_TIMESTAMP = _Scalar(
+  "timestamp with time zone",
+  {"kind": "string", "format": "date-time", "database_type": "timestamp with time zone"},
+)
+
+
+class _Function(NamedTuple):
+  arguments: dict[str | None, _Scalar]
+  returns: _Scalar
+  volatility: Literal["immutable", "stable", "volatile"] = "volatile"
+  returns_set: bool = False
+
+  def document(self) -> dict[str, object]:
+    result: dict[str, object] = {
+      "arguments": [
+        {"name": name, "type": kind.document.copy()}
+        for name, kind in self.arguments.items()
+      ],
+      "returns": self.returns.document.copy(),
+      "returns_set": self.returns_set,
+      "volatility": self.volatility,
+    }
+    if self.arguments.get(None) == _BYTES:
+      result["request_media_type"] = OCTET_STREAM
+    if self.returns == _STREAM:
+      result["response_media_type"] = OCTET_STREAM
+    return result
+
+
+_FUNCTIONS = {
+  "patch_extension_installation": _Function(
+    {"p_name": _TEXT, "p_peer_id": _UUID, "p_patch": _JSONB, "p_expected": _JSONB}, _JSONB
+  ),
+  "create_storage_blob": _Function({None: _BYTES}, _UUID),
+  "read_storage_blob": _Function({"blob_id": _UUID}, _STREAM, "stable"),
+  "renew_peer_lease": _Function({"peer": _UUID, "ttl_seconds": _INTEGER}, _TIMESTAMP),
 }
 
 
-def _database_type_name(type_document: dict[str, object]) -> str:
-  explicit = type_document.get("database_type")
-  if isinstance(explicit, str):
-    return explicit
-  format_ = type_document.get("format")
-  if isinstance(format_, str):
-    return format_
-  kind = type_document.get("kind")
-  if kind == "string":
-    return "text"
-  if kind == "boolean":
-    return "boolean"
-  if kind == "number":
-    return "numeric"
-  raise TypeError(f"unsupported database function type: {type_document!r}")
+def _function_documents() -> dict[str, dict[str, object]]:
+  return {name: fn.document() for name, fn in _FUNCTIONS.items()}
+
+
+PROTOCOL_FUNCTIONS = _function_documents()
 
 
 def protocol_database_function_signatures() -> dict[
-  str,
-  tuple[tuple[str, ...], tuple[str, ...], str, bool, str],
+  str, tuple[tuple[str, ...], tuple[str, ...], str, bool, str]
 ]:
-  """Project exact PostgreSQL signatures from the published protocol document."""
-  volatility_codes = {"immutable": "i", "stable": "s", "volatile": "v"}
-  signatures = {}
-  for function_name, function_document in PROTOCOL_FUNCTIONS.items():
-    arguments = cast(list[dict[str, object]], function_document["arguments"])
-    returns = cast(dict[str, object], function_document["returns"])
-    signatures[function_name] = (
-      tuple(
-        cast(str, argument["name"])
-        for argument in arguments
-        if argument["name"] is not None
-      ),
-      tuple(
-        _database_type_name(cast(dict[str, object], argument["type"]))
-        for argument in arguments
-      ),
-      _database_type_name(returns),
-      cast(bool, function_document["returns_set"]),
-      volatility_codes[cast(str, function_document["volatility"])],
+  """Compare functions in declaration order using pg_proc's one-letter volatility codes."""
+  return {
+    name: (
+      tuple(arg for arg in fn.arguments if arg is not None),
+      tuple(kind.postgres for kind in fn.arguments.values()),
+      fn.returns.postgres,
+      fn.returns_set,
+      fn.volatility[0],
     )
-  return signatures
+    for name, fn in _FUNCTIONS.items()
+  }
 
 
-def _type_document(column_type: TypeEngine[Any]) -> dict[str, object]:
+_SCALARS = {
+  sqlalchemy.JSON: {"kind": "json"},
+  sqlalchemy.Uuid: _UUID.document,
+  sqlalchemy.DateTime: {"kind": "string", "format": "date-time"},
+  sqlalchemy.LargeBinary: _BYTES.document,
+  TSVECTOR: {"kind": "string", "format": "tsvector"},
+  sqlalchemy.Boolean: {"kind": "boolean"},
+  sqlalchemy.Integer: {"kind": "number"},
+  sqlalchemy.Numeric: {"kind": "number"},
+  sqlalchemy.String: _TEXT.document,
+}
+
+
+def _type_document(column_type: TypeEngine[object]) -> dict[str, object]:
   if isinstance(column_type, sqlalchemy.TypeDecorator):
-    return _type_document(cast(TypeEngine[Any], column_type.impl))
+    return _type_document(column_type.impl_instance)
   if isinstance(column_type, ARRAY):
-    return {
-      "kind": "array",
-      "items": _type_document(column_type.item_type),
-    }
+    return {"kind": "array", "items": _type_document(column_type.item_type)}
   if isinstance(column_type, sqlalchemy.Enum):
-    return {
-      "kind": "enum",
-      "values": list(column_type.enums),
-    }
-  if isinstance(column_type, sqlalchemy.JSON):
-    return {"kind": "json"}
-  if isinstance(column_type, sqlalchemy.Uuid):
-    return {"kind": "string", "format": "uuid"}
-  if isinstance(column_type, sqlalchemy.DateTime):
-    return {"kind": "string", "format": "date-time"}
-  if isinstance(column_type, sqlalchemy.LargeBinary):
-    return {"kind": "string", "format": "bytea"}
-  if isinstance(column_type, TSVECTOR):
-    return {"kind": "string", "format": "tsvector"}
-  if isinstance(column_type, sqlalchemy.Boolean):
-    return {"kind": "boolean"}
-  if isinstance(
-    column_type,
-    (sqlalchemy.Integer, sqlalchemy.Float, sqlalchemy.Numeric),
-  ):
-    return {"kind": "number"}
-  if isinstance(column_type, (sqlalchemy.String, sqlalchemy.Text)):
-    return {"kind": "string"}
-  if column_type.__class__.__name__ == "VECTOR":
-    return {
-      "kind": "array",
-      "items": {"kind": "number"},
-    }
+    return {"kind": "enum", "values": list(column_type.enums)}
+  if isinstance(column_type, VECTOR):
+    return {"kind": "array", "items": {"kind": "number"}}
+  for kind, document in _SCALARS.items():
+    if isinstance(column_type, kind):
+      return dict(document)
   raise TypeError(f"unsupported protocol column type: {column_type!r}")
 
 
-def _column_document(column: Column[Any]) -> dict[str, object]:
+def _column_document(column: Column[object]) -> dict[str, object]:
   generated = column.primary_key and isinstance(column.type, sqlalchemy.Integer)
   return {
     "type": _type_document(column.type),
@@ -179,17 +139,11 @@ def _relationship_document(
 ) -> dict[str, object]:
   elements = sorted(constraint.elements, key=lambda element: element.parent.name)
   columns = [element.parent.name for element in elements]
-  referenced_columns = [element.column.name for element in elements]
-  referenced_tables = {element.column.table.name for element in elements}
-  if len(referenced_tables) != 1:
-    raise ValueError(f"{table.fullname} contains a foreign key spanning multiple relations")
-
-  foreign_key_name = constraint.name or f"{table.name}_{'_'.join(columns)}_fkey"
   return {
-    "foreign_key_name": foreign_key_name,
+    "foreign_key_name": constraint.name or f"{table.name}_{'_'.join(columns)}_fkey",
     "columns": columns,
-    "referenced_relation": referenced_tables.pop(),
-    "referenced_columns": referenced_columns,
+    "referenced_relation": constraint.referred_table.name,
+    "referenced_columns": [element.column.name for element in elements],
     "one_to_one": False,
   }
 
@@ -199,12 +153,7 @@ def _relation_document(table: Table) -> dict[str, object]:
     _relationship_document(table, constraint)
     for constraint in table.foreign_key_constraints
   ]
-  relationships.sort(
-    key=lambda relationship: (
-      relationship["foreign_key_name"],
-      relationship["referenced_relation"],
-    )
-  )
+  relationships.sort(key=itemgetter("foreign_key_name", "referenced_relation"))
   return {
     "columns": {
       column.name: _column_document(column)
@@ -226,5 +175,5 @@ def protocol_document() -> dict[str, object]:
     "format": PROTOCOL_DOCUMENT_FORMAT,
     "schema": PROTOCOL_SCHEMA,
     "relations": relations,
-    "functions": PROTOCOL_FUNCTIONS,
+    "functions": _function_documents(),
   }

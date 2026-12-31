@@ -87,18 +87,18 @@ class RecordResolver(Resolver[Data, str], rso_type=resolver("record")):
   ) -> list[Data]:
     followed = {name for name, _ in self.incoming}
     found = [
-      (link.content.removeprefix(PREFIX), "out", link.to_)
+      (link.content.removeprefix(PREFIX), "out", link.to_block_id)
       for link in nodes[self.block_id].links
     ] + [
       (name, "in", identity)
       for identity, node in nodes.items()
       if identity != self.block_id
       for link in node.links
-      if link.to_ == self.block_id
+      if link.to_block_id == self.block_id
       and (name := link.content.removeprefix(PREFIX)) in followed
     ]
     found = sorted(item for item in found if item[0] != skip)
-    blocks = await named_blocks(graph, {identity for _, _, identity in found})
+    blocks = await graph.uow.blocks.get_many_indexed({identity for _, _, identity in found})
     return [
       reference(name, direction, blocks[identity])
       for name, direction, identity in found
@@ -127,10 +127,6 @@ class RecordResolver(Resolver[Data, str], rso_type=resolver("record")):
     return " ".join(pieces) or None
 
 
-async def named_blocks(graph: Graph, ids: set[int]) -> dict[int, BlockModel]:
-  return {row_id(block): block for block in await graph.uow.blocks.get_many(ids)}
-
-
 class PostingResolver(RecordResolver, rso_type=resolver("posting")):
   incoming = (
     ("posting", "transaction"),
@@ -146,8 +142,7 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
     # Postings have no meaning outside their voucher, so they are read as part of it.
     voucher = await read_voucher(graph, nodes[self.block_id])
     lines = voucher["lines"]
-    blocks = await named_blocks(
-      graph,
+    blocks = await graph.uow.blocks.get_many_indexed(
       {line["account_id"] for line in lines}
       | {target for line in lines for target in line["dimensions"].values()},
     )
@@ -222,6 +217,6 @@ for _kind in TYPES:
     type(
       _kind.title().replace("_", "") + "Resolver",
       (RecordResolver,),
-      {},
+      {"__module__": __name__},
       rso_type=resolver(_kind),
     )

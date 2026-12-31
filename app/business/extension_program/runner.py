@@ -5,9 +5,8 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import json
-import logging
 import re
-from typing import Any, NoReturn
+from typing import NoReturn
 
 from pydantic import JsonValue, SecretStr
 from pydantic_monty import (
@@ -23,13 +22,15 @@ from app.business.downloads import DOWNLOADS, DownloadError
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.python_program import (
   LIMITS,
-  MAX_OUTPUT_BYTES,
   POOL,
   REQUEST_SECONDS,
   UnavailableFunction,
+  check_output,
   feed,
+  script_bytes,
 )
 from inkcre_core.libs.obsrv.database_traffic import database_function
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.extension_program.uow import program_transaction
 from inkcre_core.schemas.retrieval_program import ProgramError, limit_error
 
@@ -37,7 +38,7 @@ from .contract import ExtensionProgram, Function, FunctionError, ProgramContext
 from .core import CORE_IDENTITY, CORE_PROGRAM
 from .stubs import extension_stub
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 SCRIPT_NAME = "extension.py"
 LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
 MAX_OUTPUT_DEPTH = 64  # MCP serialization fails on deeper values, after the commit.
@@ -80,7 +81,7 @@ def _grants(
       )
       if program is None:
         continue
-      if not admit or stack.enter_context(EXTENSION_HOST._admit(extension)):
+      if not admit or stack.enter_context(running.admit()):
         grants[short] = Grant(name, program, access.write)
     yield grants
 
@@ -115,24 +116,24 @@ class ExtensionProgramError(ValueError):
     return result
 
 
-class Bindings:
-  def __init__(self, grants: dict[str, Grant], context: ProgramContext, *, writable: bool):
-    self.grants = grants
-    self.context = context
-    self.writable = writable
-
-  def help(self, extension: str | None = None, function: str | None = None) -> str:
+def _bindings(
+  grants: dict[str, Grant],
+  context: ProgramContext,
+  *,
+  writable: bool,
+  password: SecretStr | None,
+) -> dict[str, Callable]:
+  def help(extension: str | None = None, function: str | None = None) -> str:
     if extension is None:
       return (
         "\n".join(
-          f"{name}: {grant.program.description}"
-          for name, grant in sorted(self.grants.items())
+          f"{name}: {grant.program.description}" for name, grant in sorted(grants.items())
         )
         or "No active extensions are exposed by this Sink."
       )
     if not isinstance(extension, str):
       raise FunctionError("Pass the extension name as a string")
-    grant = self.grants.get(extension)
+    grant = grants.get(extension)
     if grant is None:
       raise FunctionError(
         f"Extension {extension!r} is disabled or unavailable to this Sink"
@@ -160,8 +161,8 @@ class Bindings:
     )
     return "\n\n".join(sections)
 
-  def bind(self, name: str, function: Function, context: ProgramContext) -> Callable:
-    async def call(*positional: object, **named: object) -> Any:
+  def bind(name: str, function: Function, context: ProgramContext) -> Callable:
+    async def call(*positional: object, **named: object) -> object:
       if len(positional) > 1 or (positional and named) or named.keys() - {"args"}:
         raise FunctionError("Pass at most one arguments object")
       args = positional[0] if positional else named.get("args", {})
@@ -170,19 +171,16 @@ class Bindings:
 
     return call
 
-  def functions(self, password: SecretStr | None) -> dict[str, Callable]:
-    functions: dict[str, Callable] = {"help": self.help}
-    for name, grant in self.grants.items():
-      context = (
-        replace(self.context, password=password)
-        if grant.identity == CORE_IDENTITY
-        else self.context
-      )
-      for function in grant.program.functions:
-        if not function.writes or (self.writable and grant.write):
-          key = f"{name.replace('-', '_')}_{function.name}"
-          functions[key] = self.bind(key, function, context)
-    return functions
+  functions: dict[str, Callable] = {"help": help}
+  for name, grant in grants.items():
+    target = context
+    if grant.identity == CORE_IDENTITY and writable:
+      target = replace(context, password=password)
+    for function in grant.program.functions:
+      if not function.writes or (writable and grant.write):
+        key = f"{name.replace('-', '_')}_{function.name}"
+        functions[key] = bind(key, function, target)
+  return functions
 
 
 def _raise_if_locked(error: Exception, line: int | None = None) -> None:
@@ -224,9 +222,7 @@ async def run_extension_program(
   writable: bool,
   password: SecretStr | None = None,
 ) -> JsonValue:
-  source = script.encode()
-  if len(source) > 32768:
-    raise limit_error("script_size", "Script exceeds 32 KiB")
+  source = script_bytes(script)
   published: list[str] = []
 
   async def publish(body: bytes, media_type: str, filename: str) -> str:
@@ -240,39 +236,36 @@ async def run_extension_program(
   completed = saving = False
   try:
     try:
-      async with asyncio.timeout(REQUEST_SECONDS):
-        async with (await POOL.get()).checkout(
-          script_name=SCRIPT_NAME, limits=LIMITS
-        ) as session:
-          requested = configured()
-          with _grants(requested, admit=True) as grants:
-            if not requested or (
-              writable and not any(grant.write for grant in grants.values())
-            ):
-              raise ExtensionProgramError(
-                "permission_denied", "No active extensions are granted this access"
-              )
-            async with program_transaction(writable=writable) as graph:
-              bindings = Bindings(
-                grants,
-                ProgramContext(graph, publish),
-                writable=writable,
-              )
-              result = await feed(
-                session,
-                script,
-                bindings.functions(password if writable else None),
-                on_call_error=lambda error, snapshot: _call_error(source, error, snapshot),
-              )
-              payload = json.dumps(result, allow_nan=False, ensure_ascii=False)
-              if len(payload.encode()) > MAX_OUTPUT_BYTES:
-                raise limit_error("output_size", "Program output exceeds 256 KiB")
-              value = json.loads(payload)
-              if _deeper_than(value, MAX_OUTPUT_DEPTH):
-                raise limit_error("output_depth", "Program output is nested too deeply")
-              saving = writable
-            completed = True
-            return value
+      async with (
+        asyncio.timeout(REQUEST_SECONDS),
+        (await POOL.get()).checkout(script_name=SCRIPT_NAME, limits=LIMITS) as session,
+      ):
+        requested = configured()
+        with _grants(requested, admit=True) as grants:
+          if not requested or (
+            writable and not any(grant.write for grant in grants.values())
+          ):
+            raise ExtensionProgramError(
+              "permission_denied", "No active extensions are granted this access"
+            )
+          async with program_transaction(writable=writable) as graph:
+            bindings = _bindings(
+              grants, ProgramContext(graph, publish), writable=writable, password=password
+            )
+            result = await feed(
+              session,
+              script,
+              bindings,
+              on_call_error=lambda error, snapshot: _call_error(source, error, snapshot),
+            )
+            payload = json.dumps(result, allow_nan=False, ensure_ascii=False)
+            check_output(payload)
+            value = json.loads(payload)
+            if _deeper_than(value, MAX_OUTPUT_DEPTH):
+              raise limit_error("output_depth", "Program output is nested too deeply")
+            saving = writable
+          completed = True
+          return value
     except Exception as error:
       if not saving:
         raise

@@ -3,14 +3,18 @@ import typing
 import pydantic
 from pydantic.json_schema import SkipJsonSchema
 
+POSTGRES_INT_MIN = -(2**31)
+POSTGRES_INT_MAX = 2**31 - 1
 PostgresInteger = typing.Annotated[
-  pydantic.StrictInt, pydantic.Field(ge=-(2**31), le=2**31 - 1)
+  pydantic.StrictInt, pydantic.Field(ge=POSTGRES_INT_MIN, le=POSTGRES_INT_MAX)
 ]
 
 
-class ResolverEquality(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+def fits_postgres_integer(value: int | None) -> bool:
+  return value is not None and POSTGRES_INT_MIN <= value <= POSTGRES_INT_MAX
 
+
+class ResolverEquality(pydantic.BaseModel, extra="forbid", frozen=True):
   eq: pydantic.StrictStr
 
   @pydantic.field_validator("eq")
@@ -21,16 +25,12 @@ class ResolverEquality(pydantic.BaseModel):
     return value
 
 
-class StorageEquality(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class StorageEquality(pydantic.BaseModel, extra="forbid", frozen=True):
   eq: PostgresInteger
 
 
-class BlockQueryFilters(pydantic.BaseModel):
+class BlockQueryFilters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Block-only exact AND predicates; omission differs from a null equality."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   resolver: ResolverEquality | SkipJsonSchema[None] = None
   storage: StorageEquality | SkipJsonSchema[None] = None

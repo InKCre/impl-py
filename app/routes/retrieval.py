@@ -9,7 +9,6 @@ from inkcre_core.business.media_retrieval.search import MediaSearchError, covera
 from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.schemas.feature_retrieval import FEATURE_RETRIEVAL_CAPABILITY, FeatureQuery
 from inkcre_core.schemas.media_retrieval import MediaCoverage, MediaStatusRequest
-from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
 )
@@ -23,19 +22,13 @@ from inkcre_core.schemas.retrieval_program import (
   ProgramError,
   script_api,
 )
-from .validation import ranked_retrieval
+from app.business.peer.routes import peer_capability
+from .validation import PageLimit, found, page, ranked_retrieval
+from .peer import peer_errors
+from inkcre_core.business.retrieval_delegation import feature_call
 
 
 ROUTER = fastapi.APIRouter(tags=["retrieval"])
-
-PEER_INBOUNDS = (
-  PeerHTTPInbound(
-    capability=FEATURE_RETRIEVAL_CAPABILITY, method="POST", path="/retrieval/features"
-  ),
-  PeerHTTPInbound(
-    capability=RETRIEVAL_PROGRAM_CAPABILITY, method="POST", path="/retrieval/programs"
-  ),
-)
 
 
 class _ProgramRoute(APIRoute):
@@ -84,6 +77,7 @@ async def retrieval_program_help() -> str:
   response_model=RetrievalProgramResult,
   responses={status: {"model": ProgramDiagnostic} for status in (409, 410, 422, 429, 504)},
 )
+@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY)
 async def retrieve_program(
   body: RetrievalProgramRequest,
 ) -> RetrievalProgramResult | JSONResponse:
@@ -109,11 +103,12 @@ ROUTER.include_router(_PROGRAM_ROUTER)
 
 
 @ROUTER.post("/retrieval/features", response_model_exclude_none=True)
+@peer_capability(FEATURE_RETRIEVAL_CAPABILITY)
 async def feature_search(
   body: FeatureQuery, route_to_peer: PeerRef | None = None
 ) -> FeatureResult:
   """Rank by selected features. Only semantic search can dispatch a model request."""
-  with ranked_retrieval():
+  with peer_errors(feature_call, route_to_peer), ranked_retrieval():
     return await retrieve_features(body, route_to_peer=route_to_peer)
 
 
@@ -129,17 +124,16 @@ async def media_status(
 
 @ROUTER.get("/embedding-profiles")
 async def list_embedding_profiles(
-  limit: int | None = fastapi.Query(None, gt=0), cursor: int | None = None
-) -> dict[str, typing.Any]:
-  rows, next_cursor = await SemanticRetrievalManager.list_profiles(
-    limit=limit, cursor=cursor
+  limit: PageLimit = None, cursor: int | None = None
+) -> dict[str, object]:
+  return page(
+    "profiles", await SemanticRetrievalManager.list_profiles(limit=limit, cursor=cursor)
   )
-  return {"profiles": rows, "next_cursor": next_cursor}
 
 
 @ROUTER.get("/embedding-profiles/{profile_id}")
 async def get_embedding_profile(profile_id: int) -> EmbeddingProfileModel:
-  result = await SemanticRetrievalManager.get_profile(profile_id)
-  if result is None:
-    raise fastapi.HTTPException(404, f"Embedding profile {profile_id} not found")
-  return result
+  return found(
+    await SemanticRetrievalManager.get_profile(profile_id),
+    f"Embedding profile {profile_id} not found",
+  )

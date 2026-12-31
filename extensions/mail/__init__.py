@@ -4,36 +4,22 @@ import pydantic
 from app.business.extension.main import ExtensionBase
 from app.business.info_base.services import BlockService
 from app.business.info_base.resolver import ResolverManager
-from app.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from app.schemas.info_base.block import BlockModel
 
 from .live_search import SearchSessions
 from .schema import MailboxExclusionPolicy, MimePartMaterializeRequest
 
 
-MAIL_MIME_PART_MATERIALIZE_CAPABILITY = "extensions.mail.mime_part.materialize.v1"
-MAIL_MIME_PART_INBOUND = PeerHTTPInbound(
-  capability=MAIL_MIME_PART_MATERIALIZE_CAPABILITY,
-  method="POST",
-  path="/mail/mime-parts/materialize",
-)
-
-
-class MailExtensionConfig(pydantic.BaseModel):
+class MailExtensionConfig(pydantic.BaseModel, extra="forbid"):
   """Deployment defaults inherited once by newly used Mail Sources."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   default_excluded_mailboxes: MailboxExclusionPolicy = pydantic.Field(
     default_factory=MailboxExclusionPolicy
   )
 
 
-class Extension(
-  ExtensionBase[MailExtensionConfig],
-  ext_id="mail",
-  config_cls=MailExtensionConfig,
-):
+class Extension(ExtensionBase[MailExtensionConfig], ext_id="mail"):
   """Collect and solve Mail without introducing a Mail-specific browsing surface."""
 
   search_sessions: SearchSessions | None = None
@@ -71,16 +57,14 @@ class Extension(
     await super().on_close()
 
   @classmethod
-  def peer_inbounds(cls):
-    return (MAIL_MIME_PART_INBOUND,)
-
-  @classmethod
   def _register_apis(cls, router: fastapi.APIRouter) -> None:
+    from .resolver import MailMimePartResolver
     from .drafts import register_draft_apis
 
     register_draft_apis(router)
 
     @router.post("/mime-parts/materialize")
+    @peer_capability("extensions.mail.mime_part.materialize.v1")
     async def materialize_mime_part(
       body: MimePartMaterializeRequest,
     ) -> BlockModel:
@@ -88,10 +72,9 @@ class Extension(
       if block is None:
         raise fastapi.HTTPException(status_code=404, detail="MIME part Block not found")
       resolver = ResolverManager.get(block)
-      if resolver.__rsotype__ != "extensions.mail.mime_part.v1":
+      if not isinstance(resolver, MailMimePartResolver):
         raise fastapi.HTTPException(status_code=422, detail="Block is not a Mail MIME part")
-      solved = await resolver.get_solved_content(materialize_missing=True)
-      child = getattr(solved, "content", None)
+      child = await resolver.materialize_content()
       if child is None:
         raise fastapi.HTTPException(status_code=409, detail="MIME part is unavailable")
-      return child.block
+      return child

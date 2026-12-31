@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.job import JobHandler, JobManager
@@ -17,9 +17,7 @@ from .model import TwitterMedia
 EXTENSION_NAME = "inkcre/twitter"
 
 
-class MediaCollectionParameters(BaseModel):
-  model_config = ConfigDict(extra="forbid")
-
+class MediaCollectionParameters(BaseModel, extra="forbid"):
   media_block_ids: list[int] = Field(min_length=1)
   target_storage_id: StorageID
 
@@ -28,7 +26,6 @@ class MediaCollection(
   JobHandler[MediaCollectionParameters],
   job_type="extensions.twitter.collect_media.v1",
   description="Save captured X media to the selected writable Storage",
-  parameters_model=MediaCollectionParameters,
   default_timeout_seconds=1800,
 ):
   @classmethod

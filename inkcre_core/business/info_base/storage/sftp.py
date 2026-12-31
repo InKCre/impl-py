@@ -1,58 +1,21 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-import logging
 from pathlib import PurePosixPath
-from typing import Self
 from uuid import uuid4
 
 import asyncssh
-import pydantic
-import sqlmodel
 
+from inkcre_core.database_contract.storage import SFTPStorageConfig as SFTPStorageConfig
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import DEFAULT_MAX_RESPONSE_BYTES, StorageContentTooLargeError
+from .http import check_storage_size
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 _NOT_FOUND = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
-
-
-class SFTPStorageConfig(sqlmodel.SQLModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  host: str = pydantic.Field(min_length=1)
-  port: int = pydantic.Field(default=22, ge=1, le=65535, strict=True)
-  username: str = pydantic.Field(min_length=1)
-  known_hosts: str = pydantic.Field(min_length=1)
-  directory: str = pydantic.Field(min_length=1)
-  password: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-  private_key: pydantic.SecretStr | None = pydantic.Field(default=None, min_length=1)
-  private_key_passphrase: pydantic.SecretStr | None = pydantic.Field(
-    default=None, min_length=1
-  )
-  timeout: int = pydantic.Field(default=30, gt=0, strict=True)
-  max_bytes: int = pydantic.Field(default=DEFAULT_MAX_RESPONSE_BYTES, gt=0, strict=True)
-
-  @pydantic.field_validator("directory")
-  @classmethod
-  def validate_directory(cls, value: str) -> str:
-    directory = PurePosixPath(value)
-    if not directory.is_absolute() or ".." in directory.parts or "\x00" in value:
-      raise ValueError("SFTP storage directory must be an absolute path without traversal")
-    return str(directory)
-
-  @pydantic.model_validator(mode="after")
-  def validate_authentication(self) -> Self:
-    if (self.password is None) == (self.private_key is None):
-      raise ValueError("Configure either an SFTP password or a private key")
-    if self.private_key_passphrase is not None and self.private_key is None:
-      raise ValueError("An SFTP passphrase requires a private key")
-    if not self.known_hosts.strip():
-      raise ValueError("Configure a trusted SSH host key in known_hosts")
-    return self
 
 
 class SFTPStorage(
@@ -101,15 +64,15 @@ class SFTPStorage(
     async with self._connect() as sftp:
       try:
         stream = await sftp.open(path, "rb", encoding=None)
-        content = await stream.read(self._config.max_bytes + 1)
+        content: bytes = await stream.read(self._config.max_bytes + 1)
         await stream.close()
       except _NOT_FOUND as exc:
         raise LookupError(f"Storage object {block_content} not found") from exc
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     return content
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     pointer = str(uuid4())
     async with self._connect() as sftp, self._stage(sftp, content) as staged:
       await sftp.rename(staged, self._object_directory(pointer))
@@ -118,7 +81,7 @@ class SFTPStorage(
   async def update_content(
     self, block_content: str, content: bytes, storage: StorageRepository | None
   ) -> bool:
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     target = self._object_directory(block_content)
     async with self._connect() as sftp, self._stage(sftp, content) as staged:
       try:
@@ -142,12 +105,6 @@ class SFTPStorage(
 
   def _object_directory(self, pointer: str) -> PurePosixPath:
     return self._directory / self.serialize_pointer(pointer)
-
-  def _check_size(self, content: bytes) -> None:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
 
   @asynccontextmanager
   async def _stage(

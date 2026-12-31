@@ -10,6 +10,7 @@ from .main import (
   OutArcForm,
   StarsGraphForm,
   SubmitGraphResult,
+  row_id,
   Vector,
 )
 
@@ -37,5 +38,6 @@ __all__ = [
   "GraphRelationForm",
   "GraphForm",
   "SubmitGraphResult",
+  "row_id",
   "Vector",
 ]

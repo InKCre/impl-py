@@ -1,6 +1,6 @@
 # 查询邮件往来记录
 
-在支持 Core Python SDK 0.3.23 或以上的 Peer 上启用 Mail 扩展，给 MCP Sink 授予 Mail 读取权限。使用 `query_extensions` 查询已收录的邮件与地址信息。查询只读取信息库中已有的邮件和参与者关系，无需 IMAP 连接或写入权限。
+在兼容的 Peer 上启用 Mail 扩展（0.10.0 起支持往来查询，当前 SDK 要求见 [pyproject.toml](../../pyproject.toml)），给 MCP Sink 授予 Mail 读取权限。使用 `query_extensions` 查询已收录的邮件与地址信息。查询只读取信息库中已有的邮件和参与者关系，无需 IMAP 连接或写入权限。
 
 先通过 `help("mail")` 检查可用函数。已有明确的邮件地址 Block ID 时，可读取原始地址。例如把 42 和 57 换成已经确认的 Mail EmailAddress Block ID。
 

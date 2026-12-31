@@ -10,10 +10,9 @@ from inkcre_core.database_contract.jobs import (
   EmbeddingMaintenanceJobParameters as EmbeddingMaintenanceJobParameters,
 )
 from inkcre_core.schemas.ai import EmbeddingProfileID
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.main import BlockRow, RelationRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.retrieval import Nonblank
+from inkcre_core.schemas.retrieval import Nonblank, ProjectionOutcome
 from inkcre_core.schemas.pagination import (
   DEFAULT_SEARCH_LIMIT,
   RankedRequest,
@@ -29,18 +28,14 @@ def _default_entity_types() -> frozenset[SemanticEntityType]:
   return frozenset(("block", "relation"))
 
 
-class SemanticRetrievalConfig(pydantic.BaseModel):
+class SemanticRetrievalConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment-owned selection of the default vector space."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   default_profile: EmbeddingProfileID | None = None
 
 
-class VectorRetrievalOptions(pydantic.BaseModel):
+class VectorRetrievalOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   """Query-scoped controls over one already compatible vector space."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   limit: SearchLimit = DEFAULT_SEARCH_LIMIT
   min_score: float | None = pydantic.Field(default=None, ge=-1, le=1)
@@ -83,22 +78,18 @@ class PassageEvidence(pydantic.BaseModel):
   end: int
 
 
-class BlockSemanticRetrievalMatch(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class BlockSemanticRetrievalMatch(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["block"] = "block"
-  entity: BlockModel
+  entity: BlockRow
   score: float = pydantic.Field(ge=-1, le=1)
   passage: PassageEvidence | None = pydantic.Field(
     default=None, exclude_if=lambda value: value is None
   )
 
 
-class RelationSemanticRetrievalMatch(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RelationSemanticRetrievalMatch(pydantic.BaseModel, extra="forbid", frozen=True):
   type: typing.Literal["relation"] = "relation"
-  entity: RelationModel
+  entity: RelationRow
   score: float = pydantic.Field(ge=-1, le=1)
   passage: PassageEvidence | None = pydantic.Field(
     default=None, exclude_if=lambda value: value is None
@@ -111,27 +102,21 @@ SemanticRetrievalMatch: typing.TypeAlias = typing.Annotated[
 ]
 
 
-class SemanticRetrievalResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SemanticRetrievalResult(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: EmbeddingProfileID
   metric: typing.Literal["cosine"] = "cosine"
   matches: tuple[SemanticRetrievalMatch, ...]
   next_cursor: SearchCursor | None = None
 
 
-class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   entity_type: SemanticEntityType
   entity: int
-  outcome: typing.Literal["unavailable", "failed"]
+  outcome: ProjectionOutcome
   reason: str
 
 
-class EmbeddingMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceReport(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: EmbeddingProfileID
   embedded: int = 0
   unavailable: int = 0

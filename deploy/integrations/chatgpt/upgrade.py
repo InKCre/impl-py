@@ -1,6 +1,8 @@
 """Upgrade a personal Heroku deployment to the current stable Python App release."""
 
 import argparse
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import fcntl
 import json
@@ -30,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
 CORE = "ghcr.io/inkcre/impl-py"
 DIGEST = r"sha256:[0-9a-f]{64}"
+MANIFEST_INSPECT = ("docker", "buildx", "imagetools", "inspect", "--format")
 REVISION_LABEL = "org.opencontainers.image.revision"
 BASE_LABEL = "io.inkcre.chatgpt.core-image"
 LAUNCHER = ["python", "/opt/inkcre-chatgpt/launcher.py"]
@@ -151,12 +154,15 @@ class Upgrade:
     self.previous = None
     self.failure_log = None
 
-  def start(self, stage):
+  def start(self, stage: str) -> None:
     self.stage = stage
     print(f"Running {stage}", flush=True)
 
-  def complete(self):
-    self.completed = self.stage
+  @contextmanager
+  def step(self, stage: str) -> Generator[None, None, None]:
+    self.start(stage)
+    yield
+    self.completed = stage
 
   def run(
     self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90, step=None
@@ -244,15 +250,7 @@ class Upgrade:
     return json.loads(self.output(*command, **kwargs))
 
   def digest(self, image, *, pulling=False):
-    command = (
-      "docker",
-      "buildx",
-      "imagetools",
-      "inspect",
-      "--format",
-      "{{.Manifest.Digest}}",
-      image,
-    )
+    command = (*MANIFEST_INSPECT, "{{.Manifest.Digest}}", image)
     result = (
       self.run_transfer("pull manifest", *command, timeout=90)
       if pulling
@@ -270,13 +268,7 @@ class Upgrade:
     digest = self.digest(version_ref)
     base = f"{CORE}@{digest}"
     revision = self.output(
-      "docker",
-      "buildx",
-      "imagetools",
-      "inspect",
-      "--format",
-      '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}',
-      base,
+      *MANIFEST_INSPECT, '{{index .Image.Config.Labels "' + REVISION_LABEL + '"}}', base
     )
     require(
       re.fullmatch(r"[0-9a-f]{40}", revision),
@@ -349,19 +341,23 @@ class Upgrade:
     print(f"{self.host.name} composition {digest}", flush=True)
     return digest
 
-  def check_database_target(self, checkout):
-    app_url = self.host.database_url()
-    identity = self.database.resolve(self.owner_url, app_url)
-    probe = self.run(
+  def run_database(
+    self, checkout: Path, url: str, *command: str, allow_failure: bool = False
+  ) -> subprocess.CompletedProcess[str]:
+    return self.run(
       "pdm",
       "run",
       "python",
-      "-c",
-      RUNTIME_LOGIN,
+      *command,
       cwd=checkout,
-      database_url=app_url,
-      allow_failure=True,
+      database_url=url,
+      allow_failure=allow_failure,
     )
+
+  def check_database_target(self, checkout):
+    app_url = self.host.database_url()
+    identity = self.database.resolve(self.owner_url, app_url)
+    probe = self.run_database(checkout, app_url, "-c", RUNTIME_LOGIN, allow_failure=True)
     require(
       probe.returncode == 0 and probe.stdout.strip() == "ok",
       "Application runtime database login or current_user verification failed.",
@@ -369,18 +365,15 @@ class Upgrade:
     return identity
 
   def readiness(self, checkout):
-    result = self.run(
-      "pdm",
-      "run",
-      "python",
+    result = self.run_database(
+      checkout,
+      self.owner_url,
       "scripts/container.py",
       "db",
       "ready",
       "--profile",
       "runtime",
       "--json",
-      cwd=checkout,
-      database_url=self.owner_url,
       allow_failure=True,
     )
     report = json.loads(result.stdout)
@@ -405,29 +398,15 @@ class Upgrade:
     )
     return False
 
-  def gate(self, checkout):
-    require(
-      self.output(
-        "pdm", "run", "python", "-c", ACTIVE_JOBS, cwd=checkout, database_url=self.owner_url
-      )
-      == "idle",
-      "Target database has pending or running Jobs.",
-    )
+  def gate(self, checkout: Path) -> None:
+    jobs = self.run_database(checkout, self.owner_url, "-c", ACTIVE_JOBS)
+    require(jobs.stdout.strip() == "idle", "Target database has pending or running Jobs.")
     current = now()
-    nearest = min(
-      abs(
-        (
-          current
-          - (
-            current.replace(hour=0, minute=0, second=0, microsecond=0)
-            + timedelta(hours=hour)
-          )
-        ).total_seconds()
-      )
-      for hour in (0, 12, 24)
-    )
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    interval = timedelta(hours=12)
+    elapsed = (current - midnight) % interval
     require(
-      nearest > self.args.block_minutes * 60,
+      min(elapsed, interval - elapsed) > timedelta(minutes=self.args.block_minutes),
       "Inside the protected window around 00:00 or 12:00 UTC.",
     )
 
@@ -459,116 +438,103 @@ class Upgrade:
           source = self.output("git", "show", f"{receipt['revision']}:pyproject.toml")
           version = tomllib.loads(source)["project"]["version"]
         if version == self.args.version and receipt["project"] == self.database.key:
-          self.start("ChatGPT verification")
-          self.host.verify(active, self.args.total_wait_seconds)
-          self.complete()
+          with self.step("ChatGPT verification"):
+            self.host.verify(active, self.args.total_wait_seconds)
           return
       self.database.recovery = self.previous = None
       self.release_status = self.catalog_status = "unchanged"
 
-    self.start("Python App image identity")
-    revision, base = self.revision()
-    self.complete()
+    with self.step("Python App image identity"):
+      revision, base = self.revision()
     require(self.owner_url, f"Set {OWNER_URL} in the local process environment.")
     with tempfile.TemporaryDirectory(prefix="inkcre-chatgpt-") as scratch:
-      self.start("candidate source and ChatGPT image transfer")
-      checkout = self.source(revision, Path(scratch))
-      registry_digest = self.transfer(checkout, revision, base)
-      self.complete()
+      with self.step("candidate source and ChatGPT image transfer"):
+        checkout = self.source(revision, Path(scratch))
+        registry_digest = self.transfer(checkout, revision, base)
 
-      self.start("local database contract")
-      self.host.preflight()
-      self.run(
-        "pdm",
-        "install",
-        "-G",
-        "app",
-        "--prod",
-        "--frozen-lockfile",
-        cwd=checkout,
-        timeout=900,
-      )
-      identity = self.check_database_target(checkout)
-      if not self.readiness(checkout):
-        require(
-          self.args.reconcile_builtins,
-          "Built-in catalog differs. Opt in with --reconcile-builtins.",
-        )
-        self.gate(checkout)
-        self.catalog_status = "reconciliation attempted"
+      with self.step("local database contract"):
+        self.host.preflight()
         self.run(
           "pdm",
-          "run",
-          "python",
-          "scripts/container.py",
-          "db",
-          "reconcile-builtins",
+          "install",
+          "-G",
+          "app",
+          "--prod",
+          "--frozen-lockfile",
           cwd=checkout,
-          database_url=self.owner_url,
+          timeout=900,
         )
-        self.catalog_status = "reconciled"
-        require(self.readiness(checkout), "Catalog still differs after reconciliation.")
-      self.complete()
+        identity = self.check_database_target(checkout)
+        if not self.readiness(checkout):
+          require(
+            self.args.reconcile_builtins,
+            "Built-in catalog differs. Opt in with --reconcile-builtins.",
+          )
+          self.gate(checkout)
+          self.catalog_status = "reconciliation attempted"
+          self.run_database(
+            checkout, self.owner_url, "scripts/container.py", "db", "reconcile-builtins"
+          )
+          self.catalog_status = "reconciled"
+          require(self.readiness(checkout), "Catalog still differs after reconciliation.")
 
-      self.start("release gate")
-      state = self.host.release_state()
-      latest, _, previous = state
-      require(
-        self.digest(self.host.registry) == registry_digest,
-        "Application registry tag changed.",
-      )
-      require(
-        self.check_database_target(checkout) == identity,
-        "The target database changed during preflight.",
-      )
-      self.gate(checkout)
-      self.complete()
+      with self.step("release gate"):
+        state = self.host.release_state()
+        latest, _, previous = state
+        require(
+          self.digest(self.host.registry) == registry_digest,
+          "Application registry tag changed.",
+        )
+        require(
+          self.check_database_target(checkout) == identity,
+          "The target database changed during preflight.",
+        )
+        self.gate(checkout)
 
       if self.database.backup is not None:
-        self.start("database recovery point")
-        self.database.backup(identity, now())
-        self.complete()
+        with self.step("database recovery point"):
+          self.database.backup(identity, now())
 
-      self.start(f"{self.host.name} release")
-      # Preflight can run into the protected window.
-      require(
-        self.host.release_state() == state, "Application release changed before switching."
-      )
-      require(
-        self.digest(self.host.registry) == registry_digest,
-        "Application registry tag changed.",
-      )
-      self.gate(checkout)
-      self.previous = previous
-      receipt = {
-        "revision": revision,
-        "version": self.args.version,
-        "project": self.database.key,
-        "expected": latest + 1,
-        "before": previous,
-        "after": None,
-        "recovery": self.database.recovery,
-        "catalog": self.catalog_status,
-      }
-      write_receipt(receipt_path, receipt)
-      self.release_status = "unknown"
-      self.host.release()
-      newest, status, current = self.host.release_state()
-      require(
-        newest == receipt["expected"], "Could not confirm a single new application release."
-      )
-      if status != "succeeded":
-        receipt_path.unlink()
-        self.release_status = f"unchanged (v{current}); release v{newest} {status}"
-        raise UpgradeError(f"{self.host.name} release {status}.")
-      require(current == newest, "The new application release is not active.")
-      self.release_status = f"released v{current}"
-      write_receipt(receipt_path, {**receipt, "after": current})
-      self.complete()
+      with self.step(f"{self.host.name} release"):
+        # Preflight can run into the protected window.
+        require(
+          self.host.release_state() == state,
+          "Application release changed before switching.",
+        )
+        require(
+          self.digest(self.host.registry) == registry_digest,
+          "Application registry tag changed.",
+        )
+        self.gate(checkout)
+        self.previous = previous
+        receipt = {
+          "revision": revision,
+          "version": self.args.version,
+          "project": self.database.key,
+          "expected": latest + 1,
+          "before": previous,
+          "after": None,
+          "recovery": self.database.recovery,
+          "catalog": self.catalog_status,
+        }
+        write_receipt(receipt_path, receipt)
+        self.release_status = "unknown"
+        self.host.release()
+        newest, status, current = self.host.release_state()
+        require(
+          newest == receipt["expected"],
+          "Could not confirm a single new application release.",
+        )
+        if status != "succeeded":
+          receipt_path.unlink()
+          self.release_status = f"unchanged (v{current}); release v{newest} {status}"
+          raise UpgradeError(f"{self.host.name} release {status}.")
+        require(current == newest, "The new application release is not active.")
+        self.release_status = f"released v{current}"
+        write_receipt(receipt_path, {**receipt, "after": current})
 
-      self.start("ChatGPT verification")
-      self.host.verify(current, self.args.total_wait_seconds)
-      self.complete()
+      with self.step("ChatGPT verification"):
+        self.host.verify(current, self.args.total_wait_seconds)
 
   def report(self):
     print(

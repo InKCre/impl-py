@@ -1,107 +1,73 @@
 """Keep exact Heroku image transfers ahead of a maintenance migration."""
 
 import json
-import os
-import subprocess
 from pathlib import Path
 
+from tests.delivery.command_stubs import run_script, stub
 
-SCRIPT = Path(__file__).parents[1] / "scripts/automation/production_delivery.sh"
+
+HEAD = "a" * 40
+CREDENTIAL = "test-heroku-token-must-not-appear"
 
 
-def test_transfer_images_pushes_only_the_exact_process_tags(tmp_path: Path) -> None:
-  bin_directory = tmp_path / "bin"
-  bin_directory.mkdir()
-  calls_path = tmp_path / "docker-calls.jsonl"
-  docker = bin_directory / "docker"
-  docker.write_text(
-    "#!/usr/bin/env python3\n"
-    "import json, os, sys\n"
-    "from pathlib import Path\n"
-    "args = sys.argv[1:]\n"
-    "if not (args and args[0] == 'login'):\n"
-    "  with Path(os.environ['DOCKER_CALLS']).open('a') as calls:\n"
-    "    calls.write(json.dumps(args) + '\\n')\n"
-    "if args and args[0] == 'login':\n"
-    "  sys.stdin.read()\n"
-    "  raise SystemExit(0)\n"
-    "if args[:2] == ['image', 'inspect']:\n"
-    "  image = args[-1]\n"
-    "  if (image.startswith('registry.heroku.com/') and\n"
-    "      image == os.environ.get('MISMATCH_REMOTE')):\n"
-    "    print('sha256:wrong-content')\n"
-    "  else:\n"
-    "    print('sha256:source-content')\n"
-    "  raise SystemExit(0)\n"
-    "",
-    encoding="utf-8",
+def _run(directory: Path, command: str, **variables: str):
+  stub(
+    directory / "docker",
+    r"""
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+
+    args = sys.argv[1:]
+    if args[0] == "login" and "MISMATCH_REMOTE" not in os.environ:
+      sys.stdin.read()
+      raise SystemExit(0)
+    with Path(os.environ["DOCKER_CALLS"]).open("a") as calls:
+      calls.write(json.dumps(args) + "\n")
+    if args[:2] == ["image", "inspect"]:
+      wrong = args[-1] == os.environ.get("MISMATCH_REMOTE")
+      print("sha256:wrong-content" if wrong else "sha256:source-content")
+    elif args[0] != "pull" and not (
+      args[0] in ("tag", "push") and "MISMATCH_REMOTE" not in os.environ
+    ):
+      raise SystemExit("unexpected Docker command")
+  """,
   )
-  docker.chmod(0o755)
-  test_credential = "test-heroku-token-must-not-appear"
-  head = "a" * 40
-  result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local CLI stub.
-    ["bash", str(SCRIPT), "transfer-images"],
-    check=False,
-    capture_output=True,
-    text=True,
+  return run_script(
+    directory,
+    "production_delivery.sh",
+    command,
     env={
-      **os.environ,
-      "PATH": f"{bin_directory}:{os.environ['PATH']}",
       "APP_NAME": "inkcre-owner-core",
-      "HEROKU_API_KEY": test_credential,
-      "HEAD_SHA": head,
+      "HEAD_SHA": HEAD,
       "POSTGREST_APP_NAME": "inkcre-owner-postgrest",
-      "DOCKER_CALLS": str(calls_path),
+      "DOCKER_CALLS": str(directory / "docker-calls.jsonl"),
+      **variables,
     },
   )
 
+
+def test_transfer_images_pushes_only_the_exact_process_tags(tmp_path: Path) -> None:
+  result = _run(tmp_path, "transfer-images", HEROKU_API_KEY=CREDENTIAL)
   assert result.returncode == 0, result.stderr
-  assert test_credential not in result.stdout + result.stderr
-  calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
+  assert CREDENTIAL not in result.stdout + result.stderr
+  calls = [
+    json.loads(line) for line in (tmp_path / "docker-calls.jsonl").read_text().splitlines()
+  ]
   expected_tags = {
-    "registry.heroku.com/inkcre-owner-core/web": f"inkcre-production-web:{head}",
-    "registry.heroku.com/inkcre-owner-core/release": f"inkcre-production-release:{head}",
-    "registry.heroku.com/inkcre-owner-postgrest/web": f"inkcre-production-postgrest:{head}",
+    "registry.heroku.com/inkcre-owner-core/web": f"inkcre-production-web:{HEAD}",
+    "registry.heroku.com/inkcre-owner-core/release": f"inkcre-production-release:{HEAD}",
+    "registry.heroku.com/inkcre-owner-postgrest/web": f"inkcre-production-postgrest:{HEAD}",
   }
   assert {call[2]: call[1] for call in calls if call[0] == "tag"} == expected_tags
   assert {call[1] for call in calls if call[0] == "push"} == expected_tags.keys()
 
 
 def test_release_refuses_a_remote_tag_with_different_image_content(tmp_path: Path) -> None:
-  bin_directory = tmp_path / "bin"
-  bin_directory.mkdir()
-  docker = bin_directory / "docker"
-  docker.write_text(
-    "#!/usr/bin/env python3\n"
-    "import os, sys\n"
-    "args = sys.argv[1:]\n"
-    "if args[:2] == ['image', 'inspect']:\n"
-    "  content = (\n"
-    "    'sha256:wrong-content' if args[-1] == os.environ['MISMATCH_REMOTE']\n"
-    "    else 'sha256:source-content'\n"
-    "  )\n"
-    "  print(content)\n"
-    "elif args[0] == 'pull':\n"
-    "  raise SystemExit(0)\n"
-    "else:\n"
-    "  raise SystemExit('unexpected Docker command')\n",
-    encoding="utf-8",
+  result = _run(
+    tmp_path,
+    "verify-transferred-images",
+    MISMATCH_REMOTE="registry.heroku.com/inkcre-owner-core/web",
   )
-  docker.chmod(0o755)
-  result = subprocess.run(  # noqa: S603 - exercise the checked-in verifier with a local CLI stub.
-    ["bash", str(SCRIPT), "verify-transferred-images"],
-    check=False,
-    capture_output=True,
-    text=True,
-    env={
-      **os.environ,
-      "PATH": f"{bin_directory}:{os.environ['PATH']}",
-      "APP_NAME": "inkcre-owner-core",
-      "HEAD_SHA": "a" * 40,
-      "POSTGREST_APP_NAME": "inkcre-owner-postgrest",
-      "MISMATCH_REMOTE": "registry.heroku.com/inkcre-owner-core/web",
-    },
-  )
-
   assert result.returncode != 0
   assert "does not match source image" in result.stderr

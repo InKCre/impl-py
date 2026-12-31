@@ -1,16 +1,16 @@
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-import logging
 from uuid import UUID
 
 import sqlmodel
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.info_base.storage import StorageRepository
 
 from .main import WritableStorage
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 def serialize_uuid_pointer(pointer: str) -> str:

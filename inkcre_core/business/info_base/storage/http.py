@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-import aiohttp
-import pydantic
-import sqlmodel
+from io import BytesIO
 
+import aiohttp
+
+from inkcre_core.database_contract.storage import (
+  HTTPStorageConfig as HTTPStorageConfig,
+  DEFAULT_MAX_RESPONSE_BYTES as DEFAULT_MAX_RESPONSE_BYTES,
+)
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from .main import Storage
@@ -16,23 +20,17 @@ __all__ = [
 ]
 
 
-DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
-
-
-class HTTPStorageConfig(sqlmodel.SQLModel):
-  """Configuration for bounded HTTP byte retrieval."""
-
-  timeout: int = pydantic.Field(default=30, gt=0)
-  follow_redirects: bool = True
-  max_response_bytes: int = pydantic.Field(
-    default=DEFAULT_MAX_RESPONSE_BYTES,
-    gt=0,
-  )
 
 
 class StorageContentTooLargeError(ValueError):
   """The configured byte boundary was exceeded while hydrating content."""
+
+
+def check_storage_size(size: int, maximum: int) -> None:
+  """Apply the same object byte limit to writes and remote reads."""
+  if size > maximum:
+    raise StorageContentTooLargeError(f"Storage content exceeded {maximum} bytes")
 
 
 class HTTPStorage(
@@ -55,17 +53,15 @@ class HTTPStorage(
   async def get_raw_content(self, block_content: str) -> bytes:
     url = self._url(block_content)
 
-    timeout = aiohttp.ClientTimeout(total=self._config.timeout)
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
-      timeout=timeout,
-    ) as session:
-      async with session.get(
-        url,
-        allow_redirects=self._config.follow_redirects,
-      ) as response:
-        response.raise_for_status()
-        return await read_response_bytes(response, self._config.max_response_bytes)
+    async with (
+      aiohttp.ClientSession(
+        connector=AIOHTTP_CONNECTOR_GETTER(),
+        timeout=aiohttp.ClientTimeout(total=self._config.timeout),
+      ) as session,
+      session.get(url, allow_redirects=self._config.follow_redirects) as response,
+    ):
+      response.raise_for_status()
+      return await read_response_bytes(response, self._config.max_response_bytes)
 
 
 async def read_response_bytes(response: aiohttp.ClientResponse, max_bytes: int) -> bytes:
@@ -75,11 +71,9 @@ async def read_response_bytes(response: aiohttp.ClientResponse, max_bytes: int) 
       f"HTTP response declares {content_length} bytes; limit is {max_bytes}"
     )
 
-  chunks: list[bytes] = []
-  received = 0
-  async for chunk in response.content.iter_chunked(READ_CHUNK_BYTES):
-    received += len(chunk)
-    if received > max_bytes:
-      raise StorageContentTooLargeError(f"HTTP response exceeded {max_bytes} bytes")
-    chunks.append(chunk)
-  return b"".join(chunks)
+  with BytesIO() as body:
+    async for chunk in response.content.iter_chunked(READ_CHUNK_BYTES):
+      if body.tell() + len(chunk) > max_bytes:
+        raise StorageContentTooLargeError(f"HTTP response exceeded {max_bytes} bytes")
+      body.write(chunk)
+    return body.getvalue()

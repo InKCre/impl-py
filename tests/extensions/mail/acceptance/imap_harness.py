@@ -10,7 +10,7 @@ import imaplib
 import os
 from pathlib import Path
 import re
-import shutil
+import resource
 import socket
 import subprocess
 import tempfile
@@ -26,12 +26,10 @@ class DovecotHarness:
   username = "acceptance@inkcre.local"
   password = "acceptance-pass"  # noqa: S105 - disposable loopback fixture
 
-  def __init__(self, distribution_root: Path, work_root: Path):
-    self.distribution_root = distribution_root
-    self.runtime = Path(tempfile.mkdtemp(prefix="inkcre-mail-acceptance.", dir=work_root))
+  def __init__(self, binary: Path, work_root: Path):
+    self.binary = binary.resolve()
+    self.work_root = work_root
     self.port = self._reserve_port()
-    self.process: subprocess.Popen[bytes] | None = None
-    self._output = None
 
   @staticmethod
   def _reserve_port() -> int:
@@ -39,62 +37,60 @@ class DovecotHarness:
       probe.bind(("127.0.0.1", 0))
       return int(probe.getsockname()[1])
 
-  @property
-  def binary(self) -> Path:
-    return self.distribution_root / "install" / "sbin" / "dovecot"
-
-  def start(self) -> None:
-    if not self.binary.is_file():
-      raise RuntimeError(f"Dovecot binary is unavailable: {self.binary}")
-    for child in ("etc", "run", "state", "log", "mail/home"):
-      (self.runtime / child).mkdir(parents=True, exist_ok=True)
-    config = self.runtime / "etc" / "dovecot.conf"
-    config.write_text(self._configuration(), encoding="utf-8")
-    output_path = self.runtime / "log" / "process.log"
-    self._output = output_path.open("ab")
-    environment = os.environ.copy()
-    extra_libraries = os.getenv("INKCRE_DOVECOT_DYLD_LIBRARY_PATH")
-    if extra_libraries:
-      current = environment.get("DYLD_LIBRARY_PATH")
-      environment["DYLD_LIBRARY_PATH"] = (
-        extra_libraries if not current else f"{extra_libraries}:{current}"
+  @contextlib.contextmanager
+  def running(self):
+    # UNIX socket paths must fit even when the checkout and work directory are deep.
+    with (
+      tempfile.TemporaryDirectory(dir=self.work_root, prefix="inkcre-mail-") as state,
+      tempfile.TemporaryDirectory(dir="/tmp", prefix="inkcre-imap-") as sockets,
+    ):
+      runtime = Path(state)
+      (runtime / "mail").mkdir()
+      (runtime / "state").mkdir()
+      config = runtime / "dovecot.conf"
+      config.write_text(
+        self._configuration(runtime, Path(sockets) / "run"), encoding="utf-8"
       )
-    self.process = subprocess.Popen(  # noqa: S603 - validated acceptance binary
-      [str(self.binary), "-F", "-c", str(config)],
-      cwd=self.runtime,
-      env=environment,
-      stdout=self._output,
-      stderr=subprocess.STDOUT,
-    )
+      environment = os.environ.copy()
+      if extra := os.getenv("INKCRE_DOVECOT_DYLD_LIBRARY_PATH"):
+        current = environment.get("DYLD_LIBRARY_PATH")
+        environment["DYLD_LIBRARY_PATH"] = f"{extra}:{current}" if current else extra
+
+      output = runtime / "process.log"
+      with (
+        output.open("wb") as log,
+        subprocess.Popen(  # noqa: S603 - explicit local acceptance binary
+          [str(self.binary), "-F", "-c", str(config)],
+          cwd=runtime,
+          env=environment,
+          stdout=log,
+          stderr=subprocess.STDOUT,
+        ) as process,
+      ):
+        try:
+          self._wait_for_login(process, output)
+          yield self
+        finally:
+          process.terminate()
+          try:
+            process.wait(timeout=5)
+          except subprocess.TimeoutExpired:
+            process.kill()
+
+  def _wait_for_login(self, process, output: Path) -> None:
     deadline = time.monotonic() + 10
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-      if self.process.poll() is not None:
-        break
+    last_error = None
+    while process.poll() is None and time.monotonic() < deadline:
       try:
         with self.connect():
           return
       except (ConnectionError, OSError, imaplib.IMAP4.error) as error:
         last_error = error
         time.sleep(0.05)
-    self.stop(preserve=True)
-    detail = output_path.read_text(encoding="utf-8", errors="replace")
+    detail = "\n".join(
+      path.read_text(errors="replace")[-2048:] for path in output.parent.glob("*.log")
+    )
     raise RuntimeError(f"Dovecot did not become ready: {last_error}\n{detail}")
-
-  def stop(self, *, preserve: bool = False) -> None:
-    if self.process is not None and self.process.poll() is None:
-      self.process.terminate()
-      try:
-        self.process.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        self.process.kill()
-        self.process.wait(timeout=5)
-    self.process = None
-    if self._output is not None:
-      self._output.close()
-      self._output = None
-    if not preserve:
-      shutil.rmtree(self.runtime)
 
   @contextlib.contextmanager
   def connect(self):
@@ -178,18 +174,21 @@ class DovecotHarness:
       if status != "OK":
         raise RuntimeError(f"EXPUNGE failed: {detail!r}")
 
-  def _configuration(self) -> str:
+  def _configuration(self, runtime: Path, sockets: Path) -> str:
+    # macOS uses a signed limit smaller than Dovecot’s "unlimited" sentinel.
+    limit = resource.getrlimit(resource.RLIMIT_AS)[1]
+    memory = "unlimited" if limit < 0 else f"{limit} B"
     user = getpass.getuser()
     group = grp.getgrgid(os.getgid()).gr_name
     return f"""dovecot_config_version = 2.4.4
 dovecot_storage_version = 2.4.4
 
-base_dir = {self.runtime / "run"}
-state_dir = {self.runtime / "state"}
+base_dir = {sockets}
+state_dir = {runtime / "state"}
 listen = 127.0.0.1
 default_client_limit = 32
 default_process_limit = 8
-default_vsz_limit = unlimited
+default_vsz_limit = {memory}
 protocols {{
   imap = yes
 }}
@@ -198,7 +197,7 @@ auth_allow_cleartext = yes
 auth_mechanisms = plain login
 ssl = no
 
-mail_home = {self.runtime / "mail/home"}
+mail_home = {runtime / "mail"}
 mail_driver = maildir
 mail_path = ~/Maildir
 mail_uid = {os.getuid()}
@@ -232,6 +231,6 @@ service imap-hibernate {{
   executable = imap
 }}
 
-log_path = {self.runtime / "log/dovecot.log"}
-info_log_path = {self.runtime / "log/dovecot-info.log"}
+log_path = {runtime / "dovecot.log"}
+info_log_path = {runtime / "dovecot-info.log"}
 """

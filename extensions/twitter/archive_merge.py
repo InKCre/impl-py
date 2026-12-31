@@ -12,41 +12,36 @@ def _merge_content(target: dict[str, JsonValue], incoming: dict[str, JsonValue])
     if isinstance(value, dict) and isinstance(current, dict):
       _merge_content(current, value)
     else:
-      target[key] = copy.deepcopy(value)
+      target[key] = value
 
 
-def _observation_time_at_millisecond_precision(value: str) -> datetime.datetime:
+def _milliseconds(value: str) -> datetime.datetime:
   parsed = datetime.datetime.fromisoformat(value)
-  microseconds_per_millisecond = 1_000
-  milliseconds = parsed.microsecond // microseconds_per_millisecond
-  return parsed.replace(microsecond=milliseconds * microseconds_per_millisecond)
+  return parsed.replace(microsecond=parsed.microsecond // 1000 * 1000)
+
+
+def _mapping(value: JsonValue) -> dict[str, JsonValue]:
+  return value if isinstance(value, dict) else {}
 
 
 def merge_archive_record(
   existing: dict[str, JsonValue], incoming: dict[str, JsonValue]
 ) -> dict[str, JsonValue]:
   result = copy.deepcopy(existing)
-  _merge_content(
-    result,
-    {
-      key: value
-      for key, value in incoming.items()
-      if key not in {"counts", "countsObservedAt"}
-    },
-  )
-  counts = incoming.get("counts")
-  if not isinstance(counts, dict):
-    return result
+  add_capture(result, copy.deepcopy(incoming))
+  return result
 
-  current_counts = result.get("counts")
-  if not isinstance(current_counts, dict):
-    current_counts = {}
-  current_times = result.get("countsObservedAt")
-  if not isinstance(current_times, dict):
-    current_times = {}
-  incoming_times = incoming.get("countsObservedAt")
-  if not isinstance(incoming_times, dict):
-    incoming_times = {}
+
+def add_capture(result: dict[str, JsonValue], capture: dict[str, JsonValue]) -> None:
+  """Fold a fresh, owned capture into a batch, in observation order."""
+  counts = capture.pop("counts", None)
+  incoming_times = _mapping(capture.pop("countsObservedAt", None))
+  _merge_content(result, capture)
+  if not isinstance(counts, dict):
+    return
+
+  current_counts = _mapping(result.get("counts"))
+  current_times = _mapping(result.get("countsObservedAt"))
 
   for key, value in counts.items():
     observed_at = incoming_times.get(key)
@@ -54,17 +49,14 @@ def merge_archive_record(
     if (
       isinstance(observed_at, str)
       and isinstance(current_time, str)
-      and _observation_time_at_millisecond_precision(observed_at)
-      < _observation_time_at_millisecond_precision(current_time)
+      and _milliseconds(observed_at) < _milliseconds(current_time)
     ):
       continue
-    count_changed = key not in current_counts or current_counts[key] != value
-    if count_changed:
-      current_counts[key] = copy.deepcopy(value)
+    if key not in current_counts or current_counts[key] != value:
+      current_counts[key] = value
+      current_times.pop(key, None)
     if isinstance(observed_at, str):
       current_times[key] = observed_at
-    elif count_changed:
-      current_times.pop(key, None)
 
   if current_counts:
     result["counts"] = current_counts
@@ -72,7 +64,6 @@ def merge_archive_record(
     result["countsObservedAt"] = current_times
   else:
     result.pop("countsObservedAt", None)
-  return result
 
 
-__all__ = ["merge_archive_record"]
+__all__ = ["add_capture", "merge_archive_record"]

@@ -20,6 +20,15 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 
 
+_RETRIES = sqlalchemy.table(
+  "lexical_retries",
+  sqlalchemy.column("block", sqlalchemy.Integer),
+  sqlalchemy.column("version", sqlalchemy.DateTime(timezone=True)),
+  sqlalchemy.column("due_at", sqlalchemy.DateTime(timezone=True)),
+  schema="inkcre_internal",
+)
+
+
 def _content_pending():
   # Older Peers replace updated_at but cannot clear a marker they predate.
   record = BlockLexicalRecordModel
@@ -290,14 +299,23 @@ class LexicalRepository(Repository):
     page_size: int,
     rebuild_cutoff: datetime.datetime | None,
     *,
-    include_shallow: bool,
-  ) -> tuple[list[tuple[BlockModel, bool]], int, bool]:
+    resolvers: tuple[str, ...] | None = None,
+  ) -> tuple[list[BlockModel], int, bool]:
     key = col(BlockModel.id)
-    statement = self._candidates(rebuild_cutoff, include_shallow).where(key > cursor)
-    result = await self._session.execute(statement.order_by(key).limit(page_size + 1))
-    candidates = [(block, bool(shallow)) for block, shallow in result]
+    if resolvers is not None:
+      due = _RETRIES.c.due_at
+      statement = (
+        self._automatic_candidates(resolvers)
+        .where(due.is_(None) | (due <= sqlalchemy.func.statement_timestamp()))
+        .order_by(due.asc().nulls_first(), col(BlockModel.updated_at).desc())
+      )
+    else:
+      statement = self._candidates(rebuild_cutoff)
+    statement = statement.where(key > cursor)
+    result = await self._session.scalars(statement.order_by(key).limit(page_size + 1))
+    candidates = list(result)
     blocks = candidates[:page_size]
-    next_cursor = typing.cast(int, blocks[-1][0].id) if blocks else cursor
+    next_cursor = typing.cast(int, blocks[-1].id) if blocks else cursor
     return blocks, next_cursor, len(candidates) <= page_size
 
   async def projection_coverage(
@@ -355,17 +373,48 @@ class LexicalRepository(Repository):
     )
     return await metadata_page(self._session, statement, block, limit=limit, after=after)
 
-  async def pending_versions(self, limit: int) -> dict[int, datetime.datetime]:
-    """Bounded scheduling probe. No content or external reads."""
-    statement = (
+  def _automatic_candidates(self, resolvers: tuple[str, ...]):
+    return (
       self._candidates(None)
-      .with_only_columns(col(BlockModel.id), col(BlockModel.updated_at))
-      .order_by(col(BlockModel.updated_at).desc())
-      .limit(limit)
+      .outerjoin(
+        _RETRIES,
+        (_RETRIES.c.block == col(BlockModel.id))
+        & _RETRIES.c.version.is_not_distinct_from(col(BlockModel.updated_at)),
+      )
+      .where(
+        col(BlockModel.resolver).in_(resolvers)
+        # A stored file can still expose a public name before its extension loads.
+        | (col(BlockModel.storage).is_not(None) & _RETRIES.c.block.is_(None))
+      )
     )
-    return {
-      identity: version for identity, version in await self._session.execute(statement)
-    }
+
+  async def next_delay(self, resolvers: tuple[str, ...]) -> datetime.timedelta | None:
+    """No row needs work, work is due now, or a specific version is waiting."""
+    now = sqlalchemy.func.statement_timestamp()
+    earliest = sqlalchemy.func.min(sqlalchemy.func.coalesce(_RETRIES.c.due_at, now))
+    return await self._session.scalar(
+      self._automatic_candidates(resolvers).with_only_columns(earliest - now)
+    )
+
+  async def defer(self, failures: list[tuple[int, datetime.datetime, int]]) -> None:
+    # Record the failure only if this version is still present after the read.
+    keys, versions, seconds = zip(*failures, strict=True)
+    await self._session.execute(
+      sqlalchemy.text("""
+        INSERT INTO inkcre_internal.lexical_retries (block, version, due_at)
+        SELECT b.id, b.updated_at, statement_timestamp() + f.delay * interval '1 second'
+        FROM inkcre.blocks b
+        JOIN unnest(
+          cast(:keys AS integer[]), cast(:versions AS timestamptz[]),
+          cast(:seconds AS integer[])
+        ) AS f(id, version, delay)
+          ON f.id = b.id AND f.version IS NOT DISTINCT FROM b.updated_at
+        ORDER BY b.id FOR UPDATE OF b
+        ON CONFLICT (block) DO UPDATE SET
+          version = excluded.version, due_at = excluded.due_at
+      """),
+      {"keys": list(keys), "versions": list(versions), "seconds": list(seconds)},
+    )
 
   async def has_missing_or_stale_projection(self, after_block: int = 0) -> bool:
     candidates = self._candidates(None)
@@ -374,56 +423,29 @@ class LexicalRepository(Repository):
     return bool(await self._session.scalar(sqlalchemy.select(candidates.exists())))
 
   @staticmethod
-  def _candidates(rebuild_cutoff: datetime.datetime | None, include_shallow: bool = False):
+  def _candidates(rebuild_cutoff: datetime.datetime | None):
     record = BlockLexicalRecordModel
     version = col(record.projected_block_updated_at)
     updated = col(BlockModel.updated_at)
     needs_projection = sqlalchemy.or_(
       col(record.block).is_(None), version.is_distinct_from(updated), _content_pending()
     )
-    shallow = sqlalchemy.false()
     if rebuild_cutoff is not None:
       needs_projection = sqlalchemy.and_(
         col(BlockModel.created_at) <= rebuild_cutoff,
         sqlalchemy.or_(needs_projection, col(record.updated_at) < rebuild_cutoff),
       )
-    elif include_shallow:
-      # Older writers update updated_at without knowing about the marker.
-      shallow = sqlalchemy.and_(
-        col(record.shallow_projection_at) == col(record.updated_at), version == updated
-      )
-      needs_projection = sqlalchemy.or_(needs_projection, shallow)
     return (
-      sqlmodel.select(BlockModel, shallow)
+      sqlmodel.select(BlockModel)
+      .select_from(BlockModel)
       .outerjoin(record, col(record.block) == col(BlockModel.id))
       .where(needs_projection)
     )
-
-  async def claim_materialization(
-    self, block_id: int, version: datetime.datetime
-  ) -> BlockModel | None:
-    """Consume one shallow projection before the external call, even on empty output."""
-    block = await self._session.get(BlockModel, block_id, with_for_update=True)
-    if block is None or block.updated_at != version:
-      return None
-    record = BlockLexicalRecordModel
-    claimed = await self._session.scalar(
-      sqlalchemy.update(record)
-      .where(
-        col(record.block) == block_id,
-        col(record.projected_block_updated_at) == version,
-        col(record.shallow_projection_at) == col(record.updated_at),
-      )
-      .values(shallow_projection_at=None)
-      .returning(col(record.block))
-    )
-    return block if claimed is not None else None
 
   async def upsert(
     self,
     projections: list[LexicalProjection],
     *,
-    replace_current: bool,
     rebuild_cutoff: datetime.datetime | None,
     content_pending: bool = False,
     include_vector: bool = True,
@@ -474,10 +496,6 @@ class LexicalRepository(Repository):
     # version, even during a rebuild or when another Peer wins the race.
     if not content_pending:
       can_replace = sqlalchemy.or_(can_replace, _content_pending())
-    if replace_current and not content_pending:
-      can_replace = sqlalchemy.or_(
-        can_replace, statement.excluded.shallow_projection_at.is_(None)
-      )
     if rebuild_cutoff is not None and not content_pending:
       can_replace = sqlalchemy.or_(
         can_replace, col(BlockLexicalRecordModel.updated_at) < rebuild_cutoff
@@ -495,6 +513,13 @@ class LexicalRepository(Repository):
       },
       where=can_replace,
     )
+    if not content_pending:
+      # The locked rows either receive this projection or already have a
+      # complete one. Keep INSERT outermost so commit wakes semantic indexing.
+      clear = sqlalchemy.delete(_RETRIES).where(
+        _RETRIES.c.block.in_([row["block"] for row in rows])
+      )
+      write = write.add_cte(clear.cte())
     written = await self._session.scalars(
       write.returning(col(BlockLexicalRecordModel.block))
     )

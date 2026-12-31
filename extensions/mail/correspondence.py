@@ -198,14 +198,14 @@ async def mail_correspondence(
     except ValidationError:
       continue
     if participant.role in query.roles:
-      emails[relation.from_].participants.append(
+      emails[relation.from_block_id].participants.append(
         ParticipantEvidence(
           role=participant.role,
           order=participant.order,
           display_name=participant.display_name,
           relation=relation.id,
-          address_block=relation.to_,
-          address=addresses[relation.to_],
+          address_block=relation.to_block_id,
+          address=addresses[relation.to_block_id],
         )
       )
   return CorrespondencePage(

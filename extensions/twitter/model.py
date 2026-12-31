@@ -52,9 +52,7 @@ Range = Annotated[
 Rect = Annotated[tuple[Count, Count, Count, Count], pydantic.Field(strict=False)]
 
 
-class TwitterFieldsV1(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-
+class TwitterFieldsV1(pydantic.BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
   @pydantic.field_validator("*")
   @classmethod
   def reject_explicit_null(cls, value: object) -> object:

@@ -37,15 +37,20 @@ _MODELS: dict[type, Work] = {
 
 @contextmanager
 def watch_changes(
-  core: Core, notify: Callable[[Work], None]
+  core: Core,
+  notify: Callable[[Work], None],
+  *,
+  activity: Callable[[], None] | None = None,
 ) -> Generator[None, None, None]:
-  """Observe only this Core's transactional units, leaving autocommit reads alone."""
-  previous = core.on_transaction
+  """Only business sessions can indicate demand, and only commits change work."""
+
+  previous = core.on_transaction, core.on_database_use
   core.on_transaction = lambda session: _observe(session, notify)
+  core.on_database_use = activity
   try:
     yield
   finally:
-    core.on_transaction = previous
+    core.on_transaction, core.on_database_use = previous
 
 
 def _observe(session: AsyncSession, notify: Callable[[Work], None]) -> None:

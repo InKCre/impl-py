@@ -2,15 +2,11 @@ from base64 import b64encode
 import re
 
 import aiohttp
-import pydantic
 from yarl import URL
 
-from .remote import RemoteHTTPStorage, RemoteStorageConfig
+from inkcre_core.database_contract.storage import WebDAVStorageConfig as WebDAVStorageConfig
 
-
-class WebDAVStorageConfig(RemoteStorageConfig):
-  username: str = pydantic.Field(min_length=1, pattern=r"^[^:]+$")
-  password: pydantic.SecretStr = pydantic.Field(min_length=1)
+from .remote import RemoteHTTPStorage
 
 
 class WebDAVStorage(

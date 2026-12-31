@@ -7,11 +7,9 @@ from dataclasses import dataclass
 import ipaddress
 import re
 import socket
-import ssl
 
 import aiohttp
 from aiohappyeyeballs import AddrInfoType
-import certifi
 import html2text
 from lxml import etree, html
 from readability import Document
@@ -27,6 +25,7 @@ from inkcre_core.business.info_base.storage.http import (
   StorageContentTooLargeError,
   read_response_bytes,
 )
+from inkcre_core.utils.base import http_ssl_context
 
 __all__ = ["Webpage", "WebpageError", "fetch_webpage"]
 
@@ -257,7 +256,7 @@ async def fetch_webpage(url: str) -> Webpage:
   try:
     async with asyncio.timeout(_TIMEOUT_SECONDS):
       connector = aiohttp.TCPConnector(
-        ssl=ssl.create_default_context(cafile=certifi.where()),
+        ssl=http_ssl_context(),
         socket_factory=_public_socket,
         happy_eyeballs_delay=None,
       )

@@ -19,10 +19,14 @@ def historical_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Confi
   owner_url = normalized_database_url(os.environ["MIGRATION_DATABASE_URL"])
   database = f"inkcre_migration_{uuid.uuid4().hex}"
   database_url = (
-    make_url(owner_url).set(database=database).render_as_string(hide_password=False)
+    make_url(owner_url)
+    .difference_update_query(["dbname"])
+    .set(database=database)
+    .render_as_string(hide_password=False)
   )
   project = Path(__file__).resolve().parents[2]
-  config = Config(project / "alembic.ini")
+  # Loading CLI logging here disables existing loggers throughout the test process.
+  config = Config()
   config.set_main_option("script_location", str(project / "migrations"))
 
   with psycopg.connect(psycopg_database_url(owner_url), autocommit=True) as owner:

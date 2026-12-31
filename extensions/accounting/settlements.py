@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from fractions import Fraction
 
 from .domain import Action, Settlement, exact, fail, is_effective, reverses_reversal, signed
-from .graph import Data, Graph, Node, batches, content, require_node, resolver, row_id, view
+from .graph import Data, Graph, Node, content, require_node, resolver, row_id, view
 
 
 def settlement_views(nodes: dict[int, Node], book: int) -> list[dict]:
@@ -58,9 +58,7 @@ async def pending_items(graph: Graph, book: int, *, offset: int, limit: int) -> 
     )
   reversal_ids = [doc["id"] for doc in docs if doc["kind"] == "reversal"]
   reversed_ids = {
-    link.to_
-    for batch in batches(reversal_ids)
-    for link in await graph.outgoing(batch, "reverses")
+    link.to_block_id for link in await graph.outgoing(reversal_ids, "reverses")
   }
   effective = [
     doc for doc in docs if is_effective(doc, reversed_=doc["id"] in reversed_ids)
@@ -203,16 +201,16 @@ async def add_settlement(graph: Graph, book: int, body: Settlement) -> dict:
   return {**view(created), "source_id": body.source_id, "target_id": body.target_id}
 
 
-async def revoke(graph: Graph, book: int, identity: int, body: Action) -> dict:
-  row = await graph.block(identity, "settlement", book)
-  data = content(row)
+async def revoke(graph: Graph, book: int, body: Action, identity: int) -> dict:
+  node = await graph.node(identity, "settlement", book)
+  data = content(node.block)
   if data["revoked"] is not None:
     fail("settlement", "settlement already revoked", 409)
-  sources = await graph.outgoing((identity,), "settlement_source")
-  links = await graph.outgoing((sources[0].to_,), f"settles:{identity}")
+  source = node.targets("settlement_source")[0]
+  links = await graph.outgoing((source,), f"settles:{identity}")
   await graph.uow.relations.delete_many({row_id(link) for link in links})
   return await graph.write(
-    row,
+    node.block,
     {
       **data,
       "revoked": {

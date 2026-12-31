@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 import pydantic
 
+from inkcre_core.configuration import input_model
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, SearchCursor, StrictSearchLimit
 from inkcre_core.schemas.source import SourceModel
 
@@ -15,10 +16,8 @@ SOURCE_SEARCH_TIMEOUT = 15
 SOURCE_SEARCH_INLINE_BYTES = 12 * 1024
 
 
-class SourceSearchInput(pydantic.BaseModel):
+class SourceSearchInput(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
   """Common result bound plus the Source's own typed search arguments."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
 
   limit: StrictSearchLimit = 10
 
@@ -76,13 +75,16 @@ class SourceHitBuffer:
     return True
 
 
-class SearchableSource(abc.ABC):
+class SearchableSource[Input: SourceSearchInput](abc.ABC):
   """A Source registration may also publish an explicit native read operation."""
 
-  search_input: type[SourceSearchInput]
+  search_input: type[Input]
+
+  def __init_subclass__(cls, **kwargs) -> None:
+    super().__init_subclass__(**kwargs)
+    model = input_model(cls, SearchableSource, getattr(cls, "search_input", None))
+    setattr(cls, "search_input", model)
 
   @abc.abstractmethod
-  async def search(
-    self, source: SourceModel, arguments: SourceSearchInput
-  ) -> SourceSearchPage:
+  async def search(self, source: SourceModel, arguments: Input) -> SourceSearchPage:
     """Retrieve bounded results using the Source's configured access context."""

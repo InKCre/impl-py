@@ -3,7 +3,6 @@
 import json
 from unittest.mock import AsyncMock
 
-import pytest
 
 from extensions.twitter.reconcile import POST_RESOLVER, REFERENCE_SCHEMA, USER_RESOLVER
 from extensions.twitter.resolver import ArchivePostResolver, BlockService
@@ -11,7 +10,6 @@ from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 
 
-@pytest.mark.anyio
 async def test_author_renames_affect_reading_but_never_lexical_text(monkeypatch):
   post = BlockModel(
     id=1,
@@ -26,7 +24,9 @@ async def test_author_renames_affect_reading_but_never_lexical_text(monkeypatch)
     ),
   )
   edge = RelationModel(
-    from_=1, to_=2, content=json.dumps({"schema": REFERENCE_SCHEMA, "type": "author"})
+    from_block_id=1,
+    to_block_id=2,
+    content=json.dumps({"schema": REFERENCE_SCHEMA, "type": "author"}),
   )
   resolver = ArchivePostResolver(post)
   relations = AsyncMock(return_value=(edge,))

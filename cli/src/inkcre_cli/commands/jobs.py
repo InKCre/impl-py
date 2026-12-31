@@ -1,7 +1,6 @@
 import asyncio
 
 import click
-import httpx
 
 from ..command import (
     Group,
@@ -10,12 +9,12 @@ from ..command import (
     create_command,
     duration,
     input_options,
-    load_input,
     paging,
     segment,
 )
+from ..control import async_http
 from ..errors import CommandError
-from ..schema import nested, request_schema
+from ..http import AsyncCoreRESTClient
 
 
 @click.group(cls=Group)
@@ -23,14 +22,12 @@ def job():
     """创建、观察和请求停止后台 Job。"""
 
 
-@job.command()
-@click.argument("type_id", required=False)
-@paging
-@common
-@click.pass_obj
-def types(inv: Invocation, type_id, limit, cursor):
-    """列出持久化 Job type；给出 exact ID 时读取其参数合同。"""
-    inv.page("/job-types", limit, cursor, type_id)
+types = job.list_command(
+    "/job-types",
+    "列出持久化 Job type；给出 exact ID 时读取其参数合同。",
+    name="types",
+    key="type_id",
+)
 
 
 create = create_command("job", "受理一个 Job；JSON 包含 parameters 与可选 timeout_seconds。")
@@ -44,8 +41,6 @@ job.add_command(create)
     type=click.Choice(["pending", "running", "finished", "failed", "timed_out", "aborted"]),
 )
 @paging
-@common
-@click.pass_obj
 def list_jobs(inv: Invocation, type_id, status, limit, cursor):
     """最近的 Job，默认 20 项；cursor 由上一页返回。"""
     inv.show(
@@ -57,50 +52,36 @@ def list_jobs(inv: Invocation, type_id, status, limit, cursor):
     )
 
 
-@job.command()
-@click.argument("job_id", type=int)
-@common
-@click.pass_obj
-def get(inv: Invocation, job_id):
-    """读取实际记录；failed Job 也是一次成功的读取。"""
-    inv.show(inv.send("GET", f"/jobs/{job_id}"))
+get = job.item_command("GET", "/jobs", "job_id", "读取实际记录；failed Job 也是一次成功的读取。")
 
 
 @job.command()
 @click.argument("job_id", type=int)
 @common
-@click.pass_obj
 def abort(inv: Invocation, job_id):
     """请求 best-effort 停止；running + abort_requested 不等于已经结束。"""
     inv.show(inv.send("POST", f"/jobs/{job_id}/abort"))
-
-
-async def observe(inv: Invocation, job_id: int, seconds: float):
-    client = inv.client
-    last = None
-    async with httpx.AsyncClient(timeout=30) as http:
-        try:
-            async with asyncio.timeout(seconds):
-                while True:
-                    response = await http.send(client.build_request("GET", f"/jobs/{job_id}"))
-                    last = client.read_response(response)
-                    if last["status"] not in {"pending", "running"}:
-                        return last
-                    await asyncio.sleep(2)
-        except TimeoutError:
-            if last is None:
-                raise CommandError("观察预算已用尽，尚未取得 Job 记录") from None
-    return last
 
 
 @job.command()
 @click.argument("job_id", type=int)
 @click.option("--for", "wait_for", default="30s", show_default=True)
 @common
-@click.pass_obj
-def wait(inv: Invocation, job_id, wait_for):
+@async_http
+async def wait(inv: Invocation, client: AsyncCoreRESTClient, job_id: int, wait_for: str) -> None:
     """最多观察指定时间，终态提前返回；用尽预算不会停止远端 Job。"""
-    inv.show(asyncio.run(observe(inv, job_id, duration(wait_for))))
+    last = None
+    try:
+        async with asyncio.timeout(duration(wait_for)):
+            while True:
+                last = await client.request("GET", f"/jobs/{job_id}")
+                if last["status"] not in {"pending", "running"}:
+                    break
+                await asyncio.sleep(2)
+    except TimeoutError:
+        if last is None:
+            raise CommandError("观察预算已用尽，尚未取得 Job 记录") from None
+    inv.show(last)
 
 
 @click.group(cls=Group)
@@ -108,25 +89,21 @@ def organization():
     """为整理创建 Job；自动行为与 Agent 的选择通过 deployment config 管理。"""
 
 
+def _organize(
+    inv: Invocation, kind: str, block_id: int, timeout: int | None, **options: bool
+) -> None:
+    parameters = {"block": block_id, **options}
+    body = {"type": kind, "parameters": parameters, "timeout_seconds": timeout}
+    inv.show(inv.send("POST", "/jobs", body=body, selectors={"parameters": "block_id"}))
+
+
 @organization.command()
 @click.argument("block_id", type=int)
 @click.option("--timeout-seconds", type=click.IntRange(min=1))
 @common
-@click.pass_obj
-def ruminate(inv: Invocation, block_id, timeout_seconds):
+def ruminate(inv: Invocation, block_id: int, timeout_seconds: int | None) -> None:
     """为一个 Block 派发 explicit rumination Job，不直接调用 Peer inbound。"""
-    inv.show(
-        inv.send(
-            "POST",
-            "/jobs",
-            body={
-                "type": "core.organization.rumination.explicit.v1",
-                "parameters": {"block": block_id},
-                "timeout_seconds": timeout_seconds,
-            },
-            selectors={"parameters": "block_id"},
-        )
-    )
+    _organize(inv, "core.organization.rumination.explicit.v1", block_id, timeout_seconds)
 
 
 @organization.command()
@@ -136,20 +113,14 @@ def ruminate(inv: Invocation, block_id, timeout_seconds):
 )
 @click.option("--timeout-seconds", type=click.IntRange(min=1))
 @common
-@click.pass_obj
-def interpret(inv: Invocation, block_id, recompute, timeout_seconds):
+def interpret(inv: Invocation, block_id: int, recompute: bool, timeout_seconds: int | None) -> None:
     """为一个媒体 Block 派发 explicit media interpretation Job，不直接调用 Peer inbound。"""
-    inv.show(
-        inv.send(
-            "POST",
-            "/jobs",
-            body={
-                "type": "core.organization.media_interpretation.explicit.v1",
-                "parameters": {"block": block_id, "recompute": recompute},
-                "timeout_seconds": timeout_seconds,
-            },
-            selectors={"parameters": "block_id"},
-        )
+    _organize(
+        inv,
+        "core.organization.media_interpretation.explicit.v1",
+        block_id,
+        timeout_seconds,
+        recompute=recompute,
     )
 
 
@@ -160,39 +131,24 @@ def cron():
 
 list_crons = cron.list_command("/crons", "列出 Cron。")
 
+get_cron = cron.item_command("GET", "/crons", "cron_id", "读取一个 Cron。")
 
-@cron.command("get")
-@click.argument("cron_id", type=int)
-@common
-@click.pass_obj
-def get_cron(inv: Invocation, cron_id):
-    """读取一个 Cron。"""
-    inv.show(inv.send("GET", f"/crons/{cron_id}"))
+
+def _cron_parameters(inv: Invocation, job_type: str) -> tuple[str, dict]:
+    owner = inv.send("GET", "/job-types/" + segment(job_type))
+    return "job_parameters", owner["parameters_schema"]
 
 
 @cron.command("create")
 @click.option("--job-type", required=True)
 @input_options
-@common
-@click.pass_obj
-def create_cron(inv: Invocation, job_type, schema, input_file, input_json):
+def create_cron(inv: Invocation, job_type: str) -> None:
     """创建五字段 UNIX Cron；时区来自 deployment config。"""
-    if schema:
-        owner = inv.send("GET", "/job-types/" + segment(job_type))
-        return inv.show(
-            nested(
-                request_schema(inv.client, "/crons", "POST", omit=("job_type",)),
-                "job_parameters",
-                owner["parameters_schema"],
-            )
-        )
-    inv.show(
-        inv.send(
-            "POST",
-            "/crons",
-            body={**load_input(input_file, input_json), "job_type": job_type},
-            selectors={"job_type": "--job-type"},
-        )
+    inv.submit(
+        "POST",
+        "/crons",
+        owner=lambda: _cron_parameters(inv, job_type),
+        job_type=("--job-type", job_type),
     )
 
 
@@ -200,48 +156,25 @@ def create_cron(inv: Invocation, job_type, schema, input_file, input_json):
 @click.argument("cron_id", type=int)
 @click.option("--job-type", help="同时替换 Job type；--schema 据此投影参数")
 @input_options
-@common
-@click.pass_obj
-def update_cron(inv: Invocation, cron_id, job_type, schema, input_file, input_json):
+def update_cron(inv: Invocation, cron_id: int, job_type: str | None) -> None:
     """修改提交的 Cron 字段；省略字段保持。"""
-    if schema:
+
+    def contract() -> tuple[str, dict]:
         selected = job_type or inv.send("GET", f"/crons/{cron_id}")["job_type"]
-        owner = inv.send("GET", "/job-types/" + segment(selected))
-        return inv.show(
-            nested(
-                request_schema(
-                    inv.client, "/crons/{cron_id}", "PATCH", omit=("job_type",) if job_type else ()
-                ),
-                "job_parameters",
-                owner["parameters_schema"],
-            )
-        )
-    body = load_input(input_file, input_json)
-    if job_type:
-        body["job_type"] = job_type
-    inv.show(
-        inv.send(
-            "PATCH",
-            f"/crons/{cron_id}",
-            body=body,
-            selectors={"job_type": "--job-type"} if job_type else None,
-        )
-    )
+        return _cron_parameters(inv, selected)
+
+    fields = {"job_type": ("--job-type", job_type)} if job_type else {}
+    inv.submit("PATCH", "/crons/{cron_id}", ids={"cron_id": cron_id}, owner=contract, **fields)
 
 
-@cron.command("delete")
-@click.argument("cron_id", type=int)
-@common
-@click.pass_obj
-def delete_cron(inv: Invocation, cron_id):
-    """删除 Cron 模板，不删除已经创建的 Job。"""
-    inv.show(inv.send("DELETE", f"/crons/{cron_id}"), no_content=True)
+delete_cron = cron.item_command(
+    "DELETE", "/crons", "cron_id", "删除 Cron 模板，不删除已经创建的 Job。"
+)
 
 
 @cron.command()
 @click.argument("cron_id", type=int)
 @common
-@click.pass_obj
 def enable(inv: Invocation, cron_id):
     """启用未来的定期派发。"""
     inv.show(inv.send("PATCH", f"/crons/{cron_id}", body={"enabled": True}))
@@ -250,7 +183,6 @@ def enable(inv: Invocation, cron_id):
 @cron.command()
 @click.argument("cron_id", type=int)
 @common
-@click.pass_obj
 def disable(inv: Invocation, cron_id):
     """停止未来的定期派发，不取消已经创建的 Job。"""
     inv.show(inv.send("PATCH", f"/crons/{cron_id}", body={"enabled": False}))
@@ -259,7 +191,6 @@ def disable(inv: Invocation, cron_id):
 @cron.command()
 @click.argument("cron_id", type=int)
 @common
-@click.pass_obj
 def run(inv: Invocation, cron_id):
     """从模板立即派发一次 Job，不改变定期进度。"""
     inv.show(inv.send("POST", f"/crons/{cron_id}/run"))

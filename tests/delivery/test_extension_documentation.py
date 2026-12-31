@@ -1,13 +1,7 @@
 import json
-import os
-import subprocess
-import textwrap
-from pathlib import Path
-
 import pytest
 
-
-AUTOMATION = Path(__file__).parents[2] / "scripts/automation"
+from tests.delivery.command_stubs import run_script, stub
 
 
 @pytest.mark.parametrize("distribution", ["python", "module_federation"])
@@ -21,12 +15,11 @@ def test_documentation_targets_the_saved_native_release(tmp_path, distribution):
     config = project / f"docs/{scope}/.vitepress/config.mts"
     config.parent.mkdir(parents=True)
     config.write_text("export default {}")
-  commands = tmp_path / "bin"
-  commands.mkdir()
-  stub = commands / "stub"
-  stub.write_text(
-    "#!/usr/bin/env python3\n"
-    + textwrap.dedent("""\
+  dispatch = tmp_path / "dispatch"
+  stub(
+    dispatch,
+    """
+      #!/usr/bin/env python3
       import json, os, sys
       from pathlib import Path
       command = Path(sys.argv[0]).name
@@ -68,14 +61,11 @@ def test_documentation_targets_the_saved_native_release(tmp_path, distribution):
               raise AssertionError(args)
       elif command not in ["pnpm", "curl"]:
           raise AssertionError(command)
-      """)
+      """,
   )
-  stub.chmod(0o755)
   for command in ["pdm", "pnpm", "curl"]:
-    (commands / command).symlink_to(stub)
+    (tmp_path / command).symlink_to(dispatch)
   env = {
-    **os.environ,
-    "PATH": f"{commands}:{os.environ['PATH']}",
     "COMMAND_LOG": str(tmp_path / "commands.jsonl"),
     "CANDIDATE_ROOT": str(tmp_path / "candidate"),
     "EXTENSION": "mail",
@@ -91,14 +81,10 @@ def test_documentation_targets_the_saved_native_release(tmp_path, distribution):
   for action in ["prepare", "publish", "verify"]:
     if action == "verify":
       env.update(NATIVE_DISTRIBUTION="ignored", RELEASE_VERSION="1.0.0")
-    subprocess.run(  # noqa: S603 - checked-in automation and local command spies only.
-      ["bash", str(AUTOMATION / "extension_documentation.sh"), action],
-      cwd=tmp_path,
-      env=env,
-      check=True,
-      capture_output=True,
-      text=True,
+    result = run_script(
+      tmp_path, "extension_documentation.sh", action, cwd=tmp_path, env=env
     )
+    assert result.returncode == 0, result.stderr
   calls = [
     json.loads(line) for line in (tmp_path / "commands.jsonl").read_text().splitlines()
   ]

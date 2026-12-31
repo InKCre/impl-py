@@ -2,7 +2,13 @@ import pydantic
 import pytest
 
 from inkcre_core.business.ai.dialects.openai_compatible import OpenAICompatibleDialect
-from inkcre_core.schemas.ai import AssistantMessage, ChatCapability, ToolCall
+from inkcre_core.schemas.ai import (
+  AssistantMessage,
+  ChatCapability,
+  ToolCall,
+  ToolResult,
+  ToolResultMessage,
+)
 from inkcre_core.schemas.ai.main import AICapabilitiesType
 
 
@@ -23,10 +29,13 @@ def test_chat_context_window_validation_and_storage():
 
 
 def test_openai_assistant_only_sends_tool_calls_when_present():
-  plain, calling = OpenAICompatibleDialect._message_params(
+  plain, calling, result = OpenAICompatibleDialect._message_params(
     (
       AssistantMessage(content="ready"),
-      AssistantMessage(tool_calls=(ToolCall(id="one", tool="echo", arguments={"a": 1}),)),
+      AssistantMessage(
+        tool_calls=(ToolCall(id="one", tool="echo", arguments={"a": "你🌿"}),)
+      ),
+      ToolResultMessage(results=(ToolResult(tool_call_id="one", content="你🌿"),)),
     )
   )
   assert plain == {"role": "assistant", "content": "ready"}
@@ -37,7 +46,8 @@ def test_openai_assistant_only_sends_tool_calls_when_present():
       {
         "id": "one",
         "type": "function",
-        "function": {"name": "echo", "arguments": '{"a":1}'},
+        "function": {"name": "echo", "arguments": '{"a":"你🌿"}'},
       }
     ],
   }
+  assert result["content"] == '{"content":"你🌿","is_error":false}'

@@ -38,4 +38,4 @@ The [Core SDK](inkcre_core) can be used independently. The [HTTP server](app) pr
 
 Start with [Python 3.12 and PDM](CONTRIBUTING.md). Run `pdm run check` for offline checks. Use the [isolated development guide](docs/40-deployment/development-environment.md) for tests with real dependencies.
 
-[Deployment](docs/40-deployment/README.md) · [CLI source](cli) · [MCP permissions](docs/40-deployment/mcp-sink.md) · [Implementation docs](docs/index.md)
+[Deployment](docs/40-deployment/README.md) · [CLI](cli/README.md) · [MCP permissions](docs/40-deployment/mcp-sink.md) · [Implementation docs](docs/index.md)

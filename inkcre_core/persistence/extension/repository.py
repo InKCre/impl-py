@@ -5,34 +5,59 @@ import sqlalchemy
 from sqlalchemy.dialects import postgresql
 import sqlmodel
 
-from inkcre_core.persistence.repository import Repository
+from inkcre_core.persistence.repository import Repository, seek_page
+from inkcre_core.utils.pagination import keyset_page
 from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.extension import ExtensionInstallation, ExtensionModel
 from inkcre_core.schemas.peer import PeerModel
 
 
 class ExtensionRepository(Repository):
-  async def list(self) -> tuple[ExtensionModel, ...]:
-    rows = await self._session.scalars(
-      sqlmodel.select(ExtensionModel).order_by(ExtensionModel.name)
+  async def peer_extensions(
+    self,
+    peer_id: uuid.UUID,
+    *,
+    name: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+  ) -> tuple[
+    typing.Sequence[tuple[str, str | None, ExtensionInstallation | None]], str | None
+  ]:
+    # Keep shared extensions even when this Peer has no installation.
+    key = sqlmodel.col(ExtensionModel.name)
+    statement = sqlalchemy.select(
+      key,
+      sqlmodel.col(ExtensionModel.nickname),
+      sqlmodel.col(ExtensionModel.installations)[str(peer_id)],
     )
-    return tuple(rows)
-
-  async def page(
-    self, limit: int, cursor: str | None
-  ) -> tuple[typing.Sequence[ExtensionModel], str | None]:
-    return await self._page(ExtensionModel, lambda row: row.name, limit, cursor)
+    if name is not None:
+      statement = statement.where(key == name)
+    statement = seek_page(statement, key, cursor, limit)
+    rows = list((await self._session.execute(statement)).tuples())
+    return keyset_page(rows, limit, lambda row: row[0])
 
   async def get(self, name: str, *, lock: bool = False) -> ExtensionModel | None:
     statement = sqlmodel.select(ExtensionModel).where(ExtensionModel.name == name)
     return await self._one_or_none(statement, lock=lock)
 
-  async def try_install_lock(self, name: str) -> bool:
-    result = await self._session.execute(
-      sqlalchemy.text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name, 0))"),
-      {"name": name},
+  async def get_state(self, name: str) -> dict[str, typing.Any] | None:
+    return await self._session.scalar(
+      sqlalchemy.select(sqlmodel.col(ExtensionModel.state)).where(
+        sqlmodel.col(ExtensionModel.name) == name
+      )
     )
-    return bool(result.scalar_one())
+
+  async def install_identity(
+    self, name: str, nickname: str, peer_id: uuid.UUID
+  ) -> ExtensionInstallation | None:
+    """Lock the shared identity and return this Peer's selection in the same statement."""
+    statement = (
+      postgresql.insert(ExtensionModel)
+      .values(name=name, nickname=nickname)
+      .on_conflict_do_update(index_elements=["name"], set_={"nickname": nickname})
+      .returning(sqlmodel.col(ExtensionModel.installations)[str(peer_id)])
+    )
+    return (await self._session.scalars(statement)).one()
 
   async def lock_peer_for_selection(self, peer_id: uuid.UUID) -> None:
     await self._session.execute(
@@ -49,7 +74,7 @@ class ExtensionRepository(Repository):
     await self._session.delete(row)
 
   async def list_participations(
-    self, peer_id: uuid.UUID, *, names: tuple[str, ...] | None = None
+    self, peer_id: uuid.UUID
   ) -> tuple[tuple[str, ExtensionInstallation], ...]:
     name_column = sqlmodel.col(ExtensionModel.name)
     installations = sqlmodel.col(ExtensionModel.installations)
@@ -59,10 +84,7 @@ class ExtensionRepository(Repository):
       .where(installations.bool_op("?")(key))
       .order_by(name_column)
     )
-    if names is not None:
-      statement = statement.where(name_column.in_(names))
-    rows = await self._session.execute(statement)
-    return tuple((name, installation) for name, installation in rows)
+    return tuple((await self._session.execute(statement)).tuples())
 
   async def get_participation(
     self, name: str, peer_id: uuid.UUID, *, lock: bool = False
@@ -71,9 +93,7 @@ class ExtensionRepository(Repository):
     statement = sqlalchemy.select(installation).where(
       sqlmodel.col(ExtensionModel.name) == name
     )
-    if lock:
-      statement = statement.with_for_update()
-    return (await self._session.scalars(statement)).one_or_none()
+    return await self._one_or_none(statement, lock=lock)
 
   async def patch_participation(
     self,

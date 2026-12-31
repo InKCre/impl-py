@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import typing
 
 import fastapi
 
+from app.business import inventory
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.persistence.sink.repository import SinkRepository
 from inkcre_core.persistence.sink.uow import sink_uow
 from inkcre_core.schemas.peer import PeerRef
 from inkcre_core.schemas.sink import SinkID, SinkModel, SinkTypeID, SinkTypeModel
@@ -21,7 +23,16 @@ if typing.TYPE_CHECKING:
   from .base import SinkBase
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
+
+
+async def _require_sink(
+  repository: SinkRepository, sink_id: SinkID, *, lock: bool = False
+) -> SinkModel:
+  sink = await repository.get(sink_id, lock=lock)
+  if sink is None:
+    raise SinkNotFoundError(f"Sink {sink_id} does not exist")
+  return sink
 
 
 class SinkManager:
@@ -67,24 +78,9 @@ class SinkManager:
       return await repository.get_type(sink_type)
 
   @classmethod
-  async def list(cls) -> tuple[SinkModel, ...]:
-    async with sink_uow() as repository:
-      return await repository.list()
-
-  @classmethod
-  async def page(
-    cls, *, limit: int, cursor: int | None
-  ) -> tuple[typing.Sequence[SinkModel], int | None]:
-    async with sink_uow() as repository:
-      return await repository.page(limit, cursor)
-
-  @classmethod
   async def get(cls, sink_id: SinkID) -> SinkModel:
     async with sink_uow() as repository:
-      sink = await repository.get(sink_id)
-    if sink is None:
-      raise SinkNotFoundError(f"Sink {sink_id} does not exist")
-    return sink
+      return await _require_sink(repository, sink_id)
 
   @classmethod
   async def create(
@@ -108,16 +104,11 @@ class SinkManager:
     value: dict[str, typing.Any],
   ) -> SinkModel:
     async with cls._lock(sink_id):
-      current = await cls.get(sink_id)
-      sink_cls = cls._require_type(current.type)
-      validated = sink_cls.__configcls__.model_validate(value)
-      normalized = validated.model_dump(mode="json")
       async with sink_uow() as repository:
-        sink = await repository.get(sink_id)
-        if sink is None:
-          raise SinkNotFoundError(f"Sink {sink_id} does not exist")
-        sink.config = normalized
-        await repository.save(sink)
+        sink = await _require_sink(repository, sink_id, lock=True)
+        sink_cls = cls._require_type(sink.type)
+        validated = sink_cls.__configcls__.model_validate(value)
+        sink.config = validated.model_dump(mode="json")
       running = cls._running.get(sink_id)
       if running is not None:
         running.update_config(validated)
@@ -127,9 +118,7 @@ class SinkManager:
   async def delete(cls, sink_id: SinkID) -> None:
     async with cls._lock(sink_id):
       async with sink_uow() as repository:
-        sink = await repository.get(sink_id)
-        if sink is None:
-          raise SinkNotFoundError(f"Sink {sink_id} does not exist")
+        sink = await _require_sink(repository, sink_id, lock=True)
         if sink.enabled or sink_id in cls._running:
           raise SinkStateConflictError("Disable the Sink before deleting it")
         await repository.delete(sink)
@@ -138,15 +127,18 @@ class SinkManager:
   async def enable(cls, sink_id: SinkID, peer: PeerRef) -> SinkModel:
     async with cls._lock(sink_id):
       sink = await cls._set_peer_enabled(sink_id, peer, True)
-      if sink_id in cls._running:
-        return sink
-      if cls._app is None:
-        raise SinkStateConflictError("Sink runtime has not started")
-      sink_cls = cls._require_type(sink.type)
-      instance = sink_cls(sink)
-      await instance.on_start(cls._app)
-      cls._running[sink_id] = instance
+      await cls._start(sink)
       return sink
+
+  @classmethod
+  async def _start(cls, sink: SinkModel) -> None:
+    if sink.id in cls._running:
+      return
+    if cls._app is None:
+      raise SinkStateConflictError("Sink runtime has not started")
+    instance = cls._require_type(sink.type)(sink)
+    await instance.on_start(cls._app)
+    cls._running[instance.id] = instance
 
   @classmethod
   async def disable(cls, sink_id: SinkID, peer: PeerRef) -> SinkModel:
@@ -159,11 +151,15 @@ class SinkManager:
   async def startup(cls, app: fastapi.FastAPI, peer: PeerRef) -> None:
     cls._app = app
     await cls.sync_sink_types()
-    for sink in await cls.list():
-      if sink.id is None or peer not in sink.enabled:
+    sinks, _ = await inventory.sinks()
+    for sink in sinks:
+      if peer not in sink.enabled:
         continue
       try:
-        await cls.enable(sink.id, peer)
+        async with cls._lock(sink.id):
+          current = await cls.get(sink.id)
+          if peer in current.enabled:
+            await cls._start(current)
       except Exception:
         logger.exception("Sink failed to start", extra={"sink": sink.id, "type": sink.type})
 
@@ -209,14 +205,11 @@ class SinkManager:
     enabled: bool,
   ) -> SinkModel:
     async with sink_uow() as repository:
-      sink = await repository.get(sink_id, lock=True)
-      if sink is None:
-        raise SinkNotFoundError(f"Sink {sink_id} does not exist")
+      sink = await _require_sink(repository, sink_id, lock=True)
       peers = list(sink.enabled)
       if enabled and peer not in peers:
         peers.append(peer)
       elif not enabled and peer in peers:
         peers.remove(peer)
       sink.enabled = peers
-      await repository.save(sink)
       return sink

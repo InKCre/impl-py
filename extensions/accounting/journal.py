@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from fractions import Fraction
 
@@ -15,7 +16,7 @@ from .domain import (
   Reconciliation,
   Transfer,
   Voucher,
-  Problem,
+  Issues,
   exact,
   fail,
   issue,
@@ -29,7 +30,6 @@ from .graph import (
   Graph,
   Node,
   content,
-  encoded,
   edge,
   posting_links,
   posting_rows,
@@ -38,8 +38,6 @@ from .graph import (
   row_id,
   view,
 )
-
-
 from .monthly import (
   SUMMARY,
   Monthly,
@@ -62,12 +60,6 @@ def new_period(key: str) -> Data:
   }
 
 
-def assign_number(period: Data, series: str) -> int:
-  sequences = period["sequences"]
-  sequences[series] = sequences.get(series, 0) + 1
-  return sequences[series]
-
-
 async def save_period(graph: Graph, book: int, period: Data) -> Data:
   values = {key: value for key, value in period.items() if key != "id"}
   if "id" in period:
@@ -88,128 +80,105 @@ def voucher_with_lines(node: Node, lines: list[Data]) -> Data:
 
 async def read_voucher(graph: Graph, node: Node) -> Data:
   tx = row_id(node.block)
-  return voucher_with_lines(node, (await graph.postings((tx,), nodes={tx: node}))[tx])
+  return voucher_with_lines(node, (await graph.postings({tx: node.targets("posting")}))[tx])
 
 
 async def transaction(graph: Graph, book: int, tx: int) -> Data:
-  return await read_voucher(
-    graph, require_node(await graph.nodes((tx,)), tx, "transaction", book)
-  )
+  return await read_voucher(graph, await graph.node(tx, "transaction", book))
 
 
-def amount_issues(lines: list[Data], commodities: list, currency: object) -> list[Data]:
+def amount_issues(lines: list[Data], commodities: list, currency: object) -> Issues:
   """Check amounts stated by the source, before conversion to the base currency."""
-  problems = []
+  problems = Issues()
   if len(lines) < 2:
-    problems.append(issue("lines", "at least two postings are required"))
+    problems.add("lines", "at least two postings are required")
   for position, (line, commodity) in enumerate(zip(lines, commodities, strict=True), 1):
     if (
       commodity == currency
       and line.get("quantity") is not None
       and Fraction(line["quantity"]) != Fraction(line["value"])
     ):
-      problems.append(
-        issue(
-          "quantity", "quantity must equal value when the commodities match", line=position
-        )
+      problems.add(
+        "quantity", "quantity must equal value when the commodities match", line=position
       )
   if total := sum((signed(line, "value") for line in lines), Fraction()):
-    problems.append(
-      issue(
-        "value",
-        "transaction currency debits and credits must balance",
-        difference=exact(total),
-      )
+    problems.add(
+      "value",
+      "transaction currency debits and credits must balance",
+      difference=exact(total),
     )
   return problems
 
 
-def check_entry(  # noqa: PLR0913
-  header: Data,
-  lines: list[Data],
-  accounts: dict[int, Data],
-  base_currency: int,
-  currency: int,
-  period: str,
-  *,
-  period_open: bool,
-) -> list[Data]:
+def check_entry(context: BookContext, header: Data, period: str) -> Issues:
+  lines = header["lines"]
+  currency = header["currency_id"]
+  accounts = context.accounts
   problems = amount_issues(
     lines,
     [accounts.get(line["account_id"], {}).get("commodity_id") for line in lines],
     currency,
   )
-  if not period_open:
-    problems.append(issue("date", "accounting period is closed", period=period))
-  foreign = currency != base_currency
+  if not accepts_postings(context.periods, period):
+    problems.add("date", "accounting period is closed", period=period)
+  foreign = currency != context.settings["base_currency_id"]
   rate = (
     Fraction(header["exchange_rate"]) if header.get("exchange_rate") is not None else None
   )
   if foreign and (rate is None or rate <= 0):
-    problems.append(issue("exchange_rate", "foreign currency requires a positive rate"))
+    problems.add("exchange_rate", "foreign currency requires a positive rate")
   if not foreign and rate not in (None, Fraction(1)):
-    problems.append(issue("exchange_rate", "the base currency rate must be one"))
+    problems.add("exchange_rate", "the base currency rate must be one")
+  adjustment = header.get("adjustment")
   base_total = Fraction()
   for position, line in enumerate(lines, 1):
     account = accounts.get(line["account_id"])
     if account is None or not account["postable"] or account["inactive"]:
-      problems.append(
-        issue(
-          "account_id", "account must be active and postable in this book", line=position
-        )
+      problems.add(
+        "account_id", "account must be active and postable in this book", line=position
       )
     elif (
       account["open_items"]
       and header["kind"] != "reversal"  # Imported history may have no party to repeat.
       and not line["dimensions"].get("party")
     ):
-      problems.append(
-        issue(
-          "dimensions.party",
-          "this account requires a party for settlement",
-          line=position,
-          account_id=line["account_id"],
-        )
+      problems.add(
+        "dimensions.party",
+        "this account requires a party for settlement",
+        line=position,
+        account_id=line["account_id"],
       )
     if line.get("quantity") is None:
-      problems.append(
-        issue("quantity", "quantity in the account commodity is required", line=position)
+      problems.add(
+        "quantity", "quantity in the account commodity is required", line=position
       )
     if line.get("base_value") is None:
-      problems.append(
-        issue("base_value", "base currency amount is required", line=position)
-      )
+      problems.add("base_value", "base currency amount is required", line=position)
       continue
     base_total += signed(line)
     if not foreign or (rate is not None and rate > 0):
       expected = Fraction(line["value"]) * (rate or 1)
-      adjustment = header.get("adjustment")
       delta = (
         Fraction(adjustment["amount"])
         if adjustment and adjustment["line"] == position
         else Fraction()
       )
-      if Fraction(line["base_value"]) != expected + delta:
-        problems.append(
-          issue(
-            "base_value",
-            "base amount differs from conversion plus declared adjustment",
-            line=position,
-            difference=exact(Fraction(line["base_value"]) - expected),
-          )
+      difference = Fraction(line["base_value"]) - expected
+      if difference != delta:
+        problems.add(
+          "base_value",
+          "base amount differs from conversion plus declared adjustment",
+          line=position,
+          difference=exact(difference),
         )
   if base_total:
-    problems.append(
-      issue(
-        "base_value",
-        "base currency debits and credits must balance",
-        difference=exact(base_total),
-      )
+    problems.add(
+      "base_value",
+      "base currency debits and credits must balance",
+      difference=exact(base_total),
     )
-  if header.get("adjustment") and (
-    not foreign or header["adjustment"]["line"] > len(lines)
-  ):
-    problems.append(issue("adjustment", "requires a foreign currency and an existing line"))
+  if adjustment and (not foreign or adjustment["line"] > len(lines)):
+    problems.add("adjustment", "requires a foreign currency and an existing line")
   return problems
 
 
@@ -226,49 +195,40 @@ def prepare_voucher(
 ) -> Data:
   base = context.settings["base_currency_id"]
   currency = body.currency_id or base
-  require_node(context.nodes, currency, "commodity", context.settings["id"])
+  context.commodity(currency)
   accounts = context.accounts
-  lines = [line.model_dump(mode="json") for line in body.lines]
-  for entry in lines:
+  data = body.model_dump(mode="json")
+  lines = data.pop("lines")
+  evidence = set(body.evidence)
+  issues = Issues(
+    issue("evidence", "block does not exist", block_id=id_)
+    for id_ in sorted(missing & evidence)
+  )
+  for position, entry in enumerate(lines, 1):
     account = accounts.get(entry["account_id"])
-    if account and account["commodity_id"] == currency and entry["quantity"] is None:
+    if account is None:
+      issues.add("account_id", "account does not exist in this book", line=position)
+    elif entry.get("financial_expense") is not None and account["category"] != "expense":
+      issues.add("financial_expense", "requires an expense account", line=position)
+    elif account["commodity_id"] == currency and entry["quantity"] is None:
       entry["quantity"] = entry["value"]
     if entry["base_value"] is None and currency == base:
       entry["base_value"] = entry["value"]
-  issues = [
-    issue("evidence", "block does not exist", block_id=id_)
-    for id_ in sorted(missing & set(body.evidence))
-  ]
-  for position, entry in enumerate(lines, 1):
-    if entry["account_id"] not in accounts:
-      issues.append(
-        issue("account_id", "account does not exist in this book", line=position)
-      )
-    elif (
-      entry.get("financial_expense") is not None
-      and accounts[entry["account_id"]]["category"] != "expense"
-    ):
-      issues.append(
-        issue("financial_expense", "requires an expense account", line=position)
-      )
     for role, target in entry["dimensions"].items():
       if target in missing:
-        issues.append(
-          issue(
-            f"dimensions.{role}", "block does not exist", line=position, block_id=target
-          )
+        issues.add(
+          f"dimensions.{role}", "block does not exist", line=position, block_id=target
         )
-  if issues:
-    raise Problem(422, *issues)
+  issues.require_valid()
   return {
-    **body.model_dump(mode="json", exclude={"lines", "evidence", "currency_id"}),
+    **data,
     "state": "draft",
     "number": None,
     "kind": kind,
     **(extra or {}),
     "currency_id": currency,
     "reverses_id": None,
-    "evidence": sorted(set(body.evidence)),
+    "evidence": sorted(evidence),
     "lines": lines,
   }
 
@@ -289,29 +249,35 @@ def voucher_links(doc: Data, tx: int) -> list[tuple[int, int, str]]:
   return links
 
 
-async def insert_voucher(
-  graph: Graph, book: int, doc: Data, *, new_period: Data | None = None
-) -> Data:
-  lines = posting_rows(doc["lines"])
-  forms = [("transaction", voucher_header(doc)), *[("posting", line) for line in lines]]
-  if new_period is not None:
-    forms.append(("period", new_period))
-  row, *postings = await graph.add_blocks(forms)
-  tx = row_id(row)
-  links = [(tx, book, "book"), *voucher_links(doc, tx)]
-  if new_period is not None:
-    links.append((row_id(postings.pop()), book, "book"))
-  for block, line in zip(postings, doc["lines"], strict=True):
-    links.extend(posting_links(tx, row_id(block), line))
-  await graph.links(links)
-  return {
-    **doc,
-    "id": tx,
-    "lines": [
-      {**line, "id": row_id(block), "position": position}
-      for position, (block, line) in enumerate(zip(postings, doc["lines"], strict=True), 1)
-    ],
-  }
+async def write_vouchers(
+  graph: Graph,
+  book: int,
+  docs: Sequence[Data],
+  *,
+  links: Sequence[tuple[int, int, str]] = (),
+  periods: Sequence[Data] = (),
+) -> None:
+  """Allocate vouchers, postings and new periods together, then connect them in order."""
+  forms = [("transaction", voucher_header(doc)) for doc in docs if "id" not in doc]
+  forms.extend(("posting", row) for doc in docs for row in posting_rows(doc["lines"]))
+  forms.extend(("period", row) for row in periods)
+  created = iter(await graph.add_blocks(forms))
+  edges = list(dict.fromkeys(links))
+  for doc in docs:
+    if "id" not in doc:
+      doc["id"] = row_id(next(created))
+      edges.append((doc["id"], book, "book"))
+    edges.extend(voucher_links(doc, doc["id"]))
+  header_end = len(edges)
+  for doc in docs:
+    for position, line in enumerate(doc["lines"], 1):
+      line.update(id=row_id(next(created)), position=position)
+      edges.extend(posting_links(doc["id"], line["id"], line))
+  # Preserve graph order. A reversal opens its month with its header, while
+  # batch imports have always linked their new months after the postings.
+  position = header_end if docs and docs[0].get("reverses_id") else len(edges)
+  edges[position:position] = [(row_id(period), book, "book") for period in created]
+  await graph.links(edges)
 
 
 async def require_unused_reference(
@@ -361,17 +327,14 @@ async def draft(  # noqa: PLR0913
   doc = prepare_voucher(context, body, kind, referenced - context.nodes.keys(), extra)
   if body.reference is not None:
     await require_unused_reference(graph, book, body.reference, tx)
-  bill_evidence = _possible_bill_evidence(context, body.evidence)
-  if bill_evidence:
-    from .bills import require_unclaimed
+  from .bills import EXPECTED, remember_entries, require_unclaimed
 
-    await require_unclaimed(graph, book, {tx or 0: bill_evidence}, proposing=True)
+  await require_unclaimed(graph, context, {tx or 0: body.evidence}, proposing=True)
   if tx is None:
-    return await insert_voucher(graph, book, doc)
+    await write_vouchers(graph, book, [doc])
+    return doc
   node = draft_node(context.nodes, book, tx)
   stored = content(node.block)
-  from .bills import EXPECTED, remember_entries
-
   if EXPECTED in stored:
     remember_entries(doc, stored[EXPECTED])
   doc["kind"] = stored["kind"]
@@ -385,9 +348,7 @@ async def draft(  # noqa: PLR0913
   await replace_draft_postings(graph, node, doc)
   await replace_voucher_links(graph, node, doc)
   await graph.write(node.block, voucher_header(doc))
-  return await read_voucher(
-    graph, require_node(await graph.nodes((tx,)), tx, "transaction", book)
-  )
+  return await transaction(graph, book, tx)
 
 
 def draft_node(
@@ -403,17 +364,13 @@ def draft_node(
   return node
 
 
-async def require_draft(graph: Graph, book: int, tx: int):
-  return draft_node(await graph.nodes((tx,)), book, tx).block
-
-
 async def remove_draft_postings(
   graph: Graph, lines: list[RelationModel], *, delete_transaction: int | None = None
 ) -> None:
   # FK cascades affect incoming edges on the blocks actually being deleted.
   # Lock those blocks before checking references so concurrent writers cannot
   # add a dependent edge between the check and deletion.
-  targets = [line.to_ for line in lines]
+  targets = [line.to_block_id for line in lines]
   if delete_transaction is not None:
     targets.append(delete_transaction)
   await graph.uow.blocks.get_many(targets, lock=True)
@@ -430,13 +387,12 @@ async def remove_draft_postings(
       409,
       referenced_targets=sorted({node for node, link, *_ in incoming if link not in owned}),
     )
-  for line in lines:
-    await graph.uow.blocks.delete(line.to_)
+  await graph.uow.blocks.delete_many(targets)
 
 
 async def replace_draft_postings(graph: Graph, node: Node, doc: Data) -> None:
   tx = row_id(node.block)
-  current = (await graph.postings((tx,), nodes={tx: node}))[tx]
+  current = (await graph.postings({tx: node.targets("posting")}))[tx]
   unchanged = {
     position
     for position, (old, new) in enumerate(zip(current, doc["lines"]), 1)
@@ -451,7 +407,7 @@ async def replace_draft_postings(graph: Graph, node: Node, doc: Data) -> None:
       [
         link
         for link in node.links
-        if link.to_ in removed and link.content == edge("posting")
+        if link.to_block_id in removed and link.content == edge("posting")
       ],
     )
   rows = posting_rows(doc["lines"])
@@ -474,7 +430,7 @@ async def replace_voucher_links(graph: Graph, node: Node, doc: Data) -> None:
   tx = row_id(node.block)
   wanted = set(voucher_links(doc, tx))
   current = {
-    (tx, link.to_, label): row_id(link)
+    (tx, link.to_block_id, label): row_id(link)
     for label in ("currency", "evidence", "reverses")
     for link in node.links
     if link.content == edge(label)
@@ -483,31 +439,23 @@ async def replace_voucher_links(graph: Graph, node: Node, doc: Data) -> None:
   await graph.links(sorted(wanted - current.keys()))
 
 
-async def remove_draft_parts(graph: Graph, tx: int) -> None:
-  lines = await graph.outgoing((tx,), "posting")
-  await remove_draft_postings(graph, lines, delete_transaction=tx)
-  links = [
-    *await graph.outgoing((tx,), "currency"),
-    *await graph.outgoing((tx,), "evidence"),
-  ]
-  await graph.uow.relations.delete_many({row_id(link) for link in links})
-
-
 async def delete_draft(graph: Graph, book: int, tx: int) -> Data:
-  block = await require_draft(graph, book, tx)
-  if content(block).get("review_history"):
+  node = draft_node(await graph.nodes((tx,)), book, tx)
+  if content(node.block).get("review_history"):
     fail("transaction", "exclude the reviewed draft to preserve decision history", 409)
-  await remove_draft_parts(graph, tx)
-  await graph.uow.blocks.delete(tx)
+  postings = [link for link in node.links if link.content == edge("posting")]
+  await remove_draft_postings(graph, postings, delete_transaction=tx)
   return {"id": tx, "deleted": True}
 
 
-async def review_draft(graph: Graph, book: int, tx: int, body: DraftReview) -> Data:
+async def review_draft(graph: Graph, book: int, body: DraftReview, tx: int) -> Data:
   node = draft_node(await graph.nodes((tx,)), book, tx, reviewable=True)
   header = content(node.block)
   previous = header["state"]
   if previous == body.state:
     fail("state", "draft is already in this state", 409, state=previous)
+  if previous == "excluded" and header["kind"] == "profit_transfer":
+    await require_transfer_slot(graph, book, header["date"])
   header["state"] = body.state
   header.setdefault("review_history", []).append(
     {
@@ -521,7 +469,7 @@ async def review_draft(graph: Graph, book: int, tx: int, body: DraftReview) -> D
   return await read_voucher(graph, node)
 
 
-async def patch_draft(graph: Graph, book: int, tx: int, body: DraftPatch) -> Data:
+async def patch_draft(graph: Graph, book: int, body: DraftPatch, tx: int) -> Data:
   node = draft_node(await graph.nodes((tx,)), book, tx, reviewable=True)
   if body.memo is not None:
     await graph.write(node.block, {**content(node.block), "memo": body.memo})
@@ -531,28 +479,16 @@ async def patch_draft(graph: Graph, book: int, tx: int, body: DraftPatch) -> Dat
   return await transaction(graph, book, tx)
 
 
-async def check_voucher(
-  graph: Graph, context: BookContext, doc: Data
-) -> tuple[Data, list[Data]]:
-  key = period_for(doc["date"])
-  period = context.periods.get(key) or new_period(key)
-  issues = check_entry(
-    doc,
-    doc["lines"],
-    context.accounts,
-    context.settings["base_currency_id"],
-    doc["currency_id"],
-    key,
-    period_open=accepts_postings(context.periods, key),
-  )
+async def check_voucher(graph: Graph, context: BookContext, doc: Data) -> Issues:
+  issues = check_entry(context, doc, period_for(doc["date"]))
   if doc["kind"] == "profit_transfer" and not issues:
     expected = await transfer_lines(
       graph, context, doc["transfer_period"], doc["transfer_account"]
     )
     actual = {line["account_id"]: signed(line) for line in doc["lines"]}
     if expected != actual:
-      issues.append(issue("lines", "profit transfer draft is stale; regenerate it"))
-  return period, issues
+      issues.add("lines", "profit transfer draft is stale; regenerate it")
+  return issues
 
 
 async def load_drafts(
@@ -560,7 +496,9 @@ async def load_drafts(
 ) -> tuple[BookContext, list[Data]]:
   context = await load_book(graph, book, ids=ids)
   nodes = {tx: draft_node(context.nodes, book, tx, reviewable=reviewable) for tx in ids}
-  postings = await graph.postings(ids, nodes=nodes)
+  postings = await graph.postings(
+    {tx: node.targets("posting") for tx, node in nodes.items()}
+  )
   return context, [voucher_with_lines(nodes[tx], postings[tx]) for tx in ids]
 
 
@@ -605,7 +543,7 @@ async def validate_drafts(graph: Graph, book: int, ids: list[int]) -> list[Data]
   context, docs = await load_drafts(graph, book, ids, reviewable=True)
   results = []
   for doc in docs:
-    _, issues = await check_voucher(graph, context, doc)
+    issues = await check_voucher(graph, context, doc)
     if doc["state"] in INACTIVE_DRAFT_STATES:
       issues.append(
         issue("state", "restore the held or excluded draft first", state=doc["state"])
@@ -622,33 +560,62 @@ async def validate_drafts(graph: Graph, book: int, ids: list[int]) -> list[Data]
   return results
 
 
-def record_posting(
-  context: BookContext, doc: Data, period: Data, actor: str | None
-) -> None:
-  doc.update(state="posted", number=assign_number(period, doc["series"]), posted_by=actor)
-  if SUMMARY in period:
-    summary = Monthly(period[SUMMARY])
-    cash = {identity for identity, account in context.accounts.items() if account["cash"]}
-    summary.add(doc, doc["lines"], cash)
-    period[SUMMARY] = summary.dump()
+class PostingBatch:
+  """One set of voucher numbers and monthly totals per book transaction."""
 
+  def __init__(self, context: BookContext):
+    self.context = context
+    self.cash = {i for i, account in context.accounts.items() if account["cash"]}
+    self.periods: dict[str, Data] = {}
+    self.summaries: dict[str, Monthly] = {}
+    self.updates: dict[int, Data] = {}
 
-def _possible_bill_evidence(context: BookContext, evidence: list[int]) -> set[int]:
-  return {
-    identity
-    for identity in evidence
-    if identity not in context.nodes
-    or context.nodes[identity].block.resolver == resolver("bill_row")
-  }
+  def record(self, doc: Data, actor: str | None = None) -> None:
+    # Imported postings already carry their original state and no local author.
+    if doc["state"] == "draft":
+      doc.update(state="posted", posted_by=actor)
+    key = period_for(doc["date"])
+    if key not in self.periods:
+      period = self.periods[key] = self.context.periods.get(key) or new_period(key)
+      if SUMMARY in period:
+        self.summaries[key] = Monthly(period[SUMMARY])
+    period = self.periods[key]
+    numbers, series = period["sequences"], doc["series"]
+    doc["number"] = numbers[series] = numbers.get(series, 0) + 1
+    if key in self.summaries:
+      self.summaries[key].add(doc, doc["lines"], self.cash)
+    if "id" in doc:
+      self.updates[doc["id"]] = voucher_header(doc)
+
+  def summarize(self) -> None:
+    self.context.periods.update(self.periods)
+    for key, summary in self.summaries.items():
+      self.periods[key][SUMMARY] = summary.dump()
+
+  async def save(
+    self,
+    graph: Graph,
+    vouchers: Sequence[Data] = (),
+    *,
+    links: Sequence[tuple[int, int, str]] = (),
+  ) -> None:
+    self.summarize()
+    new = []
+    for period in self.periods.values():
+      if "id" in period:
+        self.updates[period["id"]] = {
+          key: value for key, value in period.items() if key != "id"
+        }
+      else:
+        new.append(period)
+    await graph.write_many(self.updates)
+    await write_vouchers(
+      graph, self.context.settings["id"], vouchers, links=links, periods=new
+    )
 
 
 async def post_many(
-  graph: Graph,
-  book: int,
-  ids: list[int],
-  actor: str | None,
-  *,
-  bill_reviewed: bool = False,
+  graph: Graph, book: int, ids: list[int], actor: str | None
 ) -> list[Data]:
   if not ids:
     return []
@@ -658,37 +625,19 @@ async def post_many(
     (identity for doc in docs for identity in doc["evidence"]),
     (line["dimensions"] for doc in docs for line in doc["lines"]),
   )
-  if not bill_reviewed:
-    evidence = {
-      doc["id"]: _possible_bill_evidence(context, doc["evidence"]) for doc in docs
-    }
-    if any(evidence.values()):
-      from .bills import require_unclaimed
+  from .bills import require_unclaimed
 
-      await require_unclaimed(graph, book, evidence)
-  periods = {}
-  updated = []
+  await require_unclaimed(graph, context, {doc["id"]: doc["evidence"] for doc in docs})
+  batch = PostingBatch(context)
   for doc in docs:
-    period, issues = await check_voucher(graph, context, doc)
-    if issues:
-      raise Problem(422, *issues)
-    key = period["key"]
-    period = periods.setdefault(key, period)
-    record_posting(context, doc, period, actor)
-    block = context.nodes[doc["id"]].block
-    block.content = encoded(voucher_header(doc))
-    updated.append(block)
-  new_periods = []
-  for period in periods.values():
-    if "id" in period:
-      block = context.nodes[period["id"]].block
-      block.content = encoded({key: value for key, value in period.items() if key != "id"})
-      updated.append(block)
-    else:
-      new_periods.append(period)
-  await graph.uow.blocks.save_many(updated)
-  created = await graph.add_many("period", new_periods)
-  await graph.links([(row_id(block), book, "book") for block in created])
+    if doc["kind"] == "profit_transfer" and batch.updates:
+      # Closing reads new months from the summaries and legacy months from the graph.
+      batch.summarize()
+      await graph.write_many(batch.updates)
+      batch.updates.clear()
+    (await check_voucher(graph, context, doc)).require_valid()
+    batch.record(doc, actor)
+  await batch.save(graph)
   return docs
 
 
@@ -697,7 +646,7 @@ async def post(graph: Graph, book: int, tx: int, actor: str | None) -> Data:
   return doc
 
 
-async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
+async def reverse(graph: Graph, book: int, body: Reverse, tx: int) -> Data:
   from .settlements import settlement_views
 
   context = await load_book(
@@ -755,28 +704,24 @@ async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
     context, command, "reversal", set(), {"original_kind": original["kind"]}
   )
   doc["reverses_id"] = tx
-  period, issues = await check_voucher(graph, context, doc)
-  if issues:
-    raise Problem(422, *issues)
-  record_posting(context, doc, period, body.actor)
-  if "id" not in period:
-    return await insert_voucher(graph, book, doc, new_period=period)
-  await graph.write(
-    context.nodes[period["id"]].block,
-    {key: value for key, value in period.items() if key != "id"},
-  )
-  return await insert_voucher(graph, book, doc)
+  (await check_voucher(graph, context, doc)).require_valid()
+  batch = PostingBatch(context)
+  batch.record(doc, body.actor)
+  await batch.save(graph, [doc])
+  return doc
 
 
 async def reconcile(
-  graph: Graph, book: int, tx: int, posting: int, record: Reconciliation
+  graph: Graph, book: int, record: Reconciliation, tx: int, posting: int
 ) -> Data:
   doc = await transaction(graph, book, tx)
   if doc["state"] != "posted":
     fail("transaction", "only posted vouchers can be reconciled", 409)
   if posting not in {line["id"] for line in doc["lines"]}:
     fail("posting", "not found in this voucher", 404, id=posting)
-  if record.evidence_id is not None and not await graph.known_ids((record.evidence_id,)):
+  if record.evidence_id is not None and not await graph.uow.blocks.existing_ids(
+    (record.evidence_id,)
+  ):
     fail("evidence_id", "not found", 404)
   row = await graph.block(posting, "posting")
   data = content(row)
@@ -812,7 +757,7 @@ async def classification_target(
 
 
 async def classify_cash(
-  graph: Graph, book: int, tx: int, posting: int, record: CashClassification
+  graph: Graph, book: int, record: CashClassification, tx: int, posting: int
 ) -> Data:
   doc, line = await classification_target(graph, book, tx, posting)
   previous = line.get("cash_flow")
@@ -845,7 +790,7 @@ async def classify_cash(
 
 
 async def classify_financial_expense(
-  graph: Graph, book: int, tx: int, posting: int, record: FinancialExpenseClassification
+  graph: Graph, book: int, record: FinancialExpenseClassification, tx: int, posting: int
 ) -> Data:
   doc, line = await classification_target(graph, book, tx, posting)
   account = view(await graph.block(line["account_id"], "account", book))
@@ -890,7 +835,9 @@ async def attach_evidence(
   graph: Graph, book: int, tx: int, target: int, *, add: bool
 ) -> Data:
   block = await graph.block(tx, "transaction", book)
-  current = [link for link in await graph.outgoing((tx,), "evidence") if link.to_ == target]
+  current = await graph.uow.relations.get_outgoing_many(
+    (tx,), to_ids=(target,), content=edge("evidence")
+  )
   if add and not current:
     await append_evidence(graph, book, tx, {target})
   if not add:
@@ -904,11 +851,13 @@ async def append_evidence(graph: Graph, book: int, tx: int, targets: set[int]) -
   if not targets:
     return
   await graph.require_references(book, targets, ())
-  if tx in targets or targets - await graph.known_ids(targets):
+  if tx in targets or targets - await graph.uow.blocks.existing_ids(targets):
     fail("block_id", "evidence must be a different existing block", 404)
   from .bills import require_unclaimed
 
-  await require_unclaimed(graph, book, {tx: targets}, proposing=True)
+  await require_unclaimed(
+    graph, await load_book(graph, book), {tx: sorted(targets)}, proposing=True
+  )
   await graph.links([(tx, target, "evidence") for target in sorted(targets)])
 
 
@@ -934,9 +883,26 @@ async def transfer_lines(
   return amounts
 
 
-async def profit_transfer(
-  graph: Graph, book: int, key: str, body: Transfer, *, reject_pending: bool = False
-) -> Data:
+async def require_transfer_slot(graph: Graph, book: int, day: str) -> None:
+  """One outstanding closing proposal per book and month, across all callers."""
+  transfers = await graph.uow.blocks.incoming_json_fields(
+    book,
+    edge("book"),
+    resolver("transaction"),
+    filters=(("date", "eq", day), ("kind", "eq", "profit_transfer")),
+    fields=("state",),
+  )
+  for item in transfers:
+    if item["state"] in ("draft", "held"):
+      fail(
+        "period",
+        "review the existing profit transfer draft before regenerating",
+        409,
+        transaction_id=item["id"],
+      )
+
+
+async def profit_transfer(graph: Graph, book: int, body: Transfer, key: str) -> Data:
   _, last = period_bounds(key)
   context = await load_book(graph, book, ids=(body.account_id,))
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
@@ -944,28 +910,7 @@ async def profit_transfer(
     fail("account_id", "profit transfer requires an active postable equity account")
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
-  if reject_pending:
-    pending = [
-      item
-      for state in ("draft", "held")
-      for item in await graph.uow.blocks.incoming_json_fields(
-        book,
-        edge("book"),
-        resolver("transaction"),
-        filters=(
-          ("state", "eq", state),
-          ("date", "eq", last.isoformat()),
-          ("kind", "eq", "profit_transfer"),
-        ),
-      )
-    ]
-    if pending:
-      fail(
-        "period",
-        "review the existing profit transfer draft before regenerating",
-        409,
-        transaction_id=pending[0]["id"],
-      )
+  await require_transfer_slot(graph, book, last.isoformat())
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
     return {"period": key, "lines": []}
@@ -1005,7 +950,7 @@ async def profit_transfer(
 
 
 async def change_period(
-  graph: Graph, book: int, key: str, action: Action, *, close: bool
+  graph: Graph, book: int, action: Action, key: str, *, close: bool
 ) -> Data:
   from .ledger import balances
 
@@ -1018,20 +963,18 @@ async def change_period(
     fail("period", "reopen later closed periods first", 409)
   if close:
     closing = await balances(graph, book, None, end.isoformat())
-    issues = []
+    issues = Issues()
     for row in await list_accounts(graph, book):
       amount = closing[row["id"]].closing
       if amount and row["category"] in {"income", "expense"}:
-        issues.append(
-          issue(
-            "period",
-            "profit transfer is pending",
-            account_id=row["id"],
-            balance=exact(amount),
-          )
+        issues.add(
+          "period",
+          "profit transfer is pending",
+          account_id=row["id"],
+          balance=exact(amount),
         )
     if sum(item.closing for item in closing.values()):
-      issues.append(issue("period", "trial balance differs from zero"))
+      issues.add("period", "trial balance differs from zero")
     drafts = [
       item
       for state in ("draft", "held")
@@ -1043,13 +986,10 @@ async def change_period(
       )
     ]
     if drafts:
-      issues.append(
-        issue(
-          "transactions", "period still has draft vouchers", ids=[d["id"] for d in drafts]
-        )
+      issues.add(
+        "transactions", "period still has draft vouchers", ids=[d["id"] for d in drafts]
       )
-    if issues:
-      raise Problem(422, *issues)
+    issues.require_valid()
   period["closed"] = close
   period["history"].append(
     {
@@ -1087,13 +1027,13 @@ async def repair_reversal(graph: Graph, doc: Data) -> None:
   tx = doc["id"]
   while found := await graph.outgoing((tx,), "reverses"):
     links.append(found[0])
-    tx = found[0].to_
+    tx = found[0].to_block_id
   source = content(await graph.block(tx, "transaction"))
   if len(links) % 2:
     doc["original_kind"] = source.get("original_kind", source["kind"])
   else:
     del doc["original_kind"]
-    doc.update(kind=source["kind"], reinstates=links[0].to_)
+    doc.update(kind=source["kind"], reinstates=links[0].to_block_id)
     await graph.uow.relations.delete_many({row_id(links[0])})
   await graph.write(await graph.block(doc["id"], "transaction"), voucher_header(doc))
 

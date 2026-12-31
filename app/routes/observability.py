@@ -3,7 +3,7 @@ import asyncio
 import fastapi
 from pydantic import ValidationError
 
-from inkcre_core.business.peer import PeerHTTPInbound
+from app.business.peer.routes import peer_capability
 from inkcre_core.libs.obsrv.backends import ObservabilityUnavailable
 from inkcre_core.libs.obsrv.records import (
   ObservationPage,
@@ -12,14 +12,15 @@ from inkcre_core.libs.obsrv.records import (
 )
 from inkcre_core.libs.obsrv.runtime import current_observability
 
+from .validation import bounded_body, http_error
+
+
 ROUTER = fastapi.APIRouter(tags=["observability"])
-PEER_INBOUND = PeerHTTPInbound(
-  capability="core.observability.v1", method="POST", path="/observability"
-)
 _MAX_BYTES = 256 * 1024
 
 
 @ROUTER.post("/observability")
+@peer_capability("core.observability.v1")
 async def observability(
   request: fastapi.Request,
 ) -> ObservationPage | ObservationStatus | dict[str, int]:
@@ -31,15 +32,11 @@ async def observability(
   runtime.requests_in_flight += 1
   try:
     async with asyncio.timeout(15):
-      payload = bytearray()
-      async for chunk in request.stream():
-        payload.extend(chunk)
-        if len(payload) > _MAX_BYTES:
-          raise fastapi.HTTPException(413, "Observability request exceeds 256 KiB")
-      try:
+      payload = await bounded_body(
+        request, _MAX_BYTES, "Observability request exceeds 256 KiB"
+      )
+      with http_error(422, ValidationError, detail="Invalid observability request"):
         body = ObservationRequest.model_validate_json(payload)
-      except ValidationError as error:
-        raise fastapi.HTTPException(422, "Invalid observability request") from error
       if body.expected_backend is not None and body.expected_backend != runtime.selected:
         raise fastapi.HTTPException(409, "Observability backend selection changed")
       if body.action == "status":
@@ -49,12 +46,12 @@ async def observability(
         cursor = body.query.cursor
         if cursor is not None and cursor.backend != runtime.selected:
           raise fastapi.HTTPException(409, "Observability backend selection changed")
-        try:
+        with http_error(
+          503,
+          ObservabilityUnavailable,
+          detail="Selected observability backend is unavailable",
+        ):
           return await runtime.query(body.query)
-        except ObservabilityUnavailable as error:
-          raise fastapi.HTTPException(
-            503, "Selected observability backend is unavailable"
-          ) from error
       assert body.records is not None
       if not runtime.status().recording:
         raise fastapi.HTTPException(503, "Selected observability backend is not recording")

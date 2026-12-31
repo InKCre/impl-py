@@ -3,9 +3,7 @@
 import pydantic
 
 
-class MaterialReference(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MaterialReference(pydantic.BaseModel, extra="forbid", frozen=True):
   url: str = pydantic.Field(min_length=1)
   title: str | None = None
   role: str | None = None

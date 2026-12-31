@@ -7,6 +7,8 @@ import json
 
 from pydantic import ValidationError
 
+from inkcre_core.schemas.info_base.block import BlockModel
+
 from .domain import (
   Account,
   AccountPatch,
@@ -56,17 +58,16 @@ def is_counterparty_account(account: Data, *, has_party: bool = False) -> bool:
 
 async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
   body = request.model_dump()
-  for row in await graph.children(book, "commodity"):
-    existing = content(row)
+  for existing in await graph.views(book, "commodity"):
     if (existing["namespace"], existing["code"]) == (request.namespace, request.code):
       if existing["unit"] != request.unit:
         fail("unit", "commodity already exists with a different unit", 409)
-      return view(row)
+      return existing
   return view(await graph.add("commodity", body, book))
 
 
 async def list_parties(graph: Graph, book: int) -> list[Data]:
-  return [view(row) for row in await graph.children(book, "party")]
+  return await graph.views(book, "party")
 
 
 async def add_party(graph: Graph, book: int, request: Party) -> Data:
@@ -96,19 +97,22 @@ def book_view(node: Node) -> Data:
 
 
 async def list_books(graph: Graph) -> list[Data]:
-  rows = await graph.all("book")
-  nodes = await graph.nodes(row["id"] for row in rows)
-  return [book_view(require_node(nodes, row["id"], "book")) for row in rows]
+  rows = await graph.uow.blocks.get_by_resolvers((resolver("book"),))
+  ids = [row_id(row) for row in rows]
+  nodes = await graph.nodes(ids, prefix="base_currency")
+  return [book_view(require_node(nodes, identity, "book")) for identity in ids]
 
 
 async def get_book(graph: Graph, book: int) -> Data:
-  return book_view(require_node(await graph.nodes((book,)), book, "book"))
+  return book_view(await graph.node(book, "book", prefix="base_currency"))
 
 
 async def change_book(graph: Graph, book: int, body: BookSettings) -> Data:
-  block = await graph.block(book, "book")
-  await graph.write(block, {**content(block), **body.model_dump(exclude_none=True)})
-  return await get_book(graph, book)
+  node = await graph.node(book, "book", prefix="base_currency")
+  await graph.write(
+    node.block, {**content(node.block), **body.model_dump(exclude_none=True)}
+  )
+  return book_view(node)
 
 
 def account_rows(nodes: dict[int, Node], book: int) -> list[Data]:
@@ -132,6 +136,9 @@ class BookContext:
   accounts: dict[int, Data]
   periods: dict[str, Data]
   nodes: dict[int, Node]
+
+  def commodity(self, identity: int) -> BlockModel:
+    return require_node(self.nodes, identity, "commodity", self.settings["id"]).block
 
 
 async def load_book(
@@ -188,7 +195,7 @@ async def add_account(graph: Graph, book: int, body: Account) -> Data:
   return {**view(account), "parent_id": body.parent_id, "commodity_id": commodity_id}
 
 
-async def patch_account(graph: Graph, book: int, identity: int, body: AccountPatch) -> Data:
+async def patch_account(graph: Graph, book: int, body: AccountPatch, identity: int) -> Data:
   from .ledger import account_activity
 
   block = await graph.block(identity, "account", book)
@@ -225,7 +232,7 @@ DEFINITION_FIELDS = ("id", "key", "name", "kind", "version", "origin", "comparis
 
 async def definitions(graph: Graph, book: int, *, detail: bool = True) -> list[Data]:
   if detail:
-    return [view(row) for row in await graph.children(book, "report_definition")]
+    return await graph.views(book, "report_definition")
   return await graph.uow.blocks.incoming_json_fields(
     book,
     edge("book"),

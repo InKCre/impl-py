@@ -9,7 +9,6 @@ from .contracts import ResolverContentError, TextProjectionContext
 from .inspection import (
   ByteContentFacts,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
   require_bytes,
 )
@@ -31,9 +30,10 @@ def _metadata_text(metadata: object, attribute: str) -> str | None:
   return value if isinstance(value, str) else None
 
 
-def _inspect_pdf(content: bytes) -> PDFSolvedContent:
+def _inspect_pdf(content: bytes, reader: PdfReader | None = None) -> PDFSolvedContent:
   try:
-    reader = PdfReader(BytesIO(content), strict=True)
+    if reader is None:
+      reader = PdfReader(BytesIO(content), strict=True)
     encrypted = reader.is_encrypted
     metadata = None if encrypted else reader.metadata
     page_count = None if encrypted else len(reader.pages)
@@ -54,14 +54,15 @@ def _inspect_pdf(content: bytes) -> PDFSolvedContent:
   )
 
 
-def _extract_pdf_text(content: bytes) -> str | None:
+def _extract_pdf_text(
+  content: bytes, context: TextProjectionContext
+) -> tuple[str | None, PDFSolvedContent | None]:
   try:
     reader = PdfReader(BytesIO(content), strict=True)
-    if reader.is_encrypted:
-      return None
+    pages = () if reader.is_encrypted else reader.pages[:2_000]
     parts: list[str] = []
     remaining = 1_000_000
-    for page in reader.pages[:2_000]:
+    for page in pages:
       text = page.extract_text() or ""
       if text.strip():
         selected = text[:remaining]
@@ -72,7 +73,8 @@ def _extract_pdf_text(content: bytes) -> str | None:
   except (PdfReadError, OSError, ValueError, TypeError) as error:
     raise ResolverContentError("core.pdf.v1", "invalid PDF text layer") from error
   joined = "\n\n".join(parts).strip()
-  return joined or None
+  solved = _inspect_pdf(content, reader) if context == "lexical" else None
+  return joined or None, solved
 
 
 class PDFResolver(
@@ -93,20 +95,17 @@ class PDFResolver(
       await self.get_raw_content(refresh=refresh),
       self.__rsotype__,
     )
-    body = await asyncio.to_thread(_extract_pdf_text, content)
-    if context == "default":
+    body, solved = await asyncio.to_thread(_extract_pdf_text, content, context)
+    if solved is None:
       return body
-    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
-    metadata = format_lexical_facts(
+    self.set_solved_content(solved)
+    metadata = solved.lexical_facts(
       "PDF",
-      (
-        ("media type", solved.detected_media_type),
-        ("title", solved.title),
-        ("author", solved.author),
-        ("pages", solved.page_count),
-        ("PDF version", solved.pdf_version),
-        ("encrypted", solved.is_encrypted),
-      ),
+      ("title", solved.title),
+      ("author", solved.author),
+      ("pages", solved.page_count),
+      ("PDF version", solved.pdf_version),
+      ("encrypted", solved.is_encrypted),
     )
     return f"{metadata}\n\n{body}" if body else metadata
 

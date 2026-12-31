@@ -3,11 +3,11 @@ import typing
 
 import aiohttp
 import fastapi
-import pydantic
 from pydantic_core import to_jsonable_python
 
+from inkcre_core.schemas.info_base.block import CONTENT_VALUE
 
-_VALUE = pydantic.TypeAdapter(typing.Any)
+
 CONTENT_RESPONSES: dict[int | str, dict[str, typing.Any]] = {
   200: {
     "content": {
@@ -19,7 +19,7 @@ CONTENT_RESPONSES: dict[int | str, dict[str, typing.Any]] = {
 }
 
 
-def _json_bytes(value: typing.Any) -> bytes:
+def _json_bytes(value: object) -> bytes:
   return json.dumps(
     value,
     ensure_ascii=False,
@@ -29,7 +29,7 @@ def _json_bytes(value: typing.Any) -> bytes:
   ).encode("utf-8")
 
 
-async def content_response(value: typing.Any) -> fastapi.Response:
+async def content_response(value: object) -> fastapi.Response:
   """Keep bytes typed without reserving sentinel shapes in authored JSON.
 
   Multipart's first part contains {value, parts}: parts maps RFC 6901 pointers
@@ -37,13 +37,13 @@ async def content_response(value: typing.Any) -> fastapi.Response:
   cache or second Resolver call is involved; current producers already hold bytes
   in memory, so this adapter does not promise bounded-memory streaming.
   """
-  value = _VALUE.dump_python(value, mode="python", by_alias=True)
+  value = CONTENT_VALUE.dump_python(value, by_alias=True)
   if isinstance(value, bytes):
     return fastapi.Response(value, media_type="application/octet-stream")
   blobs: list[tuple[str, bytes]] = []
   parts: dict[str, str] = {}
 
-  def split(item: typing.Any, pointer: str) -> typing.Any:
+  def split(item: object, pointer: str) -> object:
     if isinstance(item, bytes):
       content_id = f"body-{len(blobs) + 1}@inkcre"
       parts[pointer] = content_id

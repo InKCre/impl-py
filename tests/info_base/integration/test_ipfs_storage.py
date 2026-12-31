@@ -73,9 +73,7 @@ def kubo_binary() -> str:
   return binary
 
 
-def test_ipfs_pins_keep_duplicate_payloads_independently(
-  tmp_path, async_runner, kubo_binary
-):
+async def test_ipfs_pins_keep_duplicate_payloads_independently(tmp_path, kubo_binary):
   binary = kubo_binary
   repo = tmp_path / "repo"
   log = tmp_path / "kubo.log"
@@ -131,7 +129,7 @@ def test_ipfs_pins_keep_duplicate_payloads_independently(
     return first, second
 
   with _kubo(binary, repo, log) as endpoint:
-    released, retained = async_runner.run(write(endpoint))
+    released, retained = await write(endpoint)
     _ipfs(binary, repo, "repo", "gc")
 
   async def read(endpoint: str) -> None:
@@ -142,4 +140,4 @@ def test_ipfs_pins_keep_duplicate_payloads_independently(
     assert await store.delete_content(released, None)
 
   with _kubo(binary, repo, log) as endpoint:
-    async_runner.run(read(endpoint))
+    await read(endpoint)

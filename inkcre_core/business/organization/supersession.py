@@ -1,28 +1,23 @@
 from __future__ import annotations
 
-import typing
 from graphlib import CycleError, TopologicalSorter
 
-from inkcre_core.business.deployment_config import DeploymentConfigManager
-from inkcre_core.business.graph_retrieval.traversal import ComponentTraversal
-from inkcre_core.business.info_base.resolver import Resolver
-from inkcre_core.persistence.info_base.uow import graph_uow
-from inkcre_core.schemas.graph_navigation_retrieval import GraphModel
+from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
+from inkcre_core.schemas.graph_navigation_retrieval import (
+  DEFAULT_MAX_EXPLORED_BLOCKS,
+  DEFAULT_MAX_EXPLORED_RELATIONS,
+)
 from inkcre_core.schemas.info_base.block import BlockID
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.organization_behavior import (
-  BehaviorAgentConfig,
   RelationWriteResult,
   SupersessionLineage,
 )
 
 from ._shared import (
   Exploration,
-  fetchsert_relation,
-  has_directed_path,
+  exploration_config,
   recent_relation_endpoint_ids,
-  relation_result,
-  require_distinct_blocks,
+  record_predecessor,
 )
 
 SUPERSEDES_RELATION = "supersedes"
@@ -31,19 +26,12 @@ SUPERSESSION_BEHAVIOR = "core.organization.behavior.supersession.v1"
 SUPERSESSION_CONFIG_KEY = "core.organization.supersession"
 SUPERSESSION_CONFIG_SCHEMA = "core.organization.supersession.config.v1"
 
-DeploymentConfigManager.register_schema(
-  SUPERSESSION_CONFIG_SCHEMA,
-  BehaviorAgentConfig,
-  keys=(SUPERSESSION_CONFIG_KEY,),
-)
-
 
 class SupersessionBehaviorResolver(
   Exploration,
-  Resolver[str, str],
   rso_type=SUPERSESSION_BEHAVIOR,
 ):
-  config_key = SUPERSESSION_CONFIG_KEY
+  agent_config = exploration_config(SUPERSESSION_CONFIG_KEY, SUPERSESSION_CONFIG_SCHEMA)
   label = "organization behavior: supersession"
   request = "Determine only well-supported scoped supersession relations."
   organization_description = (
@@ -64,77 +52,51 @@ class SupersessionBehaviorResolver(
     successor_block_id: BlockID,
     predecessor_block_id: BlockID,
   ) -> RelationWriteResult:
-    async with graph_uow() as uow:
-      await require_distinct_blocks(successor_block_id, predecessor_block_id, uow)
-      if await has_directed_path(
-        predecessor_block_id,
-        successor_block_id,
-        SUPERSEDES_RELATION,
-        uow,
-      ):
-        raise ValueError(
-          f"Cannot supersede: an existing supersedes path runs from predecessor "
-          f"{predecessor_block_id} to successor {successor_block_id}"
-        )
-      relation, created = await fetchsert_relation(
-        successor_block_id,
-        predecessor_block_id,
-        SUPERSEDES_RELATION,
-        uow,
-      )
-      return relation_result(relation, created)
+    return await record_predecessor(
+      successor_block_id,
+      predecessor_block_id,
+      SUPERSEDES_RELATION,
+      f"Cannot supersede: an existing supersedes path runs from predecessor "
+      f"{predecessor_block_id} to successor {successor_block_id}",
+    )
 
   async def read_lineage(
     self,
     focal_block_id: BlockID,
     *,
-    max_explored_blocks: int = 1000,
-    max_explored_relations: int = 10000,
+    max_explored_blocks: int = DEFAULT_MAX_EXPLORED_BLOCKS,
+    max_explored_relations: int = DEFAULT_MAX_EXPLORED_RELATIONS,
   ) -> SupersessionLineage:
     """Read supersedes history; incomplete or cyclic graphs have no current frontier."""
-    if max_explored_blocks < 1 or max_explored_relations < 1:
-      raise ValueError("exploration bounds must be positive")
-    async with graph_uow(repeatable_read=True) as uow:
-      if (await uow.blocks.get(focal_block_id)) is None:
-        raise ValueError("Focal Block does not exist")
-      traversal = ComponentTraversal(
-        explored_blocks={focal_block_id},
-        max_explored_blocks=max_explored_blocks,
-        remaining_relations=max_explored_relations,
-      )
-      visited, relations = await traversal.walk(
-        focal_block_id, uow, contents=(SUPERSEDES_RELATION,), include_non_tree_edges=True
-      )
-      cycle_detected = self._cycle_detected(visited, relations)
-      incoming = {relation.to_ for relation in relations}
-      current_block_ids = (
-        ()
-        if traversal.truncated or cycle_detected
-        else tuple(sorted(block_id for block_id in visited if block_id not in incoming))
-      )
-      blocks = await uow.blocks.get_many(visited)
+    result = await GraphNavigationRetrievalManager.get_connected_components(
+      (focal_block_id,),
+      contents=(SUPERSEDES_RELATION,),
+      max_explored_blocks=max_explored_blocks,
+      max_explored_relations=max_explored_relations,
+      include_non_tree_edges=True,
+    )
+    if result.missing_seed_block_ids:
+      raise ValueError("Focal Block does not exist")
+
+    # A successor points to the version it supersedes. Only nodes with no
+    # incoming edge can be current, including an isolated focal block.
+    lineage: TopologicalSorter[BlockID] = TopologicalSorter()
+    lineage.add(focal_block_id)
+    for edge in result.proof_graph.relations:
+      lineage.add(edge.to_block_id, edge.from_block_id)
+    cycle_detected = False
+    try:
+      lineage.prepare()
+    except CycleError:
+      cycle_detected = True
     return SupersessionLineage(
-      graph=GraphModel(blocks=blocks, relations=relations),
-      current_block_ids=current_block_ids,
-      truncated=traversal.truncated,
+      graph=result.proof_graph,
+      current_block_ids=(
+        () if result.truncated or cycle_detected else tuple(sorted(lineage.get_ready()))
+      ),
+      truncated=result.truncated,
       cycle_detected=cycle_detected,
     )
-
-  @staticmethod
-  def _cycle_detected(
-    blocks: typing.Collection[BlockID],
-    relations: typing.Collection[RelationModel],
-  ) -> bool:
-    sorter: TopologicalSorter[BlockID] = TopologicalSorter()
-    for block_id in blocks:
-      sorter.add(block_id)
-    for relation in relations:
-      sorter.add(relation.to_, relation.from_)
-    try:
-      sorter.prepare()
-    except CycleError:
-      return True
-    return False
 
   @staticmethod
   async def _signals(limit: int) -> tuple[BlockID, ...]:

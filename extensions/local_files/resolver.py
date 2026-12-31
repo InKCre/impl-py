@@ -26,7 +26,7 @@ class LocalFileResolver(Resolver[SolvedFile, str], rso_type=FILE_RESOLVER):
       raise ValueError("文件资料的正文关系无效")
     if not bodies:
       return SolvedFile(metadata=metadata, body_id=None, text=None)
-    block = await BlockService.get(bodies[0].to_)
+    block = await BlockService.get(bodies[0].to_block_id)
     if (
       block is None
       or block.resolver not in self.body_resolvers

@@ -12,8 +12,9 @@ from inkcre_core.database_contract.jobs import (
   LexicalMaintenanceOptions as LexicalMaintenanceOptions,
   LexicalMaintenanceJobParameters as LexicalMaintenanceJobParameters,
 )
-from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas import fields
+from inkcre_core.schemas.retrieval import EvidenceTarget, QueryText, ProjectionOutcome
+from inkcre_core.schemas.info_base.main import BlockRow
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.pagination import (
   DEFAULT_SEARCH_LIMIT,
@@ -71,45 +72,19 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
       primary_key=True,
     )
   )
-  label: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
-  text: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
+  label: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  text: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
   search_vector: str = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.TSVECTOR,
       nullable=False,
     )
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  projected_block_updated_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  content_pending_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  shallow_projection_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
+  projected_block_updated_at: datetime.datetime | None = fields.optional_timestamp()
+  shallow_projection_at: datetime.datetime | None = fields.optional_timestamp()
+  content_pending_at: datetime.datetime | None = fields.optional_timestamp()
 
 
 class LexicalRetrievalRequest(RankedRequest):
@@ -128,9 +103,7 @@ class LexicalTargetsRequest(LexicalRetrievalRequest):
     return self
 
 
-class _LexicalMatch[T](pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class _LexicalMatch[T](pydantic.BaseModel, extra="forbid", frozen=True):
   block: T
   label: str
   excerpt: str
@@ -145,13 +118,11 @@ class _LexicalMatch[T](pydantic.BaseModel):
     return value
 
 
-class LexicalRetrievalMatch(_LexicalMatch[BlockModel]):
+class LexicalRetrievalMatch(_LexicalMatch[BlockRow]):
   pass
 
 
-class LexicalBlockRef(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalBlockRef(pydantic.BaseModel, extra="forbid", frozen=True):
   id: int
   resolver: str
 
@@ -160,9 +131,7 @@ class LexicalMatchSummary(_LexicalMatch[LexicalBlockRef]):
   """A matching block can be opened by ID without sending its body with the target."""
 
 
-class LexicalRetrievalResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalRetrievalResult(pydantic.BaseModel, extra="forbid", frozen=True):
   matches: tuple[LexicalRetrievalMatch, ...]
   next_cursor: SearchCursor | None = None
 
@@ -170,7 +139,7 @@ class LexicalRetrievalResult(pydantic.BaseModel):
 class LexicalTarget(pydantic.BaseModel):
   """A full reading target with version-checked evidence, compact on request."""
 
-  block: BlockModel
+  block: BlockRow
   label: str
   matches_total: int
   matches: tuple[LexicalRetrievalMatch | LexicalMatchSummary, ...] = pydantic.Field(
@@ -183,17 +152,13 @@ class LexicalTargets(pydantic.BaseModel):
   next_cursor: SearchCursor | None = None
 
 
-class LexicalMaintenanceDiagnostic(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
-  outcome: typing.Literal["unavailable", "failed"]
+  outcome: ProjectionOutcome
   reason: str
 
 
-class LexicalMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceReport(pydantic.BaseModel, extra="forbid", frozen=True):
   indexed: int = 0
   unavailable: int = 0
   failed: int = 0

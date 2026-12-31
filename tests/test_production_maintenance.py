@@ -1,26 +1,15 @@
 """Exercise the maintenance backup command with a disposable Neon API stub."""
 
 import json
-import os
-import subprocess
 from pathlib import Path
 
+from tests.delivery.command_stubs import run_script, stub
 
-SCRIPT = Path(__file__).parents[1] / "scripts/automation/production_maintenance.sh"
 
-
-def _write_stubs(tmp_path: Path) -> tuple[Path, Path]:
-  bin_directory = tmp_path / "bin"
-  bin_directory.mkdir()
-  calls_path = tmp_path / "calls.jsonl"
-  docker = bin_directory / "docker"
-  docker.write_text(
-    "#!/usr/bin/env sh\nprintf '0/AB12CD34\\n'\n",
-    encoding="utf-8",
-  )
-  docker.chmod(0o755)
-  curl = bin_directory / "curl"
-  curl.write_text(
+def _backup(tmp_path: Path, **variables: str):
+  stub(tmp_path / "docker", "#!/bin/sh\necho '0/AB12CD34'\n")
+  stub(
+    tmp_path / "curl",
     """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -85,44 +74,36 @@ if output_file:
 else:
   print(json.dumps(body))
 """,
-    encoding="utf-8",
   )
-  curl.chmod(0o755)
-  return bin_directory, calls_path
+  return run_script(
+    tmp_path,
+    "production_maintenance.sh",
+    "backup-branch",
+    env={
+      "NEON_API_KEY": "test-only-secret",
+      "NEON_BRANCH_ID": "br-production",
+      "NEON_PROJECT_ID": "project-1",
+      "GITHUB_RUN_ID": "41",
+      "HEAD_SHA": "a" * 40,
+      "MIGRATION_DATABASE_URL": "postgresql://owner:secret@db.example/neondb",
+      "GITHUB_OUTPUT": str(tmp_path / "github-output.txt"),
+      "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+      "NEON_CALLS": str(tmp_path / "calls.jsonl"),
+      "CREATE_STATUS": "201",
+      "BRANCH_LIMIT": "10",
+      **variables,
+    },
+  )
 
 
-def _environment(tmp_path: Path, bin_directory: Path, calls_path: Path) -> dict[str, str]:
-  return {
-    **os.environ,
-    "PATH": f"{bin_directory}:{os.environ['PATH']}",
-    "NEON_API_KEY": "test-only-secret",
-    "NEON_BRANCH_ID": "br-production",
-    "NEON_PROJECT_ID": "project-1",
-    "GITHUB_RUN_ID": "41",
-    "HEAD_SHA": "a" * 40,
-    "MIGRATION_DATABASE_URL": "postgresql://owner:secret@db.example/neondb",
-    "GITHUB_OUTPUT": str(tmp_path / "github-output.txt"),
-    "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
-    "NEON_CALLS": str(calls_path),
-    "CREATE_STATUS": "201",
-    "BRANCH_LIMIT": "10",
-  }
+def _requests(directory: Path) -> list[dict]:
+  return [json.loads(line) for line in (directory / "calls.jsonl").read_text().splitlines()]
 
 
 def test_backup_branch_uses_exact_lsn_without_compute_or_expiry(tmp_path: Path) -> None:
-  bin_directory, calls_path = _write_stubs(tmp_path)
-  result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local API stub.
-    ["bash", str(SCRIPT), "backup-branch"],
-    check=False,
-    capture_output=True,
-    text=True,
-    env=_environment(tmp_path, bin_directory, calls_path),
-  )
-
+  result = _backup(tmp_path)
   assert result.returncode == 0, result.stderr
-  requests = [
-    json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()
-  ]
+  requests = _requests(tmp_path)
   create_request = next(request for request in requests if request["method"] == "POST")
   body = json.loads(create_request["data"])
   assert create_request["url"].endswith("/projects/project-1/branches")
@@ -138,27 +119,17 @@ def test_backup_branch_uses_exact_lsn_without_compute_or_expiry(tmp_path: Path) 
   assert any(
     request["url"].endswith("/branches/br-backup/endpoints") for request in requests
   )
-  output = Path(_environment(tmp_path, bin_directory, calls_path)["GITHUB_OUTPUT"])
+  output = tmp_path / "github-output.txt"
   assert "backup_branch_id=br-backup" in output.read_text(encoding="utf-8")
   assert "backup_branch_lsn=0/AB12CD34" in output.read_text(encoding="utf-8")
-  summary = Path(_environment(tmp_path, bin_directory, calls_path)["GITHUB_STEP_SUMMARY"])
+  summary = tmp_path / "summary.md"
   assert "no compute endpoint or expiration" in summary.read_text(encoding="utf-8")
 
 
 def test_backup_branch_reports_neon_error_without_exposing_request_credentials(
   tmp_path: Path,
 ) -> None:
-  bin_directory, calls_path = _write_stubs(tmp_path)
-  environment = _environment(tmp_path, bin_directory, calls_path)
-  environment["CREATE_STATUS"] = "422"
-  result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local API stub.
-    ["bash", str(SCRIPT), "backup-branch"],
-    check=False,
-    capture_output=True,
-    text=True,
-    env=environment,
-  )
-
+  result = _backup(tmp_path, CREATE_STATUS="422")
   assert result.returncode == 1
   assert "HTTP 422" in result.stderr
   assert "quota_exceeded" in result.stderr
@@ -170,26 +141,13 @@ def test_backup_branch_reports_neon_error_without_exposing_request_credentials(
 def test_backup_branch_requires_capacity_for_backup_and_preserved_recovery(
   tmp_path: Path,
 ) -> None:
-  bin_directory, calls_path = _write_stubs(tmp_path)
-  environment = _environment(tmp_path, bin_directory, calls_path)
-  environment["BRANCH_LIMIT"] = "3"
-  environment["EXISTING_BACKUP_PAGE"] = "true"
-  result = subprocess.run(  # noqa: S603 - execute the checked-in script with a local API stub.
-    ["bash", str(SCRIPT), "backup-branch"],
-    check=False,
-    capture_output=True,
-    text=True,
-    env=environment,
-  )
-
+  result = _backup(tmp_path, BRANCH_LIMIT="3", EXISTING_BACKUP_PAGE="true")
   assert result.returncode == 1
   assert (
     "reserve both the maintenance backup and a preserved recovery branch" in result.stderr
   )
-  requests = [
-    json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()
-  ]
+  requests = _requests(tmp_path)
   assert not any(request["method"] == "POST" for request in requests)
-  summary = Path(environment["GITHUB_STEP_SUMMARY"]).read_text(encoding="utf-8")
+  summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
   assert "core-py-maintenance-40" in summary
   assert "br-old-backup" in summary

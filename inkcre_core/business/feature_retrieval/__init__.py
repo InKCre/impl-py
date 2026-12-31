@@ -1,5 +1,3 @@
-import logging
-
 from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.ai import AIInputUnavailableError
@@ -23,6 +21,7 @@ from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
   SemanticRetrievalNotConfiguredError,
 )
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.feature_retrieval import feature_read_uow
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.semantic_retrieval import QueryEmbedding
@@ -45,7 +44,7 @@ from inkcre_core.schemas.retrieval import (
   RetrievalItem,
 )
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
 def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
@@ -82,7 +81,9 @@ def _vector_item(
     label = None
   else:
     ref = f"relation:{entity.id}"
-    label = f"block:{entity.from_} → {entity.content[:160]} → block:{entity.to_}"
+    label = (
+      f"block:{entity.from_block_id} → {entity.content[:160]} → block:{entity.to_block_id}"
+    )
   return RetrievalItem(
     entity=ref, label=label, score=1 / (RRF_K + reason.rank), reasons=[reason]
   )

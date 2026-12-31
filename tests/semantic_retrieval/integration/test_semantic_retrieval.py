@@ -1,44 +1,41 @@
 """Real PostgreSQL vertical proof for maintenance, freshness and ranking."""
 
-from inkcre_core.business.deployment_config import DeploymentConfigService
-from inkcre_core.business.info_base.services import RelationService
-
-
-import time
+import sys
 
 import pytest
 import sqlalchemy
+from sqlmodel import col
 
-from inkcre_core.business.ai import AIManager
+from inkcre_core.business.ai import AIManager, OpenAICompatibleDialect
+from inkcre_core.business.deployment_config import DeploymentConfigService
+from inkcre_core.business.graph_retrieval import SemanticPropagation, propagate
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.resolver.text import TextResolver
+from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-import sys
-from inkcre_core.business.graph_retrieval import SemanticPropagation, propagate
-from inkcre_core.schemas.graph_retrieval import PropagationOptions
 from inkcre_core.business.semantic_retrieval import (
-  EmbeddingProfileNotFoundError,
   SEMANTIC_RETRIEVAL_CONFIG_KEY,
   SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+  EmbeddingProfileNotFoundError,
+  SemanticRetrievalError,
+  SemanticRetrievalNotConfiguredError,
   SemanticRetrievalManager,
 )
-from tests.database import TestSession
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
   BlockEmbeddingModel,
-  RelationEmbeddingModel,
-  EmbeddingCapability,
   EmbeddingProfileModel,
+  RelationEmbeddingModel,
 )
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.graph_retrieval import PropagationOptions
+from inkcre_core.schemas.info_base.block import BlockForm, BlockModel
 from inkcre_core.schemas.lexical_retrieval import LexicalMaintenanceOptions
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
   VectorRetrievalOptions,
 )
-
+from tests.database import TestSession, seed_block_id, seed_block_ids, seed_relation
 
 pytestmark = pytest.mark.database
 
@@ -57,373 +54,212 @@ def _vector(text: str) -> tuple[float, float, float]:
   return (0.0, 0.0, 1.0)
 
 
-async def _cleanup(
-  provider_id: int | None,
-  profile_id: int | None,
-  block_ids: tuple[int, ...],
-  previous_config,
-) -> None:
-  with TestSession() as db:
-    if block_ids:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id = ANY(:ids)"),
-        {"ids": list(block_ids)},
-      )
-    if profile_id is not None:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.block_embeddings WHERE profile = :profile"),
-        {"profile": profile_id},
-      )
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.relation_embeddings WHERE profile = :profile"),
-        {"profile": profile_id},
-      )
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.embedding_profiles WHERE id = :profile"),
-        {"profile": profile_id},
-      )
-    if provider_id is not None:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.ai_models WHERE provider = :provider"),
-        {"provider": provider_id},
-      )
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.ai_providers WHERE id = :provider"),
-        {"provider": provider_id},
-      )
-    db.connection().execute(
-      sqlalchemy.text("DELETE FROM inkcre.configs WHERE key = :key"),
-      {"key": SEMANTIC_RETRIEVAL_CONFIG_KEY},
-    )
-    db.commit()
-  if previous_config is not None:
-    await DeploymentConfigService.replace(
-      previous_config.key, previous_config.schema_id, previous_config.value
-    )
-
-
-def _profile(db):
-  provider = AIProviderModel(
-    name="Semantic retrieval integration provider",
-    dialect="core.openai-compatible.v1",
-    config={"api_key": "unused"},
-  )
-  db.add(provider)
-  db.flush()
-  provider_id = provider.id
-  assert provider_id is not None
-  model = AIModelModel(
-    provider=provider_id,
-    native_model_id="semantic-retrieval-integration-model",
-    capabilities=(
-      EmbeddingCapability(
-        input_modalities=["text"],
-        output_modalities=["vector"],
-      ),
-    ),
-  )
-  db.add(model)
-  db.flush()
-  assert model.id is not None
-  profile = EmbeddingProfileModel(
-    name="Semantic retrieval integration profile",
-    ai_model=model.id,
-    dimensions=3,
-  )
-  db.add(profile)
-  db.flush()
-  profile_id = profile.id
-  assert profile_id is not None
-
-  return provider_id, profile_id
-
-
-def test_real_maintenance_freshness_and_global_retrieval(async_runner, monkeypatch):
+async def test_real_maintenance_freshness_and_global_retrieval(
+  monkeypatch, embedding_profile
+):
   monkeypatch.setitem(sys.modules, "inkcre_core.business.retrieval_program", None)
   register_core_resolvers()
-  previous_config = async_runner.run(
-    DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
+  profile_id = embedding_profile.id
+  with TestSession.begin() as db:
+    _, alpha_id, beta_id, _ = seed_block_ids(
+      [
+        BlockForm(resolver="core.image.v1", content="not-read"),
+        f"{ALPHA} systems",
+        f"{BETA} knowledge",
+        f"{DISTRACTOR} unrelated",
+      ],
+      db,
+    )
+    relation = seed_relation(alpha_id, beta_id, "owns", db)
+  relation_id = relation.id
+  assert relation_id is not None
+
+  async def embed(_self, _config, _model, inputs, dimensions):
+    assert dimensions == 3
+    return tuple(_vector(text) for text in inputs)
+
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
+  maintenance = await SemanticRetrievalManager.maintain(
+    options=EmbeddingMaintenanceOptions(
+      max_embeddings=10_000,
+      batch_size=4,
+      scan_page_size=1,
+    )
   )
-  provider_id: int | None = None
-  profile_id: int | None = None
-  block_ids: list[int] = []
-  try:
-    with TestSession() as db:
-      provider_id, profile_id = _profile(db)
+  assert maintenance.unavailable == 1
+  assert maintenance.embedded == 4
 
-      unavailable = BlockModel(resolver="core.image.v1", content="not-read")
-      alpha = BlockModel(resolver="core.text.v1", content=f"{ALPHA} systems")
-      beta = BlockModel(resolver="core.text.v1", content=f"{BETA} knowledge")
-      distractor = BlockModel(
-        resolver="core.text.v1",
-        content=f"{DISTRACTOR} unrelated",
-      )
-      db.add_all((unavailable, alpha, beta, distractor))
-      db.flush()
-      assert unavailable.id is not None
-      assert alpha.id is not None
-      assert beta.id is not None
-      assert distractor.id is not None
-      block_ids.extend((unavailable.id, alpha.id, beta.id, distractor.id))
-      relation = RelationModel(from_=alpha.id, to_=beta.id, content="owns")
-      db.add(relation)
-      db.commit()
-      db.refresh(relation)
-      assert relation.id is not None
-      alpha_id = alpha.id
-      beta_id = beta.id
-      relation_id = relation.id
+  result = await SemanticRetrievalManager.retrieve(
+    f"find {ALPHA}",
+    options=VectorRetrievalOptions(limit=3),
+  )
+  assert [(match.type, match.entity.id) for match in result.matches] == [
+    ("block", alpha_id),
+    ("relation", relation_id),
+    ("block", beta_id),
+  ]
+  assert result.matches[0].score > result.matches[1].score > result.matches[2].score
 
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": profile_id},
-      )
+  async def propagation(profile=None, **options):
+    strategy = SemanticPropagation(f"find {ALPHA}", profile=profile)
+    result = await propagate(
+      PropagationOptions.model_validate({"direction": "out", "depth": 1, **options}),
+      {alpha_id: 1.0},
+      strategy=strategy,
     )
+    return result, strategy
 
-    async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
-      assert dimensions == 3
-      return tuple(_vector(text) for text in inputs)
+  attenuated, strategy = await propagation()
+  assert strategy.similarity_missing == 0
+  (item,) = attenuated.items
+  assert item.entity == f"block:{beta_id}"
+  assert item.score == pytest.approx(0.4875, abs=1e-7)
+  missing_profile, strategy = await propagation(2**63 - 1)
+  assert strategy.similarity_missing == 1
+  assert missing_profile.items[0].score == 0.5
 
-    monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-    maintenance = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        options=EmbeddingMaintenanceOptions(
-          max_embeddings=10_000,
-          batch_size=4,
-          scan_page_size=1,
-        )
-      )
+  blocks_only = await SemanticRetrievalManager.retrieve(
+    f"find {ALPHA}",
+    profile_id,
+    VectorRetrievalOptions(
+      limit=5,
+      min_score=0.5,
+      entity_types={"block"},
+    ),
+  )
+  assert [(match.type, match.entity.id) for match in blocks_only.matches] == [
+    ("block", alpha_id),
+    ("block", beta_id),
+  ]
+
+  relation_text = await RelationService.get_text(relation)
+  assert relation_text == (
+    f"subject:\ntext <{ALPHA} systems>\nproperty:\nowns\nvalue:\ntext <{BETA} knowledge>"
+  )
+
+  with TestSession() as db:
+    alpha_row = db.get(BlockModel, alpha_id)
+    assert alpha_row is not None
+    alpha_row.content = f"{ALPHA} systems updated"
+    db.add(alpha_row)
+    db.commit()
+
+  stale = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
+  stale_identities = {(match.type, match.entity.id) for match in stale.matches}
+  assert ("block", alpha_id) not in stale_identities
+  assert ("relation", relation_id) not in stale_identities
+  assert ("block", beta_id) in stale_identities
+
+  stale_similarity, strategy = await propagation()
+  assert strategy.similarity_missing == 1
+  assert stale_similarity.items[0].score == 0.5
+  repeated, strategy = await propagation(direction="both", depth=2, include_seeds=True)
+  assert strategy.similarity_missing == 2
+  assert {item.entity: item.score for item in repeated.items} == {
+    f"block:{alpha_id}": 1.25,
+    f"block:{beta_id}": 0.5,
+  }
+
+  refreshed = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
+  )
+  assert refreshed.embedded == 2
+
+  with TestSession() as db:
+    db.connection().execute(
+      sqlalchemy.text(
+        "UPDATE inkcre.block_embeddings "
+        "SET embedding = '[0.6,0.8]'::vector, updated_at = statement_timestamp() "
+        "WHERE profile = :profile AND block = :block"
+      ),
+      {"profile": profile_id, "block": beta_id},
     )
-    assert maintenance.unavailable >= 1
-    assert maintenance.embedded >= 4
-
-    result = async_runner.run(
-      SemanticRetrievalManager.retrieve(
-        f"find {ALPHA}",
-        options=VectorRetrievalOptions(limit=3),
-      )
+    db.commit()
+  for threshold in (None, 0.5):
+    mixed_dimensions = await SemanticRetrievalManager.retrieve(
+      f"find {ALPHA}", profile_id, VectorRetrievalOptions(min_score=threshold)
     )
-    assert [(match.type, match.entity.id) for match in result.matches] == [
-      ("block", alpha_id),
-      ("relation", relation_id),
-      ("block", beta_id),
-    ]
-    assert result.matches[0].score > result.matches[1].score > result.matches[2].score
+    matched = {(match.type, match.entity.id) for match in mixed_dimensions.matches}
+    assert ("block", alpha_id) in matched and ("block", beta_id) not in matched
+  dimension_repair = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
+  )
+  assert dimension_repair.embedded == 1
 
-    async def propagation(profile=None, **options):
-      strategy = await SemanticPropagation.create(
-        f"find {ALPHA}", similarity=True, profile=profile, use_model=False
-      )
-      result = await propagate(
-        PropagationOptions.model_validate({"direction": "out", "depth": 1, **options}),
-        {alpha_id: 1.0},
-        strategy=strategy,
-      )
-      return result, strategy
+  with TestSession() as db:
+    profile_row = db.get(EmbeddingProfileModel, profile_id)
+    assert profile_row is not None
+    profile_row.name = "Updated semantic retrieval integration profile"
+    db.add(profile_row)
+    db.commit()
+  invalidated = await SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
+  assert invalidated.matches == ()
+  rebuilt = await SemanticRetrievalManager.rebuild(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=10_000, batch_size=4),
+  )
+  assert rebuilt.embedded == 4
 
-    attenuated, strategy = async_runner.run(propagation())
-    assert strategy.deterministic
-    assert strategy.similarity_missing == 0
-    (item,) = attenuated.items
-    assert item.entity == f"block:{beta_id}"
-    assert item.score == pytest.approx(0.4875, abs=1e-7)
-    missing_profile, strategy = async_runner.run(propagation(2**63 - 1))
-    assert strategy.similarity_missing == 1
-    assert missing_profile.items[0].score == 0.5
+  failure_block_id = seed_block_id("semantic-provider-failure-019fad3c")
 
-    blocks_only = async_runner.run(
-      SemanticRetrievalManager.retrieve(
-        f"find {ALPHA}",
-        profile_id,
-        VectorRetrievalOptions(
-          limit=5,
-          min_score=0.5,
-          entity_types={"block"},
-        ),
-      )
-    )
-    assert [(match.type, match.entity.id) for match in blocks_only.matches] == [
-      ("block", alpha_id),
-      ("block", beta_id),
-    ]
+  async def provider_failure(_self, _config, _model, inputs, dimensions):
+    raise RuntimeError("provider unavailable")
 
-    relation_text = async_runner.run(
-      RelationService.get_text(
-        RelationModel(
-          id=relation_id,
-          from_=alpha_id,
-          to_=beta_id,
-          content="owns",
-        )
-      )
-    )
-    assert relation_text == (
-      f"subject:\ntext <{ALPHA} systems>\nproperty:\nowns\nvalue:\ntext <{BETA} knowledge>"
-    )
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", provider_failure)
+  failed = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
+  )
+  assert failed.failed == 1
+  with TestSession() as db:
+    assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
 
-    time.sleep(0.002)
-    with TestSession() as db:
-      alpha_row = db.get(BlockModel, alpha_id)
-      assert alpha_row is not None
-      alpha_row.content = f"{ALPHA} systems updated"
-      db.add(alpha_row)
-      db.commit()
+  second_failure_block_id = seed_block_id("semantic-cardinality-failure-019fad3c")
 
-    stale = async_runner.run(SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id))
-    stale_identities = {(match.type, match.entity.id) for match in stale.matches}
-    assert ("block", alpha_id) not in stale_identities
-    assert ("relation", relation_id) not in stale_identities
-    assert ("block", beta_id) in stale_identities
+  async def wrong_cardinality(_self, _config, _model, inputs, dimensions):
+    assert len(inputs) == 2
+    return ((0.0, 0.0, 1.0),)
 
-    stale_similarity, strategy = async_runner.run(propagation())
-    assert strategy.similarity_missing == 1
-    assert stale_similarity.items[0].score == 0.5
-    repeated, strategy = async_runner.run(
-      propagation(direction="both", depth=2, include_seeds=True)
-    )
-    assert strategy.similarity_missing == 2
-    assert {item.entity: item.score for item in repeated.items} == {
-      f"block:{alpha_id}": 1.25,
-      f"block:{beta_id}": 0.5,
-    }
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", wrong_cardinality)
+  invalid_batch = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=2, batch_size=2),
+  )
+  assert invalid_batch.failed == 2
+  assert {
+    d.entity: d.reason for d in invalid_batch.diagnostics if d.outcome == "failed"
+  } == {
+    failure_block_id: "AIOutputContractError",
+    second_failure_block_id: "AIOutputContractError",
+  }
+  with TestSession() as db:
+    assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
+    assert db.get(BlockEmbeddingModel, (profile_id, second_failure_block_id)) is None
 
-    refreshed = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
-    )
-    assert refreshed.embedded == 2
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
+  first_resumed_batch = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
+  )
+  assert first_resumed_batch.embedded == 1
+  second_resumed_batch = await SemanticRetrievalManager.maintain(
+    profile_id,
+    EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
+  )
+  assert second_resumed_batch.embedded == 1
 
-    with TestSession() as db:
-      db.connection().execute(
-        sqlalchemy.text(
-          "UPDATE inkcre.block_embeddings "
-          "SET embedding = '[0.6,0.8]'::vector, updated_at = statement_timestamp() "
-          "WHERE profile = :profile AND block = :block"
-        ),
-        {"profile": profile_id, "block": beta_id},
-      )
-      db.commit()
-    mixed_dimensions = async_runner.run(
-      SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
-    )
-    assert ("block", beta_id) not in {
-      (match.type, match.entity.id) for match in mixed_dimensions.matches
-    }
-    dimension_repair = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
-    )
-    assert dimension_repair.embedded == 1
-
-    time.sleep(0.002)
-    with TestSession() as db:
-      profile_row = db.get(EmbeddingProfileModel, profile_id)
-      assert profile_row is not None
-      profile_row.name = "Updated semantic retrieval integration profile"
-      db.add(profile_row)
-      db.commit()
-    invalidated = async_runner.run(
-      SemanticRetrievalManager.retrieve(f"find {ALPHA}", profile_id)
-    )
-    assert invalidated.matches == ()
-    rebuilt = async_runner.run(
-      SemanticRetrievalManager.rebuild(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10_000, batch_size=4),
-      )
-    )
-    assert rebuilt.embedded >= 4
-
-    with TestSession() as db:
-      failure_block = BlockModel(
-        resolver="core.text.v1",
-        content="semantic-provider-failure-019fad3c",
-      )
-      db.add(failure_block)
-      db.commit()
-      db.refresh(failure_block)
-      assert failure_block.id is not None
-      failure_block_id = failure_block.id
-      block_ids.append(failure_block_id)
-
-    async def provider_failure(_cls, model, inputs, dimensions):
-      raise RuntimeError("provider unavailable")
-
-    monkeypatch.setattr(AIManager, "embed", classmethod(provider_failure))
-    failed = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
-      )
-    )
-    assert failed.failed == 1
-    with TestSession() as db:
-      assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
-
-    with TestSession() as db:
-      second_failure_block = BlockModel(
-        resolver="core.text.v1",
-        content="semantic-cardinality-failure-019fad3c",
-      )
-      db.add(second_failure_block)
-      db.commit()
-      db.refresh(second_failure_block)
-      assert second_failure_block.id is not None
-      second_failure_block_id = second_failure_block.id
-      block_ids.append(second_failure_block_id)
-
-    async def wrong_cardinality(_cls, model, inputs, dimensions):
-      assert len(inputs) == 2
-      return ((0.0, 0.0, 1.0),)
-
-    monkeypatch.setattr(AIManager, "embed", classmethod(wrong_cardinality))
-    invalid_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=2, batch_size=2),
-      )
-    )
-    assert invalid_batch.failed == 2
-    with TestSession() as db:
-      assert db.get(BlockEmbeddingModel, (profile_id, failure_block_id)) is None
-      assert db.get(BlockEmbeddingModel, (profile_id, second_failure_block_id)) is None
-
-    monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-    first_resumed_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=1, batch_size=1),
-      )
-    )
-    assert first_resumed_batch.embedded == 1
-    second_resumed_batch = async_runner.run(
-      SemanticRetrievalManager.maintain(
-        profile_id,
-        EmbeddingMaintenanceOptions(max_embeddings=10, batch_size=2),
-      )
-    )
-    assert second_resumed_batch.embedded == 1
-
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": 9_223_372_036_854_775_000},
-      )
-    )
-    with pytest.raises(EmbeddingProfileNotFoundError):
-      async_runner.run(SemanticRetrievalManager.retrieve("dangling default"))
-  finally:
-    async_runner.run(_cleanup(provider_id, profile_id, tuple(block_ids), previous_config))
+  await DeploymentConfigService.replace(
+    SEMANTIC_RETRIEVAL_CONFIG_KEY,
+    SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
+    {"default_profile": 9_223_372_036_854_775_000},
+  )
+  with pytest.raises(EmbeddingProfileNotFoundError):
+    await SemanticRetrievalManager.retrieve("dangling default")
 
 
-def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
+async def test_vector_opt_out_preserves_lexical_retrieval(monkeypatch, embedding_profile):
   from inkcre_core.business.retrieval_program.host import RetrievalHost
 
   register_core_resolvers()
@@ -435,225 +271,170 @@ def test_vector_opt_out_preserves_lexical_retrieval(async_runner, monkeypatch):
   sentinel = "lexicalonlysentinel"
   batches = []
 
-  async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
+  async def embed(_self, _config, _model, inputs, dimensions):
     batches.extend(inputs)
     return tuple((1.0, 0.0, 0.0) for _ in inputs)
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
-  previous_config = async_runner.run(
-    DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-  )
-  provider_id = profile_id = None
-  block_ids: tuple[int, ...] = ()
-  try:
-    with TestSession() as db:
-      provider_id, profile_id = _profile(db)
-      private = BlockModel(resolver=LocalTextResolver.__rsotype__, content=sentinel)
-      public = BlockModel(resolver="core.text.v1", content="default indexing")
-      db.add_all((private, public))
-      db.flush()
-      assert private.id is not None and public.id is not None
-      private_id, public_id = private.id, public.id
-      block_ids = (private_id, public_id)
-      incoming = RelationModel(from_=public_id, to_=private_id, content="incoming edge")
-      outgoing = RelationModel(from_=private_id, to_=public_id, content="outgoing edge")
-      db.add_all((incoming, outgoing))
-      db.flush()
-      assert incoming.id is not None and outgoing.id is not None
-      edge_ids = incoming.id, outgoing.id
-      db.commit()
-
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": profile_id},
-      )
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
+  profile_id = embedding_profile.id
+  with TestSession.begin() as db:
+    private_id, public_id = seed_block_ids(
+      [
+        BlockForm(resolver=LocalTextResolver.__rsotype__, content=sentinel),
+        "default indexing",
+      ],
+      db,
     )
-    async_runner.run(SemanticRetrievalManager.maintain(profile_id))
-    assert "default indexing" in batches
-    assert all(sentinel not in text for text in batches)
+    incoming = seed_relation(public_id, private_id, "incoming edge", db)
+    outgoing = seed_relation(private_id, public_id, "outgoing edge", db)
+  assert incoming.id is not None and outgoing.id is not None
+  edge_ids = incoming.id, outgoing.id
 
-    with TestSession() as db:
-      assert db.get(BlockEmbeddingModel, (profile_id, public_id)) is not None
-      assert db.get(BlockEmbeddingModel, (profile_id, private_id)) is None
-      assert all(
-        db.get(RelationEmbeddingModel, (profile_id, edge)) is None for edge in edge_ids
-      )
-      # Simulate embeddings left by a previous version of this Resolver.
-      db.add(BlockEmbeddingModel(profile=profile_id, block=private_id, embedding=[1, 0, 0]))
-      for edge in edge_ids:
-        db.add(
-          RelationEmbeddingModel(profile=profile_id, relation=edge, embedding=[1, 0, 0])
-        )
-      db.commit()
+  await SemanticRetrievalManager.maintain(profile_id)
+  assert "default indexing" in batches
+  assert all(sentinel not in text for text in batches)
 
-    async def verify():
-      await SemanticRetrievalManager.rebuild(profile_id)
-      matches = await SemanticRetrievalManager.retrieve_local("ordinary query", profile_id)
-      assert ("block", public_id) in {
-        (match.type, match.entity.id) for match in matches.matches
-      }
-      assert all(
-        (
-          match.entity.id != private_id
-          if match.type == "block"
-          else match.entity.id not in edge_ids
-        )
-        for match in matches.matches
-      )
-      similarities = await SemanticRetrievalManager.relation_similarity_reader(
-        "ordinary query", profile_id
-      )
-      assert await similarities(edge_ids) == {}
-
-      host = RetrievalHost()
-      documents = [
-        (f"block:{private_id}", sentinel),
-        (f"block:{public_id}", "default indexing"),
-        *((f"relation:{edge_id}", f"{sentinel} edge") for edge_id in edge_ids),
-      ]
-      index = await host.project(documents, "semantic")
-      assert index is not None
-      assert [
-        hit[0] for hit in await host.search_projection(index, "ordinary query", 5)
-      ] == [f"block:{public_id}"]
-      lexical = await host.project(documents, "lexical")
-      assert lexical is not None
-      assert f"block:{private_id}" in {
-        hit[0] for hit in await host.search_projection(lexical, sentinel, 5)
-      }
-      await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
-      lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
-      assert [hit.block.id for hit in lexical_result.matches] == [private_id]
-
-    async_runner.run(verify())
-    assert all(sentinel not in text for text in batches)
-  finally:
-    async_runner.run(_cleanup(provider_id, profile_id, block_ids, previous_config))
-
-
-def test_selected_batches_revalidate_before_dispatch_and_on_write(
-  async_runner, monkeypatch
-):
-  from inkcre_core.business.semantic_retrieval import SemanticRetrievalError
-
-  register_core_resolvers()
-  previous = async_runner.run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
   with TestSession() as db:
-    provider, profile = _profile(db)
-    rows = [BlockModel(resolver="core.text.v1", content=value) for value in (ALPHA, BETA)]
-    db.add_all(rows)
+    assert db.get(BlockEmbeddingModel, (profile_id, public_id)) is not None
+    assert db.get(BlockEmbeddingModel, (profile_id, private_id)) is None
+    assert all(
+      db.get(RelationEmbeddingModel, (profile_id, edge)) is None for edge in edge_ids
+    )
+    # Simulate embeddings left by a previous version of this Resolver.
+    db.add(BlockEmbeddingModel(profile=profile_id, block=private_id, embedding=[1, 0, 0]))
+    for edge in edge_ids:
+      db.add(RelationEmbeddingModel(profile=profile_id, relation=edge, embedding=[1, 0, 0]))
     db.commit()
-    first, second = [row.id for row in rows]
+
+  await SemanticRetrievalManager.rebuild(profile_id)
+  matches = await SemanticRetrievalManager.retrieve_local("ordinary query", profile_id)
+  assert ("block", public_id) in {
+    (match.type, match.entity.id) for match in matches.matches
+  }
+  assert all(
+    (
+      match.entity.id != private_id
+      if match.type == "block"
+      else match.entity.id not in edge_ids
+    )
+    for match in matches.matches
+  )
+  similarities = await SemanticRetrievalManager.relation_similarity_reader(
+    "ordinary query", profile_id
+  )
+  assert await similarities(edge_ids) == {}
+
+  host = RetrievalHost()
+  documents = [
+    (f"block:{private_id}", sentinel),
+    (f"block:{public_id}", "default indexing"),
+    *((f"relation:{edge_id}", f"{sentinel} edge") for edge_id in edge_ids),
+  ]
+  index = await host.project(documents, "semantic")
+  assert index is not None
+  assert [hit[0] for hit in await host.search_projection(index, "ordinary query", 5)] == [
+    f"block:{public_id}"
+  ]
+  lexical = await host.project(documents, "lexical")
+  assert lexical is not None
+  assert f"block:{private_id}" in {
+    hit[0] for hit in await host.search_projection(lexical, sentinel, 5)
+  }
+  await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+  lexical_result = await LexicalRetrievalManager.retrieve_local(sentinel)
+  assert [hit.block.id for hit in lexical_result.matches] == [private_id]
+  assert all(sentinel not in text for text in batches)
+
+
+async def test_selected_batches_revalidate_before_dispatch_and_on_write(
+  monkeypatch, embedding_profile
+):
+  register_core_resolvers()
+  first, second = seed_block_ids((ALPHA, BETA))
   sent = []
 
-  async def embed(_cls, model, inputs, dimensions, *, records=None):
+  async def embed(_self, _config, _model, inputs, _dimensions):
     sent.append(inputs)
     if inputs == (BETA,):
-      with TestSession() as db:
+      with TestSession.begin() as db:
         db.connection().execute(
           sqlalchemy.text("UPDATE inkcre.blocks SET content='new version' WHERE id=:id"),
           {"id": second},
         )
-        db.commit()
     return tuple(_vector(value) for value in inputs)
 
-  monkeypatch.setattr(AIManager, "embed", classmethod(embed))
+  monkeypatch.setattr(OpenAICompatibleDialect, "embed", embed)
 
   def index(batch, allowed=True):
-    return async_runner.run(
-      SemanticRetrievalManager.index_selected_blocks(
-        profile,
-        batch,
-        eligible=lambda row: allowed,
-      )
+    return SemanticRetrievalManager.index_selected_blocks(
+      embedding_profile.id, batch, eligible=lambda row: allowed
     )
 
-  try:
-    with pytest.raises(SemanticRetrievalError):
-      index({first: ALPHA}, False)
-    with pytest.raises(SemanticRetrievalError):
-      index({first: ALPHA, second: "outdated"})
-    assert not sent
-    assert index({first: ALPHA}) == 1
-    assert index({first: ALPHA}) == 0
-    with pytest.raises(SemanticRetrievalError, match="during embedding"):
-      index({second: BETA})
-    assert sent == [(ALPHA,), (BETA,)]
-    with TestSession() as db:
-      assert db.connection().execute(
-        sqlalchemy.text("SELECT block FROM inkcre.block_embeddings WHERE profile=:id"),
-        {"id": profile},
-      ).scalars().all() == [first]
-  finally:
-    async_runner.run(_cleanup(provider, profile, (first, second), previous))
-
-
-def test_manual_trial_never_schedules_an_unscoped_projection(async_runner):
-  from inkcre_core.business.semantic_retrieval import SemanticRetrievalNotConfiguredError
-
-  previous = async_runner.run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  with pytest.raises(SemanticRetrievalError):
+    await index({first: ALPHA}, False)
+  with pytest.raises(SemanticRetrievalError):
+    await index({first: ALPHA, second: "outdated"})
+  assert not sent
+  assert await index({first: ALPHA}) == 1
+  assert await index({first: ALPHA}) == 0
+  with pytest.raises(SemanticRetrievalError, match="during embedding"):
+    await index({second: BETA})
+  assert sent == [(ALPHA,), (BETA,)]
   with TestSession() as db:
-    provider_id, profile_id = _profile(db)
-    provider = db.get(AIProviderModel, provider_id)
+    assert db.scalars(
+      sqlalchemy.select(col(BlockEmbeddingModel.block)).where(
+        col(BlockEmbeddingModel.profile) == embedding_profile.id
+      )
+    ).all() == [first]
+
+
+async def test_manual_trial_never_schedules_an_unscoped_projection(embedding_profile):
+  with TestSession.begin() as db:
+    model = db.get(AIModelModel, embedding_profile.ai_model)
+    assert model is not None
+    provider = db.get(AIProviderModel, model.provider)
     assert provider is not None
     provider.dialect = "core.heroku-inference.v1"
     provider.config = {}
-    db.commit()
-  try:
-    async_runner.run(
-      DeploymentConfigService.replace(
-        SEMANTIC_RETRIEVAL_CONFIG_KEY,
-        SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-        {"default_profile": profile_id},
-      )
-    )
-    for selection in (None, profile_id):
-      assert not async_runner.run(SemanticRetrievalManager.can_maintain(selection))
-      with pytest.raises(SemanticRetrievalNotConfiguredError):
-        async_runner.run(SemanticRetrievalManager.maintain(selection))
-      with pytest.raises(SemanticRetrievalNotConfiguredError):
-        async_runner.run(SemanticRetrievalManager.rebuild(selection))
+  for selection in (None, embedding_profile.id):
+    assert not await SemanticRetrievalManager.can_maintain(selection)
     with pytest.raises(SemanticRetrievalNotConfiguredError):
-      async_runner.run(SemanticRetrievalManager.prepare_query("private", None))
-  finally:
-    async_runner.run(_cleanup(provider_id, profile_id, (), previous))
+      await SemanticRetrievalManager.maintain(selection)
+    with pytest.raises(SemanticRetrievalNotConfiguredError):
+      await SemanticRetrievalManager.rebuild(selection)
+  with pytest.raises(SemanticRetrievalNotConfiguredError):
+    await SemanticRetrievalManager.prepare_query("private", None)
 
 
-def test_segmented_profile_tracks_direct_writes_and_rejects_late_vectors(
-  async_runner, monkeypatch
+@pytest.fixture
+def segmented_profile(embedding_profile):
+  with TestSession.begin() as db:
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
+      {"id": embedding_profile.id},
+    )
+  return embedding_profile.id
+
+
+async def test_segmented_profile_tracks_direct_writes_and_rejects_late_vectors(
+  segmented_profile, monkeypatch
 ):
   from inkcre_core.business.feature_retrieval import retrieve_features
   from inkcre_core.schemas.feature_retrieval import FeatureQuery
   from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
 
   register_core_resolvers()
-  run = async_runner.run
-  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
-  ids = []
+  profile_id = segmented_profile
   sent: list[str] = []
-  with TestSession() as db:
-    provider_id, profile_id = _profile(db)
-    a = BlockModel(resolver="core.text.v1", content="archive " + "x" * 2500 + "\n" + ALPHA)
-    b = BlockModel(resolver="core.text.v1", content=BETA)
-    db.add_all([a, b])
-    db.flush()
-    assert a.id and b.id
-    ids.extend((a.id, b.id))
-    db.add(RelationModel(from_=a.id, to_=b.id, content="owns"))
-    db.flush()
-    db.connection().execute(
-      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
-      {"id": profile_id},
-    )
-    db.commit()
+  with TestSession.begin() as db:
+    alpha, beta = seed_block_ids(["archive " + "x" * 2500 + "\n" + ALPHA, BETA], db)
+    seed_relation(alpha, beta, "owns", db)
 
   def update(content):
     with TestSession() as db:
       db.connection().execute(
         sqlalchemy.text("UPDATE inkcre.blocks SET content=:content WHERE id=:id"),
-        {"content": content, "id": ids[0]},
+        {"content": content, "id": alpha},
       )
       db.commit()
 
@@ -671,64 +452,62 @@ def test_segmented_profile_tracks_direct_writes_and_rejects_late_vectors(
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
   maintain = SemanticRetrievalManager.maintain
 
-  def matches():
-    return run(
-      SemanticRetrievalManager.retrieve_local(
+  async def matches():
+    return (
+      await SemanticRetrievalManager.retrieve_local(
         ALPHA, profile_id, VectorRetrievalOptions(min_score=0.9)
       )
     ).matches
 
-  try:
-    assert profile_id in run(pending())
-    run(LexicalRetrievalManager.maintain(materialize_missing=False))
-    run(maintain(profile_id, EmbeddingMaintenanceOptions(max_embeddings=1)))
-    assert profile_id in run(pending())
-    run(maintain(profile_id))
-    assert profile_id not in run(pending())
-    hits = matches()
-    assert len(hits) == 2 and hits[0].entity.id == a.id
-    assert hits[0].passage and hits[0].passage.start > 2000
-    assert hits[1].type == "relation" and hits[1].entity.id
-    relation = hits[1].entity.id
-    reader = run(SemanticRetrievalManager.relation_similarity_reader(ALPHA, profile_id))
-    assert run(reader((relation,)))[relation] == pytest.approx(0.95)
-    result = run(
-      retrieve_features(
-        FeatureQuery(query=ALPHA, profile=profile_id, features=("lexical", "semantic"))
-      )
+  assert profile_id in await pending()
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  await maintain(profile_id, EmbeddingMaintenanceOptions(max_embeddings=1))
+  assert profile_id in await pending()
+  await maintain(profile_id)
+  assert profile_id not in await pending()
+  hits = await matches()
+  assert len(hits) == 2 and hits[0].entity.id == alpha
+  assert hits[0].passage and hits[0].passage.start > 2000
+  assert hits[1].type == "relation" and hits[1].entity.id
+  relation = hits[1].entity.id
+  reader = await SemanticRetrievalManager.relation_similarity_reader(ALPHA, profile_id)
+  assert (await reader((relation,)))[relation] == pytest.approx(0.95)
+  result = await retrieve_features(
+    FeatureQuery(query=ALPHA, profile=profile_id, features=("lexical", "semantic"))
+  )
+  assert not result.errors
+  assert result.items[0].entity == f"block:{alpha}"
+  features = set()
+  for reason in result.items[0].reasons:
+    assert reason.kind == "feature"
+    features.add(reason.feature)
+  assert features == {"semantic", "lexical"}
+  sent.clear()
+  update("archive " + "x" * 2500 + "\n" + ALPHA + " edited")
+  assert not await matches() and not await reader((relation,))
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  await maintain(profile_id)
+  assert await matches() and not any("x" * 2000 in item for item in sent)
+  update("in flight " + ALPHA)
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  await maintain(profile_id)
+  assert not await matches() and profile_id in await pending()
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  await maintain(profile_id)
+  assert not any(hit.type == "block" for hit in await matches())
+  with TestSession() as db:
+    db.connection().execute(
+      sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id=:id"), {"id": alpha}
     )
-    assert not result.errors
-    assert result.items[0].entity == f"block:{a.id}"
-    assert {r.feature for r in result.items[0].reasons} == {"semantic", "lexical"}
-    sent.clear()
-    update("archive " + "x" * 2500 + "\n" + ALPHA + " edited")
-    assert not matches() and not run(reader((relation,)))
-    run(LexicalRetrievalManager.maintain(materialize_missing=False))
-    run(maintain(profile_id))
-    assert matches() and not any("x" * 2000 in item for item in sent)
-    update("in flight " + ALPHA)
-    run(LexicalRetrievalManager.maintain(materialize_missing=False))
-    run(maintain(profile_id))
-    assert not matches() and profile_id in run(pending())
-    run(LexicalRetrievalManager.maintain(materialize_missing=False))
-    run(maintain(profile_id))
-    assert not any(hit.type == "block" for hit in matches())
-    with TestSession() as db:
-      db.connection().execute(
-        sqlalchemy.text("DELETE FROM inkcre.blocks WHERE id=:id"), {"id": a.id}
-      )
-      db.commit()
-    assert not matches()
-    assert not run(reader((relation,)))
-  finally:
-    run(_cleanup(provider_id, profile_id, tuple(ids), previous))
+    db.commit()
+  assert not await matches()
+  assert not await reader((relation,))
 
 
-def test_automatic_index_and_grouped_representation(
-  async_runner, job_execution, monkeypatch
+async def test_automatic_index_and_grouped_representation(
+  segmented_profile, job_execution, monkeypatch
 ):
   import asyncio
-  from inkcre_core.business.job import JobManager
   from inkcre_core.business.semantic_retrieval.job import (
     schedule_automatic_semantic_maintenance,
   )
@@ -740,26 +519,11 @@ def test_automatic_index_and_grouped_representation(
   from inkcre_core.business.ai.budget import AIQuotaExceeded
 
   register_core_resolvers()
-  run = async_runner.run
-  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  profile = segmented_profile
   sent = []
-  block_ids = []
-  with TestSession() as db:
-    provider, profile = _profile(db)
-    db.connection().execute(
-      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
-      {"id": profile},
-    )
-    owner = BlockModel(resolver="core.text.v1", content=BETA)
-    part = BlockModel(resolver="core.text.v1", content=ALPHA)
-    db.add_all((owner, part))
-    db.flush()
-    assert owner.id and part.id
-    block_ids.extend([owner.id, part.id])
-    db.add(
-      RelationModel(from_=owner.id, to_=part.id, content="core.representation.original")
-    )
-    db.commit()
+  with TestSession.begin() as db:
+    owner, part = seed_block_ids([BETA, ALPHA], db)
+    seed_relation(owner, part, "core.representation.original", db)
 
   async def embed(_cls, model, inputs, dimensions, *, purpose="document", records=None):
     sent.append((purpose, inputs))
@@ -769,173 +533,179 @@ def test_automatic_index_and_grouped_representation(
 
   monkeypatch.setattr(AIManager, "embed", classmethod(embed))
 
-  async def scenario():
-    await DeploymentConfigService.replace(
-      SEMANTIC_RETRIEVAL_CONFIG_KEY,
-      SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-      {"default_profile": profile},
-    )
-    await JobManager.sync_job_types()
-    await LexicalRetrievalManager.maintain(materialize_missing=False)
-    cold = await retrieve_features(
+  await LexicalRetrievalManager.maintain(materialize_missing=False)
+  cold = await retrieve_features(
+    FeatureQuery(query=ALPHA, features=("lexical", "semantic"))
+  )
+  assert cold.items and cold.errors and cold.errors[0].feature == "semantic"
+  assert "no searchable passages" in cold.errors[0].message
+  assert not sent
+  options = EmbeddingMaintenanceOptions()
+  assert await schedule_automatic_semantic_maintenance(options)
+  async with asyncio.timeout(15):
+    while True:
+      async with segment_uow() as repo:
+        if profile not in await repo.pending():
+          # Claims also leave the pending set. Check committed readiness.
+          with TestSession() as db:
+            if (
+              db.connection()
+              .execute(
+                sqlalchemy.text("""
+              SELECT count(*) FROM inkcre_internal.semantic_index_targets
+              WHERE profile=:profile AND block=ANY(:ids) AND indexed_at IS NOT NULL
+            """),
+                {"profile": profile, "ids": [owner, part]},
+              )
+              .scalar()
+              == 2
+            ):
+              break
+      await asyncio.sleep(0.1)
+  assert sent and all(purpose == "document" for purpose, _ in sent)
+  with query_execution():
+    result = await retrieve_features(
       FeatureQuery(query=ALPHA, features=("lexical", "semantic"))
     )
-    assert cold.items and cold.errors and cold.errors[0].feature == "semantic"
-    assert "no searchable passages" in cold.errors[0].message
-    assert not sent
-    options = EmbeddingMaintenanceOptions()
-    assert await schedule_automatic_semantic_maintenance(options)
-    async with asyncio.timeout(15):
-      while True:
-        async with segment_uow() as repo:
-          if profile not in await repo.pending():
-            # Claims also leave the pending set. Check committed readiness.
-            with TestSession() as db:
-              if (
-                db.connection()
-                .execute(
-                  sqlalchemy.text("""
-                SELECT count(*) FROM inkcre_internal.semantic_index_targets
-                WHERE profile=:profile AND block=ANY(:ids) AND indexed_at IS NOT NULL
-              """),
-                  {"profile": profile, "ids": block_ids},
-                )
-                .scalar()
-                == 2
-              ):
-                break
-        await asyncio.sleep(0.1)
-    assert sent and all(purpose == "document" for purpose, _ in sent)
-    with query_execution():
-      result = await retrieve_features(
-        FeatureQuery(query=ALPHA, features=("lexical", "semantic"))
-      )
-      assert not result.errors
-      assert result.items[0].entity == f"block:{owner.id}"
-      assert f"block:{part.id}" not in [item.entity for item in result.items]
-      first = await SemanticRetrievalManager.retrieve(
-        ALPHA, options=VectorRetrievalOptions(limit=1)
-      )
-      assert first.next_cursor
-      await SemanticRetrievalManager.relation_similarity_reader(ALPHA, None)
-      assert sum(purpose == "query" for purpose, _ in sent) == 1
-    with pytest.raises(InvalidCursor):
-      await SemanticRetrievalManager.retrieve(
-        ALPHA,
-        options=VectorRetrievalOptions(limit=1),
-        cursor=f"{profile + 1}/" + first.next_cursor.split("/", 1)[1],
-      )
-    assert sum(purpose == "query" for purpose, _ in sent) == 1
-    await retrieve_features(FeatureQuery(query=ALPHA, features=("lexical",)))
-    assert sum(purpose == "query" for purpose, _ in sent) == 1
-    limited = await retrieve_features(
-      FeatureQuery(query="no more budget", features=("lexical", "semantic"))
+    assert not result.errors
+    assert result.items[0].entity == f"block:{owner}"
+    assert f"block:{part}" not in [item.entity for item in result.items]
+    first = await SemanticRetrievalManager.retrieve(
+      ALPHA, options=VectorRetrievalOptions(limit=1)
     )
-    assert limited.errors and limited.errors[0].message == "AI budget unavailable"
+    assert first.next_cursor
+    await SemanticRetrievalManager.relation_similarity_reader(ALPHA, None)
+    assert sum(purpose == "query" for purpose, _ in sent) == 1
+  with pytest.raises(InvalidCursor):
+    await SemanticRetrievalManager.retrieve(
+      ALPHA,
+      options=VectorRetrievalOptions(limit=1),
+      cursor=f"{profile + 1}/" + first.next_cursor.split("/", 1)[1],
+    )
+  assert sum(purpose == "query" for purpose, _ in sent) == 1
+  await retrieve_features(FeatureQuery(query=ALPHA, features=("lexical",)))
+  assert sum(purpose == "query" for purpose, _ in sent) == 1
+  limited = await retrieve_features(
+    FeatureQuery(query="no more budget", features=("lexical", "semantic"))
+  )
+  assert limited.errors and limited.errors[0].message == "AI budget unavailable"
 
-  try:
-    run(scenario())
-  finally:
-    run(_cleanup(provider, profile, tuple(block_ids), previous))
+
+async def test_automatic_turns_obey_profile_withdrawal(
+  segmented_profile, embedding_profile, seed_record, job_execution, monkeypatch
+):
+  from unittest.mock import AsyncMock
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.business.semantic_retrieval.job import (
+    SEMANTIC_MAINTAIN_JOB_TYPE as kind,
+    schedule_automatic_semantic_maintenance as schedule,
+  )
+
+  register_core_resolvers()
+  first = segmented_profile
+  second = seed_record(
+    EmbeddingProfileModel(ai_model=embedding_profile.ai_model, dimensions=3, segmented=True)
+  ).id
+  with TestSession.begin() as db:
+    seed_block_ids([ALPHA, BETA, DISTRACTOR], db)
+  await LexicalRetrievalManager.maintain()
+  embed = AsyncMock(return_value=(_vector(ALPHA),))
+  monkeypatch.setattr(AIManager, "embed", embed)
+  # Delay only the wake-up. The real worker claims each persisted request below.
+  monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  options = EmbeddingMaintenanceOptions(max_embeddings=1)
+
+  async def schedule_next(profile):
+    assert await schedule(options)
+    jobs, _ = await JobManager.list_jobs(type_=kind, limit=1)
+    assert jobs[0].parameters["profile"] == profile
+    assert jobs[0].id is not None
+    return jobs[0].id
+
+  for expected in (first, second):
+    assert await JobManager.run(await schedule_next(expected))
+  queued = await schedule_next(first)
+  assert await schedule_next(first) == queued
+  with TestSession.begin() as db:
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=false WHERE id=:p"),
+      {"p": first},
+    )
+  assert await JobManager.run(queued)
+  skipped = await JobManager.get(queued)
+  assert skipped and skipped.state["skipped"] == "no_longer_due"
+  assert embed.await_count == 2
+  # An explicit Job still has the original whole-Block maintenance contract.
+  manual = await JobManager.create(
+    kind, {"profile": first, "options": options.model_dump()}
+  )
+  assert manual.id is not None and await JobManager.run(manual.id)
+  assert embed.await_count == 3
+  assert await JobManager.run(await schedule_next(second))
+  assert embed.await_count == 4
 
 
-def test_expired_claim_cannot_replace_a_new_attempt(async_runner):
+async def test_expired_claim_cannot_replace_a_new_attempt(segmented_profile):
   from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
 
-  run = async_runner.run
-  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  profile = segmented_profile
+  identity = seed_block_id(ALPHA)
+
+  async with segment_uow() as repo:
+    first = await repo.claim(profile, 100)
+    old = next(t for t in first if t.block == identity)
+  async with segment_uow() as repo:
+    assert all(t.block != identity for t in await repo.claim(profile, 100))
   with TestSession() as db:
-    provider, profile = _profile(db)
-    item = BlockModel(resolver="core.text.v1", content=ALPHA)
-    db.add(item)
-    db.flush()
-    assert item.id
-    identity = item.id
     db.connection().execute(
-      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
-      {"id": profile},
+      sqlalchemy.text("""
+        UPDATE inkcre_internal.semantic_index_targets SET due_at=now()-interval '1 second'
+        WHERE id=:id
+      """),
+      {"id": old.id},
     )
     db.commit()
-
-  async def scenario():
-    async with segment_uow() as repo:
-      first = await repo.claim(profile, 100)
-      old = next(t for t in first if t.block == identity)
-    async with segment_uow() as repo:
-      assert all(t.block != identity for t in await repo.claim(profile, 100))
-    with TestSession() as db:
-      db.connection().execute(
-        sqlalchemy.text("""
-          UPDATE inkcre_internal.semantic_index_targets SET due_at=now()-interval '1 second'
-          WHERE id=:id
-        """),
-        {"id": old.id},
-      )
-      db.commit()
-    async with segment_uow() as repo:
-      new = next(t for t in await repo.claim(profile, 100) if t.block == identity)
-      assert new.attempt != old.attempt
-      assert not await repo.finish(old, [], None)
-      assert await repo.finish(new, [], "rate_limited", 60)
-      assert profile not in await repo.pending()
-
-  try:
-    run(scenario())
-  finally:
-    run(_cleanup(provider, profile, (identity,), previous))
+  async with segment_uow() as repo:
+    new = next(t for t in await repo.claim(profile, 100) if t.block == identity)
+    assert new.attempt != old.attempt
+    assert not await repo.finish(old, [], None)
+    assert await repo.finish(new, [], "rate_limited", 60)
+    assert profile not in await repo.pending()
 
 
-def test_semantic_writeback_skips_a_concurrent_lexical_change(async_runner):
+async def test_semantic_writeback_skips_a_concurrent_lexical_change(segmented_profile):
   import asyncio
 
   from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
 
-  run = async_runner.run
-  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
-  with TestSession() as db:
-    provider, profile = _profile(db)
-    items = [BlockModel(resolver="core.text.v1", content=text) for text in (ALPHA, "beta")]
-    db.add_all(items)
-    db.flush()
-    ids = tuple(item.id for item in items if item.id is not None)
-    db.connection().execute(
-      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=true WHERE id=:id"),
-      {"id": profile},
+  profile = segmented_profile
+  ids = seed_block_ids((ALPHA, "beta"))
+  async with segment_uow() as repo:
+    claimed = await repo.claim(profile, 100)
+    stable, changing = sorted((t for t in claimed if t.block in ids), key=lambda t: t.id)
+  with TestSession() as writer:
+    # The lexical trigger invalidates this lease while holding the target row.
+    writer.connection().execute(
+      sqlalchemy.text("""
+        INSERT INTO inkcre.block_lexical_records
+          (block, label, text, projected_block_updated_at, search_vector)
+        SELECT id, 'updated', 'new', updated_at, to_tsvector('simple', 'new')
+        FROM inkcre.blocks WHERE id=:id
+      """),
+      {"id": changing.block},
     )
-    db.commit()
-
-  async def scenario():
     async with segment_uow() as repo:
-      claimed = await repo.claim(profile, 100)
-      stable, changing = sorted((t for t in claimed if t.block in ids), key=lambda t: t.id)
-    with TestSession() as writer:
-      # The lexical trigger invalidates this lease while holding the target row.
-      writer.connection().execute(
-        sqlalchemy.text("""
-          INSERT INTO inkcre.block_lexical_records
-            (block, label, text, projected_block_updated_at, search_vector)
-          SELECT id, 'updated', 'new', updated_at, to_tsvector('simple', 'new')
-          FROM inkcre.blocks WHERE id=:id
-        """),
-        {"id": changing.block},
-      )
-      async with segment_uow() as repo:
-        assert await repo.finish(stable, [], None)
-        # Waiting here would let a writer touching the same pair in reverse
-        # order deadlock the entire batch.
-        async with asyncio.timeout(5):
-          assert not await repo.finish(changing, [], None)
-      writer.commit()
-    async with segment_uow() as repo:
-      fresh = await repo.claim(profile, 100)
-      assert all(t.id != stable.id for t in fresh)
-      replacement = next(t for t in fresh if t.id == changing.id)
-      assert replacement.attempt != changing.attempt
-      assert replacement.label == "updated"
-      assert not await repo.finish(changing, [], None)
-      assert await repo.finish(replacement, [], None)
-
-  try:
-    run(scenario())
-  finally:
-    run(_cleanup(provider, profile, ids, previous))
+      assert await repo.finish(stable, [], None)
+      # Waiting here would let a writer touching the same pair in reverse
+      # order deadlock the entire batch.
+      async with asyncio.timeout(5):
+        assert not await repo.finish(changing, [], None)
+    writer.commit()
+  async with segment_uow() as repo:
+    fresh = await repo.claim(profile, 100)
+    assert all(t.id != stable.id for t in fresh)
+    replacement = next(t for t in fresh if t.id == changing.id)
+    assert replacement.attempt != changing.attempt
+    assert replacement.label == "updated"
+    assert not await repo.finish(changing, [], None)
+    assert await repo.finish(replacement, [], None)

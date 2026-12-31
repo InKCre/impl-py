@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 type EntityType = Literal["block", "relation"]
+ProjectionOutcome = Literal["unavailable", "failed"]
 type StepStatus = Literal["found", "not_found", "limit_reached", "failed"]
 
 

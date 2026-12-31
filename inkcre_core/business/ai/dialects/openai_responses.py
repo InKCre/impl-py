@@ -1,8 +1,6 @@
-import json
 import typing
 from collections.abc import Callable, Sequence
 
-import pydantic
 from openai import AsyncOpenAI, omit
 from openai.types.responses import (
   Response,
@@ -16,7 +14,6 @@ from openai.types.shared_params import Reasoning
 
 from inkcre_core.schemas.ai import (
   AssistantMessage,
-  AudioContentPart,
   FunctionTool,
   ImageContentPart,
   Message,
@@ -24,7 +21,6 @@ from inkcre_core.schemas.ai import (
   OCRResult,
   ToolCall,
   ToolChoice,
-  TranscriptionResult,
   UserContentPart,
 )
 from inkcre_core.schemas.ai.chat import AssistantContinuation
@@ -37,10 +33,12 @@ from ..contracts import (
   AIOutputContractError,
 )
 from ..main import AIManager
-from ..telemetry import record_response_usage
 from .openai_compatible import (
   OpenAICompatibleConfig,
-  OpenAICompatibleDialect,
+  _OpenAIClient,
+  tool_arguments,
+  tool_output,
+  openai_request,
   parse_tool_call,
 )
 
@@ -61,11 +59,10 @@ OpenAIResponsesClientFactory: typing.TypeAlias = Callable[
 ]
 
 
-@AIManager.register_dialect(
-  _DIALECT,
-  config_model=OpenAIResponsesConfig,
-)
-class OpenAIResponsesDialect(AIDialectAdapter):
+@AIManager.register_dialect(_DIALECT)
+class OpenAIResponsesDialect(
+  _OpenAIClient[OpenAIResponsesConfig], AIDialectAdapter[OpenAIResponsesConfig]
+):
   """Translate canonical chat and replay provider items for stateless reasoning."""
 
   supported_features = {
@@ -78,16 +75,9 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     "ocr": frozenset({"image"}),
   }
 
-  def __init__(self, client_factory: OpenAIResponsesClientFactory | None = None) -> None:
-    self._client_factory = client_factory or self._create_client
-
-  @staticmethod
-  def _create_client(config: OpenAIResponsesConfig) -> AsyncOpenAI:
-    return AsyncOpenAI(api_key=config.api_key.get_secret_value(), base_url=config.base_url)
-
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
@@ -101,7 +91,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     if part.type == "image":
       return {
         "type": "input_image",
-        "image_url": OpenAICompatibleDialect._url_or_inline_data(part),
+        "image_url": _OpenAIClient._url_or_inline_data(part),
         "detail": "auto",
       }
     raise AIInputUnavailableError(f"OpenAI Responses cannot convey {part.type!r} input")
@@ -128,7 +118,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
             "type": "function_call",
             "call_id": call.id,
             "name": call.tool,
-            "arguments": json.dumps(call.arguments, separators=(",", ":"), sort_keys=True),
+            "arguments": tool_arguments(call),
           }
           for call in message.tool_calls
         )
@@ -137,24 +127,13 @@ class OpenAIResponsesDialect(AIDialectAdapter):
           {
             "type": "function_call_output",
             "call_id": result.tool_call_id,
-            "output": json.dumps(
-              {"content": result.content, "is_error": result.is_error},
-              separators=(",", ":"),
-              sort_keys=True,
-            ),
+            "output": tool_output(result),
           }
           for result in message.results
         )
       else:
         typing.assert_never(message)
     return items
-
-  def supports_tool_choice(self, tool_choice: ToolChoice) -> bool:
-    return isinstance(tool_choice, NamedToolChoice) or tool_choice in {
-      "none",
-      "auto",
-      "required",
-    }
 
   @staticmethod
   def _tool_choice(tool_choice: ToolChoice) -> ResponsesToolChoice:
@@ -211,7 +190,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -222,27 +201,9 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     )
     return self._assistant_message(response)
 
-  async def transcribe(
-    self,
-    config: pydantic.BaseModel,
-    native_model_id: str,
-    audio: AudioContentPart,
-    *,
-    language: str | None = None,
-    prompt: str | None = None,
-  ) -> TranscriptionResult:
-    client = self._client_factory(typing.cast(OpenAIResponsesConfig, config))
-    return await OpenAICompatibleDialect.transcribe_audio(
-      client,
-      native_model_id,
-      audio,
-      language=language,
-      prompt=prompt,
-    )
-
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,
@@ -251,8 +212,8 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     response = await self._respond(
       config,
       native_model_id,
-      OpenAICompatibleDialect._ocr_messages(image, prompt),
-      operation_name="ocr",
+      self._ocr_messages(image, prompt),
+      capability="ocr",
     )
     if response.status != "completed":
       raise AIOutputContractError(f"OpenAI Responses did not complete: {response.status!r}")
@@ -260,15 +221,14 @@ class OpenAIResponsesDialect(AIDialectAdapter):
 
   async def _respond(  # noqa: PLR0913
     self,
-    config: pydantic.BaseModel,
+    config: OpenAIResponsesConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
     tools: Sequence[FunctionTool] = (),
     tool_choice: ToolChoice | None = None,
-    operation_name: typing.Literal["chat", "ocr"] = "chat",
+    capability: typing.Literal["chat", "ocr"] = "chat",
   ) -> Response:
-    config = typing.cast(OpenAIResponsesConfig, config)
     items = self._input_items(messages)
     tool_params: list[ToolParam] = [
       {
@@ -289,9 +249,7 @@ class OpenAIResponsesDialect(AIDialectAdapter):
     )
 
     client = self._client_factory(config)
-    usage = None
-    finish_reasons: tuple[str, ...] = ()
-    try:
+    async with openai_request(client, capability) as observation:
       response = await client.responses.create(
         model=native_model_id,
         input=items,
@@ -302,9 +260,6 @@ class OpenAIResponsesDialect(AIDialectAdapter):
         include=["reasoning.encrypted_content"],
         stream=False,
       )
-      usage = response.usage
-      finish_reasons = (self._finish_reason(response),)
+      observation.usage = response.usage
+      observation.finish_reasons = (self._finish_reason(response),)
       return response
-    finally:
-      record_response_usage(operation_name, usage, finish_reasons)
-      await client.close()

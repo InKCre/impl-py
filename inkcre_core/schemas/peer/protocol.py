@@ -5,6 +5,12 @@ from urllib.parse import urlsplit
 import pydantic
 
 from inkcre_core.schemas.ai import JSONValue
+from .main import (
+  CapabilityID,
+  PeerCapabilityAdvertisement,
+  PeerInboundInterface,
+  is_peer_http_url,
+)
 
 
 PEER_HTTP_PROTOCOL = "core.peer.protocol.http.v1"
@@ -14,7 +20,7 @@ PEER_NOT_EXECUTED = "not-executed"
 _HTTP_TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
-def _normalized_multimap(value: typing.Any) -> dict[str, tuple[str, ...]]:
+def _normalized_multimap(value: object) -> dict[str, tuple[str, ...]]:
   if value is None:
     return {}
   if not isinstance(value, dict):
@@ -34,40 +40,29 @@ def _normalized_multimap(value: typing.Any) -> dict[str, tuple[str, ...]]:
   return normalized
 
 
-class PeerProtocolRequest(pydantic.BaseModel):
+_Multimap = typing.Annotated[
+  dict[str, tuple[str, ...]], pydantic.BeforeValidator(_normalized_multimap)
+]
+
+
+class PeerProtocolRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """One protocol payload; query, headers, and JSON body may coexist."""
 
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  query: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
-  headers: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
+  query: _Multimap = pydantic.Field(default_factory=dict)
+  headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
 
-  @pydantic.field_validator("query", "headers", mode="before")
-  @classmethod
-  def normalized_maps(cls, value: typing.Any) -> dict[str, tuple[str, ...]]:
-    return _normalized_multimap(value)
 
-
-class PeerProtocolResponse(pydantic.BaseModel):
+class PeerProtocolResponse(pydantic.BaseModel, extra="forbid", frozen=True):
   """One executed HTTP response projected back into the normalized protocol."""
 
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
   status: int = pydantic.Field(ge=100, le=599)
-  headers: dict[str, tuple[str, ...]] = pydantic.Field(default_factory=dict)
+  headers: _Multimap = pydantic.Field(default_factory=dict)
   body: JSONValue = None
 
-  @pydantic.field_validator("headers", mode="before")
-  @classmethod
-  def normalized_headers(cls, value: typing.Any) -> dict[str, tuple[str, ...]]:
-    return _normalized_multimap(value)
 
-
-class PeerHTTPInboundParameters(pydantic.BaseModel):
+class PeerHTTPInboundParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Static parameters published by one HTTP business inbound."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   method: str
   url: str
@@ -83,15 +78,16 @@ class PeerHTTPInboundParameters(pydantic.BaseModel):
   @pydantic.field_validator("url")
   @classmethod
   def valid_absolute_url(cls, value: str) -> str:
-    parts = urlsplit(value)
-    if (
-      parts.scheme not in {"http", "https"}
-      or not parts.netloc
-      or parts.username is not None
-      or parts.password is not None
-      or parts.fragment
-    ):
+    if not is_peer_http_url(urlsplit(value)):
       raise ValueError(
         "Peer HTTP inbound URL must be absolute HTTP(S) without credentials or fragment"
       )
     return value
+
+  def advertise(self, capability: CapabilityID) -> PeerCapabilityAdvertisement:
+    return PeerCapabilityAdvertisement(
+      id=capability,
+      inbound=PeerInboundInterface(
+        protocol=PEER_HTTP_PROTOCOL, parameters=self.model_dump(mode="json")
+      ),
+    )

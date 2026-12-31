@@ -10,40 +10,55 @@ from typing import Any, cast
 
 import httpx
 import jwt
+from jsonpointer import JsonPointer, JsonPointerException
+from pydantic import BaseModel, FiniteFloat, TypeAdapter
 
 from .connection import Connection
 from .errors import CommandError
+
+_number = TypeAdapter(FiniteFloat).validate_python
+
+
+def _json(data: bytes) -> Any:
+    return json.loads(data, parse_constant=_number, parse_float=_number)
+
+
+class _Manifest(BaseModel):
+    value: object
+    parts: dict[str, str]
 
 
 def decode(response: httpx.Response) -> Any:
     if response.status_code == 204:
         return None
     content_type = response.headers.get("content-type", "")
-    if content_type.split(";", 1)[0].strip().lower() == "multipart/related":
-        message = BytesParser(policy=policy.default).parsebytes(
-            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode() + response.content
-        )
-        parts = list(message.iter_parts())
-        root = json.loads(cast(bytes, parts[0].get_payload(decode=True)))
-        binaries = {
-            str(part["Content-ID"]).strip("<>"): cast(bytes, part.get_payload(decode=True))
-            for part in parts[1:]
-        }
-        value: Any = root["value"]
-        for pointer, content_id in root["parts"].items():
-            binary = binaries[content_id.removeprefix("cid:")]
-            if pointer == "":
-                value = binary
-                continue
-            keys = [key.replace("~1", "/").replace("~0", "~") for key in pointer[1:].split("/")]
-            parent: Any = value
-            for key in keys[:-1]:
-                parent = parent[int(key)] if isinstance(parent, list) else parent[key]
-            parent[int(keys[-1]) if isinstance(parent, list) else keys[-1]] = binary
-        return value
-    if content_type.split(";", 1)[0].strip().lower() == "application/octet-stream":
+    media = content_type.partition(";")[0].strip().lower()
+    if media == "application/octet-stream":
         return response.content
-    return response.json()
+    if media != "multipart/related":
+        return _json(response.content)
+
+    message = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode() + response.content
+    )
+    root, *parts = message.iter_parts()
+    manifest = _Manifest.model_validate(_json(cast(bytes, root.get_payload(decode=True))))
+    binaries: dict[str, bytes] = {}
+    for part in parts:
+        (header,) = part.get_all("Content-ID", [])
+        cid = str(header).strip("<>")
+        payload = part.get_payload(decode=True)
+        if not cid or cid in binaries or not isinstance(payload, bytes):
+            raise ValueError("invalid attachment")
+        binaries[cid] = payload
+
+    value = manifest.value
+    for pointer, ref in manifest.parts.items():
+        target = JsonPointer(pointer)
+        if target.resolve(value) is not None:
+            raise ValueError("expected an empty attachment slot")
+        value = target.set(value, binaries[ref.removeprefix("cid:")], inplace=bool(pointer))
+    return value
 
 
 def retry_after(value: str | None) -> float | None:
@@ -85,6 +100,7 @@ class _CoreREST[ClientT: (httpx.Client, httpx.AsyncClient)]:
         authenticated: bool = True,
         timeout: float | None = None,
     ) -> httpx.Request:
+        url = self.base_url + path
         headers = {}
         if authenticated:
             issued = int(time.time()) - 5
@@ -100,25 +116,35 @@ class _CoreREST[ClientT: (httpx.Client, httpx.AsyncClient)]:
                 algorithm="HS256",
             )
             headers["Authorization"] = f"Bearer {token}"
-        kwargs: dict[str, Any] = {"headers": headers}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        if params:
-            kwargs["params"] = {key: value for key, value in params.items() if value is not None}
-        if body is not None:
-            kwargs["json"] = body
-        if content is not None:
-            kwargs["content"] = content
-        return self.client.build_request(method, self.base_url + path, **kwargs)
+        try:
+            return self.client.build_request(
+                method,
+                url,
+                headers=headers,
+                params={k: v for k, v in params.items() if v is not None} if params else None,
+                json=body,
+                content=content,
+                timeout=self.client.timeout if timeout is None else timeout,
+            )
+        except ValueError as error:
+            raise CommandError(
+                "无法编码 HTTP 请求，请检查数值范围和文本编码", exit_code=2
+            ) from error
 
     @staticmethod
     def read_response(response: httpx.Response) -> Any:
         if response.is_error:
             try:
-                payload = response.json()
+                payload = _json(response.content)
                 detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
-            except ValueError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 detail = response.text
+            except (ValueError, RecursionError):
+                detail = "Core 返回了无效的错误详情"
+            if response.status_code == 422 and isinstance(detail, list):
+                for issue in detail:
+                    if isinstance(issue, dict):
+                        issue.pop("input", None)
             raise CommandError(
                 detail,
                 status=response.status_code,
@@ -126,9 +152,20 @@ class _CoreREST[ClientT: (httpx.Client, httpx.AsyncClient)]:
             )
         try:
             return decode(response)
-        except (ValueError, KeyError, IndexError, TypeError) as error:
+        except (
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            RecursionError,
+            JsonPointerException,
+        ) as error:
+            # A pointer error can quote the full document, including unrelated secrets.
+            reason = (
+                str(error) if isinstance(error, json.JSONDecodeError) else "请检查 JSON 或附件索引"
+            )
             raise CommandError(
-                f"无法解码 Core 响应: {error}", status=response.status_code
+                f"无法解码 Core 响应: {reason}", status=response.status_code
             ) from error
 
 

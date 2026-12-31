@@ -1,28 +1,25 @@
 from __future__ import annotations
 
 import datetime
-import typing
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import croniter  # pyrefly: ignore[untyped-import]
 import pydantic
 
-from inkcre_core.business.deployment_config import (
-  DeploymentConfigManager,
-  DeploymentConfigService,
-)
+from inkcre_core.business.deployment_config import DeploymentConfig
 from inkcre_core.business.job import JobManager
-from inkcre_core.persistence.cron.uow import cron_uow
+from inkcre_core.persistence.cron.uow import CronUnitOfWork, cron_uow
 from inkcre_core.schemas.cron import CronForm, CronID, CronModel, CronUpdateForm
 from inkcre_core.schemas.job import JobModel, JobStatus
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.schemas.patch import MISSING
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.libs.obsrv.telemetry import operation, emit_event
 from inkcre_core.validation import input_path
 
 
 CRON_CONFIG_KEY = "core.cron"
 CRON_CONFIG_SCHEMA_ID = "core.cron.config.v1"
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 class CronNotFoundError(LookupError):
@@ -33,9 +30,7 @@ class InvalidCronScheduleError(ValueError):
   """A submitted schedule is not a five-field UNIX Cron expression."""
 
 
-class CronDeploymentConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class CronDeploymentConfig(pydantic.BaseModel, extra="forbid"):
   timezone: str = "UTC"
 
   @pydantic.field_validator("timezone")
@@ -48,13 +43,49 @@ class CronDeploymentConfig(pydantic.BaseModel):
     return value
 
 
-DeploymentConfigManager.register_schema(
-  CRON_CONFIG_SCHEMA_ID, CronDeploymentConfig, keys=(CRON_CONFIG_KEY,)
-)
+_CONFIG = DeploymentConfig(CRON_CONFIG_KEY, CRON_CONFIG_SCHEMA_ID, CronDeploymentConfig)
 
 
 class InvalidCronTemplateError(ValueError):
   """A failed template must leave its complete transaction before discovery continues."""
+
+
+def _check_schedule(schedule: str) -> None:
+  if len(schedule.split()) != 5 or not croniter.croniter.is_valid(schedule):
+    raise InvalidCronScheduleError(
+      "Cron schedule must be a valid five-field UNIX expression"
+    )
+
+
+async def _require_cron(
+  uow: CronUnitOfWork, cron_id: CronID, *, lock: bool = False
+) -> CronModel:
+  cron = await uow.crons.get(cron_id, lock=lock)
+  if cron is None:
+    raise CronNotFoundError(f"Cron {cron_id} does not exist")
+  return cron
+
+
+async def _save_template(
+  uow: CronUnitOfWork, cron: CronModel, form: CronForm | CronUpdateForm
+) -> CronModel:
+  changes = form.model_dump()
+  if form.schedule is not MISSING or form.enabled is True:
+    _check_schedule(cron.schedule if form.schedule is MISSING else form.schedule)
+  changes_job = form.job_type is not MISSING or form.job_parameters is not MISSING
+  if changes_job or form.enabled is True:
+    with input_path("job_parameters"):
+      parameters = await JobManager.normalize_parameters(
+        cron.job_type if form.job_type is MISSING else form.job_type,
+        cron.job_parameters if form.job_parameters is MISSING else form.job_parameters,
+        uow,
+      )
+    if form.job_parameters is not MISSING:
+      changes["job_parameters"] = parameters
+  for field, value in changes.items():
+    setattr(cron, field, value)
+  await uow.crons.save(cron)
+  return cron
 
 
 class CronManager:
@@ -62,14 +93,8 @@ class CronManager:
 
   @classmethod
   async def _timezone(cls) -> ZoneInfo:
-    config = await DeploymentConfigService.get(CRON_CONFIG_KEY)
-    if config is None:
-      return ZoneInfo("UTC")
-    return ZoneInfo(typing.cast(CronDeploymentConfig, config).timezone)
-
-  @classmethod
-  def _matches(cls, schedule: str, now: datetime.datetime) -> bool:
-    return croniter.croniter.match(schedule, now)
+    config = await _CONFIG.get() or CronDeploymentConfig()
+    return ZoneInfo(config.timezone)
 
   @classmethod
   async def check_and_plan(cls) -> float | None:
@@ -83,7 +108,7 @@ class CronManager:
     matching = False
     for rule in rules:
       try:
-        if cls._matches(rule, local):
+        if croniter.croniter.match(rule, local):
           matching = True
         following = croniter.croniter(rule, local).get_next(datetime.datetime)
         seconds = (
@@ -107,30 +132,23 @@ class CronManager:
     timezone = await cls._timezone()
     created = 0
     for cron_id in cron_ids:
-      if cron_id is None:
-        continue
       try:
-        created += await cls._materialize(cron_id, timezone)
+        with operation("cron.materialize", attributes={"inkcre.cron.id": cron_id}):
+          created += await cls._materialize_occurrence(cron_id, timezone)
       except InvalidCronTemplateError:
         LOGGER.exception("Cron Job template is invalid", extra={"cron_id": cron_id})
     return created
 
-  @classmethod
-  async def _materialize(cls, cron_id: CronID, timezone: ZoneInfo) -> int:
-    with operation("cron.materialize", attributes={"inkcre.cron.id": cron_id}):
-      return await cls._materialize_occurrence(cron_id, timezone)
-
-  @classmethod
-  async def _materialize_occurrence(cls, cron_id: CronID, timezone: ZoneInfo) -> int:
+  @staticmethod
+  async def _materialize_occurrence(cron_id: CronID, timezone: ZoneInfo) -> int:
     async with cron_uow() as uow:
       cron = await uow.crons.get(cron_id, lock=True, skip_locked=True)
       if cron is None or not cron.enabled:
         return 0
-      database_now = await uow.crons.database_now()
-      occurrence = database_now.astimezone(datetime.UTC).replace(second=0, microsecond=0)
-      local_minute = database_now.astimezone(timezone).replace(second=0, microsecond=0)
+      now = await uow.crons.database_now()
+      occurrence = now.astimezone(datetime.UTC).replace(second=0, microsecond=0)
       try:
-        matches = cls._matches(cron.schedule, local_minute)
+        matches = croniter.croniter.match(cron.schedule, occurrence.astimezone(timezone))
       except (ValueError, KeyError):
         LOGGER.exception("Invalid persisted Cron schedule", extra={"cron_id": cron.id})
         return 0
@@ -159,9 +177,7 @@ class CronManager:
   async def run_now(cls, cron_id: CronID) -> JobModel:
     """Create a Job from one Cron template without changing Cron progress."""
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
+      cron = await _require_cron(uow, cron_id)
       job = await JobManager.create_in_uow(
         cron.job_type,
         cron.job_parameters,
@@ -174,40 +190,15 @@ class CronManager:
   @classmethod
   async def create(cls, form: CronForm) -> CronModel:
     """Validate and create one Cron template."""
-    if len(form.schedule.split()) != 5 or not croniter.croniter.is_valid(form.schedule):
-      raise InvalidCronScheduleError(
-        "Cron schedule must be a valid five-field UNIX expression"
-      )
     async with cron_uow() as uow:
-      cron = CronModel(**form.model_dump())
-      with input_path("job_parameters"):
-        cron.job_parameters = await JobManager.normalize_parameters(
-          form.job_type, form.job_parameters, uow
-        )
-      await uow.crons.save(cron)
-      return cron
+      return await _save_template(uow, CronModel(), form)
 
   @classmethod
   async def update(cls, cron_id: CronID, form: CronForm) -> CronModel:
     """Validate and replace the editable fields of one Cron template."""
-    if len(form.schedule.split()) != 5 or not croniter.croniter.is_valid(form.schedule):
-      raise InvalidCronScheduleError(
-        "Cron schedule must be a valid five-field UNIX expression"
-      )
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
-      cron.schedule = form.schedule
-      cron.enabled = form.enabled
-      cron.job_type = form.job_type
-      with input_path("job_parameters"):
-        cron.job_parameters = await JobManager.normalize_parameters(
-          form.job_type, form.job_parameters, uow
-        )
-      cron.job_timeout_seconds = form.job_timeout_seconds
-      await uow.crons.save(cron)
-      return cron
+      cron = await _require_cron(uow, cron_id, lock=True)
+      return await _save_template(uow, cron, form)
 
   @classmethod
   async def get(cls, cron_id: CronID) -> CronModel | None:
@@ -224,31 +215,8 @@ class CronManager:
   @classmethod
   async def patch(cls, cron_id: CronID, form: CronUpdateForm) -> CronModel:
     async with cron_uow() as uow:
-      cron = await uow.crons.get(cron_id, lock=True)
-      if cron is None:
-        raise CronNotFoundError(f"Cron {cron_id} does not exist")
-      changes = form.model_dump(exclude_unset=True)
-      candidate = CronForm.model_validate(
-        {
-          **{field: getattr(cron, field) for field in CronForm.model_fields},
-          **changes,
-        }
-      )
-      if len(candidate.schedule.split()) != 5 or not croniter.croniter.is_valid(
-        candidate.schedule
-      ):
-        raise InvalidCronScheduleError(
-          "Cron schedule must be a valid five-field UNIX expression"
-        )
-      with input_path("job_parameters"):
-        parameters = await JobManager.normalize_parameters(
-          candidate.job_type, candidate.job_parameters, uow
-        )
-      for field in changes:
-        setattr(cron, field, getattr(candidate, field))
-      cron.job_parameters = parameters
-      await uow.crons.save(cron)
-      return cron
+      cron = await _require_cron(uow, cron_id, lock=True)
+      return await _save_template(uow, cron, form)
 
   @classmethod
   async def delete(cls, cron_id: CronID) -> bool:

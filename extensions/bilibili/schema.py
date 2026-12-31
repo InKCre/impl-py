@@ -6,7 +6,6 @@ from pydantic import (
   AnyUrl,
   AwareDatetime,
   BaseModel,
-  ConfigDict,
   Field,
   StrictBool,
   StrictInt,
@@ -26,9 +25,7 @@ PositiveInt = Annotated[StrictInt, Field(ge=1)]
 UTCInstant = Annotated[AwareDatetime, Field(strict=False)]
 
 
-class Record(BaseModel):
-  model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-
+class Record(BaseModel, extra="forbid", frozen=True, strict=True):
   @model_validator(mode="before")
   @classmethod
   def sparse_not_null(cls, value: object) -> object:

@@ -1,18 +1,20 @@
 from functools import cache
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 
 from inkcre_core.schemas.retrieval import FeatureError, RetrievalItem
 
 RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v4"
 
 
-class RetrievalProgramRequest(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+MAX_SCRIPT_BYTES = 32 * 1024
+ProgramSource = Annotated[str, Field(min_length=1, max_length=MAX_SCRIPT_BYTES)]
 
-  script: str = Field(min_length=1, max_length=32768)
+
+class RetrievalProgramRequest(BaseModel, extra="forbid"):
+  script: ProgramSource
   session: UUID | None = Field(
     default=None,
     description="Continue the latest state of this session. Its ID remains unchanged.",

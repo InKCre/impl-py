@@ -1,7 +1,6 @@
 from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
 from fractions import Fraction
 
 from inkcre_core.schemas.info_base.aggregation import (
@@ -12,7 +11,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 )
 
 from .catalog import is_counterparty_account, list_accounts, list_parties, load_book
-from .domain import exact, fail, is_transfer, period_for, signed
+from .domain import LedgerQuery, VoucherQuery, exact, fail, is_transfer, period_for, signed
 from .graph import Data, Graph, batches, edge, resolver, view
 from .migration import (
   OpeningTrial,
@@ -299,65 +298,42 @@ async def headers(  # noqa: PLR0913
   state: str | None = "posted",
   ranges: Collection[DateRange] | None = None,
 ) -> list[Data]:
-  rows = await graph.uow.blocks.get_incoming_blocks(
-    book,
-    edge("book"),
-    resolvers=(resolver("transaction"),),
-    json_ranges=("date", ranges) if ranges is not None else None,
-  )
-  result = []
-  for row in rows:
-    doc = view(row)
-    if (
-      (state is None or doc["state"] == state)
-      and (start is None or doc["date"] >= start)
-      and (end is None or doc["date"] <= end)
-    ):
-      result.append(doc)
+  result = [
+    {"id": identity, **doc}
+    for identity, _, doc in await graph.records(book, "transaction", dates=ranges)
+    if (state is None or doc["state"] == state)
+    and (start is None or doc["date"] >= start)
+    and (end is None or doc["date"] <= end)
+  ]
   return sorted(
     result, key=lambda doc: (doc["date"], doc["series"], doc["number"] or 0, doc["id"])
   )
 
 
-def date_strings(start: date | None, end: date | None) -> tuple[str | None, str | None]:
-  if start is not None and end is not None and end < start:
-    fail("end", "end date must not precede the start date")
-  return (
-    start.isoformat() if start is not None else None,
-    end.isoformat() if end is not None else None,
-  )
-
-
-async def search_vouchers(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
-  *,
-  start: str | None,
-  end: str | None,
-  state: str | None,
-  offset: int,
-  limit: int,
-) -> Data:
+async def search_vouchers(graph: Graph, query: VoucherQuery) -> Data:
+  start, end = query.window()
   rows, total = await graph.uow.blocks.incoming_json_page(
-    book,
+    query.book,
     edge("book"),
     resolver("transaction"),
-    filters=(("state", "eq", state), ("date", "gte", start), ("date", "lte", end)),
+    filters=(("state", "eq", query.state), ("date", "gte", start), ("date", "lte", end)),
     order_by=(("date", "text"), ("series", "text"), ("number", "number")),
-    offset=offset,
-    limit=limit,
+    offset=query.offset,
+    limit=query.limit,
   )
   docs = [view(row) for row in rows]
   if not docs:
     return {"rows": [], "total": total}
   ids = [doc["id"] for doc in docs]
-  nodes = await graph.nodes(ids)
-  postings = await graph.postings(ids, nodes=nodes)
+  currencies, evidence, related = await graph.targets(
+    ids, "currency", "evidence", "posting"
+  )
+  postings = await graph.postings({tx: related.get(tx, []) for tx in ids})
   for doc in docs:
-    node = nodes[doc["id"]]
-    lines = postings[doc["id"]]
-    doc["currency_id"] = node.targets("currency")[0]
-    doc["evidence_count"] = len(node.targets("evidence"))
+    tx = doc["id"]
+    lines = postings[tx]
+    doc["currency_id"] = currencies[tx][0]
+    doc["evidence_count"] = len(evidence.get(tx, ()))
     doc["party_ids"] = sorted(
       {party for line in lines if (party := line["dimensions"].get("party"))}
     )
@@ -456,7 +432,17 @@ async def select_drafts(graph: Graph, book: int, end: str | None) -> DraftSelect
     fields=fields,
   )
   selection = DraftSelection([], [])
-  async for doc, lines, evidence in entries(graph, pending, evidence=True):
+  # Each transfer proposes the cumulative posted balance at its own cutoff.
+  # Combining two proposals in a trial would count the earlier months twice.
+  ordinary = []
+  for item in pending:
+    if is_transfer(item):
+      selection.excluded.append(
+        {"id": item["id"], "date": item["date"], "reason": "unposted_transfer"}
+      )
+    else:
+      ordinary.append(item)
+  async for doc, lines, evidence in entries(graph, ordinary, evidence=True):
     if not lines or any(
       line.get("base_value") is None or line.get("quantity") is None for line in lines
     ):
@@ -489,7 +475,7 @@ def draft_balances(
         line["side"],
         Fraction(line[amount]),
         opening=start is not None and doc["date"] < start,
-        transfer=amount != "base_value" or is_transfer(doc),
+        transfer=amount != "base_value",
       )
   return result
 
@@ -499,36 +485,26 @@ async def entries(
 ):
   for batch in batches(docs):
     ids = [doc["id"] for doc in batch]
-    nodes = await graph.nodes(ids)
-    postings = await graph.postings(ids, dimensions=dimensions, nodes=nodes)
+    links, files = await graph.targets(ids, "posting", "evidence")
+    postings = await graph.postings(
+      {tx: links.get(tx, []) for tx in ids}, dimensions=dimensions
+    )
     for doc in batch:
-      identity = doc["id"]
-      files = sorted(nodes[identity].targets("evidence")) if evidence else []
-      yield doc, postings[identity], files
+      tx = doc["id"]
+      yield doc, postings[tx], sorted(files.get(tx, ())) if evidence else []
 
 
-async def detail(  # noqa: PLR0913
-  graph: Graph,
-  book: int,
-  start: str | None,
-  end: str | None,
-  *,
-  account: int | None,
-  cash_only: bool,
-  offset: int,
-  limit: int,
-) -> Data:
+async def detail(graph: Graph, query: LedgerQuery, *, cash_only: bool = False) -> Data:
+  start, end = query.window()
+  account, book = query.account, query.book
   docs = await headers(graph, book, start=start, end=end)
   accounts = await list_accounts(graph, book)
-  if account is not None and account not in {item["id"] for item in accounts}:
-    fail("account_id", "not found in this book", 404)
-  selected = (
-    {account}
-    if account is not None
-    else {item["id"] for item in accounts if item["cash"]}
-    if cash_only
-    else {item["id"] for item in accounts}
-  )
+  if account is not None:
+    if not any(item["id"] == account for item in accounts):
+      fail("account_id", "not found in this book", 404)
+    selected = {account}
+  else:
+    selected = {item["id"] for item in accounts if not cash_only or item["cash"]}
   items = []
   matched = 0
   opening = await balances(graph, book, start, end) if start is not None else {}
@@ -542,9 +518,9 @@ async def detail(  # noqa: PLR0913
       if identity not in selected:
         continue
       running[identity] += signed(line)
-      if matched >= offset:
-        if len(items) == limit:
-          return {"rows": items, "next_offset": offset + limit}
+      if matched >= query.offset:
+        if len(items) == query.limit:
+          return {"rows": items, "next_offset": matched}
         items.append(
           {
             "transaction": doc,

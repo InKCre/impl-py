@@ -3,7 +3,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, JsonValue, ValidationError
 
 from .errors import CommandError
 
@@ -16,8 +16,11 @@ class Connection(BaseModel):
 
 
 class Connections(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     default: str | None = None
-    connections: dict[str, Connection] = Field(default_factory=dict)
+    # A damaged or newer entry must remain replaceable without rewriting its siblings.
+    connections: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 def file_path(override: Path | None) -> Path:
@@ -47,9 +50,8 @@ def save(path: Path, data: Connections) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def select(data: Connections, name: str | None) -> tuple[str, Connection]:
-    selected = name or os.environ.get("INKCRE_CLI_CONNECTION") or data.default
-    if selected not in data.connections:
+def require_name(data: Connections, selected: str | None) -> str:
+    if selected is None or selected not in data.connections:
         raise CommandError(
             {
                 "connection": selected,
@@ -58,4 +60,16 @@ def select(data: Connections, name: str | None) -> tuple[str, Connection]:
             },
             exit_code=2,
         )
-    return selected, data.connections[selected]
+    return selected
+
+
+def select(data: Connections, name: str | None) -> tuple[str, Connection]:
+    selected = require_name(data, name or os.environ.get("INKCRE_CLI_CONNECTION") or data.default)
+    return selected, Connection.model_validate(data.connections[selected])
+
+
+def address(value: JsonValue) -> str | None:
+    try:
+        return str(Connection.model_validate(value).base_url)
+    except ValidationError:
+        return None

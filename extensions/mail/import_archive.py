@@ -9,11 +9,11 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import json
 from pathlib import Path
-import typing
 
 from app.business.source import SourceManager
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
+from app.schemas.info_base import row_id
 from app.schemas.info_base.block import BlockForm
 from app.schemas.source import SourceModel
 
@@ -27,7 +27,7 @@ from .archive import (
 )
 from .archive_original import ArchiveOriginalError, ensure_archive_original
 from .archive_source import ArchiveSource, MailArchiveConfig
-from .reconcile import MailGraphReconciler, _persisted_id
+from .reconcile import MailGraphReconciler
 from .resolver import resolve_mime_content
 from .schema import CanonicalMailbox
 
@@ -88,13 +88,9 @@ async def apply_archive_message(
         child = await uow.graph.blocks.create(
           BlockForm(storage=storage.storage_id, resolver=resolver_id, content=pointer)
         )
-        await uow.graph.relations.create(
-          _persisted_id(metadata), _persisted_id(child), "content"
-        )
+        await uow.graph.relations.create(row_id(metadata), row_id(child), "content")
     original = await ensure_archive_original(uow, writes, source, email, parsed)
-    return ArchiveApplyResult(
-      _persisted_id(email), parts is not None, _persisted_id(original)
-    )
+    return ArchiveApplyResult(row_id(email), parts is not None, row_id(original))
 
 
 def _safe_error(stage: str, error: Exception) -> str:
@@ -173,25 +169,6 @@ async def import_archive(
   return 1 if counts["error"] else 0
 
 
-async def _main(args: argparse.Namespace) -> int:
-  options = dict(
-    format_=typing.cast(ArchiveFormat, args.format),
-    archive=args.archive,
-    mailbox=args.mailbox,
-    apply=args.apply,
-  )
-  if not args.apply:
-    return await import_archive(args.path, **options)
-
-  from app.core import CORE
-
-  try:
-    with CORE.bind():
-      return await import_archive(args.path, **options)
-  finally:
-    await CORE.engine.dispose()
-
-
 def main() -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("path", type=Path)
@@ -210,7 +187,19 @@ def main() -> int:
   args.mailbox = args.mailbox.strip()
   if not args.archive or not args.mailbox:
     parser.error("--archive and --mailbox must be nonempty")
-  return asyncio.run(_main(args))
+  command = import_archive(
+    args.path,
+    format_=args.format,
+    archive=args.archive,
+    mailbox=args.mailbox,
+    apply=args.apply,
+  )
+  if not args.apply:
+    return asyncio.run(command)
+
+  from app.core import run_command
+
+  return run_command(command)
 
 
 if __name__ == "__main__":

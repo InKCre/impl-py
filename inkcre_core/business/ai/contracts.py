@@ -21,7 +21,7 @@ from inkcre_core.schemas.info_base.main import Vector
 
 @dataclass(frozen=True)
 class AIExecutionRequirement:
-  """Static capability shape used for peer-local execution eligibility."""
+  """Capabilities needed by an operation, independent of the selected model."""
 
   capability: AICapabilityType
   input_modalities: frozenset[str]
@@ -107,7 +107,7 @@ class MediaEmbeddingRequest:
   tariff: TokenTariff
 
 
-class AIDialectAdapter:
+class AIDialectAdapter[Config: pydantic.BaseModel]:
   """Graph-blind provider config/client construction and wire translation."""
 
   supported_features: dict[AICapabilityType, frozenset[str]] = {}
@@ -119,7 +119,7 @@ class AIDialectAdapter:
 
   def prepare_media_embedding(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     model: str,
     text: str | None,
     image: bytes | None,
@@ -129,7 +129,7 @@ class AIDialectAdapter:
 
   def prepare_embedding(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     model: str,
     inputs: tuple[str, ...],
     dimensions: int,
@@ -142,7 +142,7 @@ class AIDialectAdapter:
 
   async def embed(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     inputs: Sequence[str],
     dimensions: int,
@@ -151,7 +151,7 @@ class AIDialectAdapter:
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -161,7 +161,7 @@ class AIDialectAdapter:
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     audio: AudioContentPart,
     *,
@@ -172,7 +172,7 @@ class AIDialectAdapter:
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: Config,
     native_model_id: str,
     image: ImageContentPart,
     *,

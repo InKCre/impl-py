@@ -5,7 +5,6 @@ from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
 
 from mcp.server.mcpserver.exceptions import (
   ResourceNotFoundError,
@@ -17,7 +16,7 @@ from pydantic import ValidationError
 
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
 from inkcre_core.libs.obsrv.database_traffic import observe_database_bytes
-from inkcre_core.libs.obsrv.telemetry import Operation, operation
+from inkcre_core.libs.obsrv.telemetry import Operation, operation, record_safely
 
 from .contracts import QueryArguments
 
@@ -139,9 +138,14 @@ def _query_method(arguments: dict) -> str:
   return "text"
 
 
-def _code(error: Any) -> str:
+def _code(error: object) -> str:
   value = error.get("code", error.get("kind")) if isinstance(error, dict) else None
   return value if isinstance(value, str) and value in _CODES else "other"
+
+
+def _feature_failure(error: dict) -> tuple[str, str]:
+  feature = error.get("feature")
+  return (feature if feature in ("lexical", "semantic") else "retrieval", _code(error))
 
 
 class ToolSummary:
@@ -177,13 +181,7 @@ class ToolSummary:
         if isinstance(entry, dict) and isinstance(entry.get("feature_error"), dict)
       ]
       if errors:
-        stage = errors[0].get("feature")
-        _failure(
-          self.attrs,
-          stage if stage in ("lexical", "semantic") else "retrieval",
-          _code(errors[0]),
-          len(errors),
-        )
+        _failure(self.attrs, *_feature_failure(errors[0]), len(errors))
         observation.outcome = "partial"
       return
 
@@ -200,12 +198,12 @@ class ToolSummary:
       if not self.failures:
         self.attrs["inkcre.mcp.error_count"] = 0
       else:
-        (stage, code), _ = self.failures.most_common(1)[0]
-        _failure(self.attrs, stage, code, self.failures.total())
-        if len(self.failures) > 1:
+        failures = self.failures.most_common(12)
+        primary, _ = failures[0]
+        _failure(self.attrs, *primary, self.failures.total())
+        if len(failures) > 1:
           self.attrs["inkcre.mcp.failures"] = ",".join(
-            f"{stage}.{code}={count}"
-            for (stage, code), count in self.failures.most_common(12)
+            f"{stage}.{code}={count}" for (stage, code), count in failures
           )
         observation.outcome = "partial" if has_success else "error"
     if self.name in ("query", "lexical_index_status"):
@@ -256,30 +254,18 @@ class ToolSummary:
       return self._query_results(payload, errors)
 
     has_success = False
+    resolver = self.name == "invoke_resolver_methods"
     for row in rows:
-      if (
-        self.name == "invoke_resolver_methods"
-        and isinstance(row, dict)
-        and row.get("method") == SOURCE_SEARCH_METHOD
-      ):
-        source = row.get("result")
-        self._source_counts(source if isinstance(source, dict) else {})
+      stage = "resolver" if resolver else "item"
+      if resolver and isinstance(row, dict) and row.get("method") == SOURCE_SEARCH_METHOD:
+        self._source_counts(row.get("result"))
         stage = "source"
-      else:
-        stage = "resolver" if self.name == "invoke_resolver_methods" else "item"
-      if isinstance(row, dict) and "error" in row:
-        self.failures[stage, _code(row["error"])] += 1
-      else:
-        has_success = True
-    for error in errors:
-      self.failures["item", _code(error.get("error"))] += 1
+      has_success |= self._record_row(row, stage)
+    self.failures.update(("item", _code(error.get("error"))) for error in errors)
     return has_success
 
   def _query_results(self, payload: dict, errors: list) -> bool:
-    for error in errors:
-      feature = error.get("feature")
-      stage = feature if feature in ("lexical", "semantic") else "retrieval"
-      self.failures[stage, _code(error)] += 1
+    self.failures.update(map(_feature_failure, errors))
     # A completed branch with zero hits is still a success.
     features = self.arguments.get("features")
     has_success = self.arguments.get("include_info_base", True) and (
@@ -289,13 +275,18 @@ class ToolSummary:
       self.failures["coverage", "unavailable"] += 1
     for source in payload.get("source_results", []):
       self._source_counts(source)
-      if "error" in source:
-        self.failures["source", _code(source["error"])] += 1
-      else:
-        has_success = True
+      has_success |= self._record_row(source, "source")
     return has_success
 
-  def _source_counts(self, source: dict) -> None:
+  def _record_row(self, row: object, stage: str) -> bool:
+    if isinstance(row, dict) and "error" in row:
+      self.failures[stage, _code(row["error"])] += 1
+      return False
+    return True
+
+  def _source_counts(self, source: object) -> None:
+    if not isinstance(source, dict):
+      source = {}
     hits = source.get("hits")
     for key, count in (
       ("source_count", 1),
@@ -334,7 +325,7 @@ def observe(name: str, attrs: Attributes) -> Generator[Operation, None, None]:
         and isinstance(exc.__cause__, ValidationError)
       ):
         _failure(attrs, "validation", "invalid_arguments")
-        validation_reason(exc.__cause__)
+        record_safely(validation_reason, exc.__cause__)
       else:
         stage = "resource" if name == "mcp.resource" else "execution"
         cause = exc.__cause__ or exc

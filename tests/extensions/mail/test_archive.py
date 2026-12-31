@@ -94,7 +94,7 @@ def test_parse_archive_message():
   assert not parsed.warnings
 
 
-def test_archive_formats_and_diagnostics(tmp_path, async_runner, capsys):
+async def test_archive_formats_and_diagnostics(tmp_path, capsys):
   raw = _message("one")
   eml = tmp_path / "message.eml"
   eml.write_bytes(raw)
@@ -111,10 +111,8 @@ def test_archive_formats_and_diagnostics(tmp_path, async_runner, capsys):
   assert len(records) == 2
   assert records[1].flags == ("\\Answered", "\\Seen")
   assert (
-    async_runner.run(
-      import_archive(
-        folder, format_="auto", archive="demo", mailbox="Imported", apply=False
-      )
+    await import_archive(
+      folder, format_="auto", archive="demo", mailbox="Imported", apply=False
     )
     == 1
   )
@@ -147,7 +145,7 @@ def test_archive_formats_and_diagnostics(tmp_path, async_runner, capsys):
   )
 
 
-def test_maildir_refuses_symbolic_link_folders_and_files(tmp_path, async_runner, capsys):
+async def test_maildir_refuses_symbolic_link_folders_and_files(tmp_path, capsys):
   raw = _message("outside")
   outside = tmp_path / "outside"
   outside.mkdir()
@@ -161,10 +159,8 @@ def test_maildir_refuses_symbolic_link_folders_and_files(tmp_path, async_runner,
   (folder / "new" / "allowed").write_bytes(raw)
 
   assert (
-    async_runner.run(
-      import_archive(
-        folder, format_="maildir", archive="demo", mailbox="Inbox", apply=False
-      )
+    await import_archive(
+      folder, format_="maildir", archive="demo", mailbox="Inbox", apply=False
     )
     == 1
   )
@@ -178,8 +174,8 @@ def test_maildir_refuses_symbolic_link_folders_and_files(tmp_path, async_runner,
   assert not any(record.get("location") == "cur/unrelated.eml" for record in records)
 
 
-def test_preview_error_diagnostics_omit_private_message(
-  monkeypatch, tmp_path, async_runner, capsys
+async def test_preview_error_diagnostics_omit_private_message(
+  monkeypatch, tmp_path, capsys
 ):
   path = tmp_path / "message.eml"
   path.write_bytes(_message("demo"))
@@ -189,9 +185,7 @@ def test_preview_error_diagnostics_omit_private_message(
 
   monkeypatch.setattr(archive_import, "parse_archive_message", parse_failure)
   assert (
-    async_runner.run(
-      import_archive(path, format_="eml", archive="demo", mailbox="Inbox", apply=False)
-    )
+    await import_archive(path, format_="eml", archive="demo", mailbox="Inbox", apply=False)
     == 1
   )
   output = capsys.readouterr().out
@@ -215,106 +209,102 @@ def test_malformed_mime_is_reported():
 
 
 @pytest.mark.database
-def test_archive_graph_and_repeat_import(async_runner):
+async def test_archive_graph_and_repeat_import():
   identifier = uuid4().hex
   raw = _message(identifier)
   parsed = parse_archive_message(ArchiveInput("message.eml", raw, flags=("\\Seen",)))
 
-  async def round_trip():
-    await register_archive_source()
-    result = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
-    assert result.created
-    email_id = result.email_id
-    replay = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
-    assert (
-      not replay.created
-      and replay.email_id == email_id
-      and replay.original_id == result.original_id
+  await register_archive_source()
+  result = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
+  assert result.created
+  email_id = result.email_id
+  replay = await apply_archive_message(parsed, archive=identifier, mailbox="Inbox")
+  assert (
+    not replay.created
+    and replay.email_id == email_id
+    and replay.original_id == result.original_id
+  )
+  async with source_uow() as uow:
+    sources, _ = await uow.sources.list_sources(limit=None, cursor=None)
+    source = next(
+      item
+      for item in sources
+      if item.type == ARCHIVE_SOURCE_TYPE and item.config.get("name") == identifier
     )
-    async with source_uow() as uow:
-      sources, _ = await uow.sources.list_sources(limit=None, cursor=None)
-      source = next(
-        item
-        for item in sources
-        if item.type == ARCHIVE_SOURCE_TYPE and item.config.get("name") == identifier
-      )
-      assert source.state == {}
-      assert source.block is not None
-      managed = await uow.graph.relations.get_outgoing_blocks((source.block,), "manages")
-      assert len(managed) == 1
-      box = managed[0][1]
-      assert box.resolver == MAILBOX_RESOLVER
-      assert box.id
-      occurrences = await uow.graph.relations.get(box.id, include_in=False)
-      assert len(occurrences) == 1
-      assert json.loads(occurrences[0].content) == {
-        "type": "contains",
-        "archive_sha256": parsed.fact.archive_sha256,
-        "flags": [{"name": "\\Seen", "description": "The message has been read."}],
-      }
-      root = await uow.graph.blocks.get(email_id)
-      assert root is not None and root.resolver == EMAIL_RESOLVER
-      solved = cast(
-        SolvedEmail, await EmailResolver(root).get_solved_content(materialize_missing=False)
-      )
-      assert len(solved.bodies) == 2 and len(solved.mime_parts) == 2
-      assert len(solved.mailboxes) == 1 and len(solved.parents) == 1
-      content = []
-      for part in solved.mime_parts:
-        assert part.block.resolver == MIME_PART_RESOLVER
-        materialized = await MailMimePartResolver(part.block).get_solved_content()
-        assert materialized.content is not None
-        child = materialized.content.block
-        storage = await StorageManager.get_storage_async(child.storage)
-        content.append(await storage.get_raw_content(child.content))
-      assert set(content) == {_image(), b"attachment\x00\xff"}
-      assert await EmailResolver(root).get_text(context="lexical") == "邮件归档"
-      reading_text = await EmailResolver(root).get_text()
-      assert "Plain body" in reading_text or "HTML body" in reading_text
-      assert "Mime-Version:" not in reading_text and "Content-Type:" not in reading_text
-      file = await resolve_file(uow.graph, email_id)
-      assert file.id == result.original_id and file.resolver == "core.file.v1"
-      assert file.file_metadata is not None
-      assert file.file_metadata.media_type == "message/rfc822"
-      assert await read_file(uow.graph, file) == raw
-      components = await uow.graph.relations.get(email_id, include_in=False)
-      assert len(components) == 9
-
-    # Moving the exact bytes to another archive mailbox reuses the Email and its
-    # attachments, while the membership flags belong to each mailbox.
-    moved = parse_archive_message(ArchiveInput("current:2,F", raw, flags=("\\Flagged",)))
-    moved_result = await apply_archive_message(moved, archive=identifier, mailbox="Saved")
-    assert not moved_result.created and moved_result.email_id == email_id
-    assert moved_result.original_id == result.original_id
-    async with source_uow() as uow:
-      memberships = await uow.graph.relations.get(email_id, include_out=False)
-      flags = {
-        json.loads(edge.content)["flags"][0]["name"]
-        for edge in memberships
-        if '"type":"contains"' in edge.content
-      }
-      assert flags == {"\\Seen", "\\Flagged"}
-
-    # Distinct bytes with the same Message-ID are not silently merged.
-    other = parse_archive_message(
-      ArchiveInput("other.eml", raw.replace(b"Plain body", b"Other body"))
+    assert source.state == {}
+    assert source.block is not None
+    managed = await uow.graph.relations.get_outgoing_blocks((source.block,), "manages")
+    assert len(managed) == 1
+    box = managed[0][1]
+    assert box.resolver == MAILBOX_RESOLVER
+    assert box.id
+    occurrences = await uow.graph.relations.get(box.id, include_in=False)
+    assert len(occurrences) == 1
+    assert json.loads(occurrences[0].content) == {
+      "type": "contains",
+      "archive_sha256": parsed.fact.archive_sha256,
+      "flags": [{"name": "\\Seen", "description": "The message has been read."}],
+    }
+    root = await uow.graph.blocks.get(email_id)
+    assert root is not None and root.resolver == EMAIL_RESOLVER
+    solved = cast(
+      SolvedEmail, await EmailResolver(root).get_solved_content(materialize_missing=False)
     )
-    other_result = await apply_archive_message(other, archive=identifier, mailbox="Inbox")
-    assert other_result.created and other_result.email_id != email_id
-    assert other_result.original_id != result.original_id
+    assert len(solved.bodies) == 2 and len(solved.mime_parts) == 2
+    assert len(solved.mailboxes) == 1 and len(solved.parents) == 1
+    content = []
+    for part in solved.mime_parts:
+      assert part.block.resolver == MIME_PART_RESOLVER
+      materialized = await MailMimePartResolver(part.block).get_solved_content()
+      assert materialized.content is not None
+      child = materialized.content.block
+      content.append(await child.get_hydrated_content())
+    assert set(content) == {_image(), b"attachment\x00\xff"}
+    assert await EmailResolver(root).get_text(context="lexical") == "邮件归档"
+    reading_text = await EmailResolver(root).get_text()
+    assert "Plain body" in reading_text or "HTML body" in reading_text
+    assert "Mime-Version:" not in reading_text and "Content-Type:" not in reading_text
+    file = await resolve_file(uow.graph, email_id)
+    assert file.id == result.original_id and file.resolver == "core.file.v1"
+    assert file.file_metadata is not None
+    assert file.file_metadata.media_type == "message/rfc822"
+    assert await read_file(uow.graph, file) == raw
+    components = await uow.graph.relations.get(email_id, include_in=False)
+    assert len(components) == 9
 
-    separate_archive = await apply_archive_message(
-      parsed, archive=uuid4().hex, mailbox="Inbox"
-    )
-    assert separate_archive.created and separate_archive.email_id != email_id
-    assert separate_archive.original_id == result.original_id
+  # Moving the exact bytes to another archive mailbox reuses the Email and its
+  # attachments, while the membership flags belong to each mailbox.
+  moved = parse_archive_message(ArchiveInput("current:2,F", raw, flags=("\\Flagged",)))
+  moved_result = await apply_archive_message(moved, archive=identifier, mailbox="Saved")
+  assert not moved_result.created and moved_result.email_id == email_id
+  assert moved_result.original_id == result.original_id
+  async with source_uow() as uow:
+    memberships = await uow.graph.relations.get(email_id, include_out=False)
+    flags = {
+      json.loads(edge.content)["flags"][0]["name"]
+      for edge in memberships
+      if '"type":"contains"' in edge.content
+    }
+    assert flags == {"\\Seen", "\\Flagged"}
 
-  async_runner.run(round_trip())
+  # Distinct bytes with the same Message-ID are not silently merged.
+  other = parse_archive_message(
+    ArchiveInput("other.eml", raw.replace(b"Plain body", b"Other body"))
+  )
+  other_result = await apply_archive_message(other, archive=identifier, mailbox="Inbox")
+  assert other_result.created and other_result.email_id != email_id
+  assert other_result.original_id != result.original_id
+
+  separate_archive = await apply_archive_message(
+    parsed, archive=uuid4().hex, mailbox="Inbox"
+  )
+  assert separate_archive.created and separate_archive.email_id != email_id
+  assert separate_archive.original_id == result.original_id
 
 
 @pytest.mark.database
-def test_archive_apply_keeps_successes_and_rolls_back_failed_message(
-  async_runner, monkeypatch, tmp_path, capsys
+async def test_archive_apply_keeps_successes_and_rolls_back_failed_message(
+  monkeypatch, tmp_path, capsys
 ):
   archive_name = uuid4().hex
   good = uuid4().hex
@@ -336,46 +326,43 @@ def test_archive_apply_keeps_successes_and_rolls_back_failed_message(
 
   monkeypatch.setattr(archive_import, "resolve_writable_storage_async", fail_second_write)
 
-  async def journey():
+  assert (
+    await import_archive(
+      folder, format_="maildir", archive=archive_name, mailbox="Imported", apply=True
+    )
+    == 1
+  )
+  output = capsys.readouterr().out
+  assert "PRIVATE-DATABASE-CREDENTIAL" not in output
+  records = [json.loads(line) for line in output.splitlines()]
+  assert records[0]["stage"] == "persist"
+  assert records[0]["error"] == "Cannot save email (OSError)"
+  assert records[-1]["counts"] == {"error": 1, "imported": 1}
+  async with source_uow() as uow:
+    assert not await uow.graph.blocks.find_json_field(
+      EMAIL_RESOLVER, "message_id", f"{failed}@example.org"
+    )
     assert (
-      await import_archive(
-        folder, format_="maildir", archive=archive_name, mailbox="Imported", apply=True
+      len(
+        await uow.graph.blocks.find_json_field(
+          EMAIL_RESOLVER, "message_id", f"{good}@example.org"
+        )
       )
       == 1
     )
-    output = capsys.readouterr().out
-    assert "PRIVATE-DATABASE-CREDENTIAL" not in output
-    records = [json.loads(line) for line in output.splitlines()]
-    assert records[0]["stage"] == "persist"
-    assert records[0]["error"] == "Cannot save email (OSError)"
-    assert records[-1]["counts"] == {"error": 1, "imported": 1}
-    async with source_uow() as uow:
-      assert not await uow.graph.blocks.find_json_field(
-        EMAIL_RESOLVER, "message_id", f"{failed}@example.org"
-      )
-      assert (
-        len(
-          await uow.graph.blocks.find_json_field(
-            EMAIL_RESOLVER, "message_id", f"{good}@example.org"
-          )
-        )
-        == 1
-      )
-    assert (
-      await import_archive(
-        folder, format_="maildir", archive=archive_name, mailbox="Imported", apply=True
-      )
-      == 0
+  assert (
+    await import_archive(
+      folder, format_="maildir", archive=archive_name, mailbox="Imported", apply=True
     )
-    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert records[-1]["counts"] == {"imported": 1, "existing": 1}
-
-  async_runner.run(journey())
+    == 0
+  )
+  records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+  assert records[-1]["counts"] == {"imported": 1, "existing": 1}
 
 
 @pytest.mark.database
-def test_export_maildir_exact_bytes_and_refuses_ineligible_selection(
-  async_runner, tmp_path, capsys
+async def test_export_maildir_exact_bytes_and_refuses_ineligible_selection(
+  tmp_path, capsys
 ):
   identifier = uuid4().hex
   raw = _message(identifier)
@@ -386,95 +373,89 @@ def test_export_maildir_exact_bytes_and_refuses_ineligible_selection(
   incomplete = tmp_path / "incomplete"
   nonarchive = tmp_path / "nonarchive"
 
-  async def journey():
-    await register_archive_source()
-    imported = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
-    assert (await read_archive_original(imported.email_id)).raw == raw
-    async with source_uow() as uow:
-      # This is a real IMAP graph occurrence, without archive provenance.
-      anchor = await uow.graph.blocks.create(
-        BlockForm(resolver="core.text.v1", content="IMAP fixture")
-      )
-      reconciler = MailGraphReconciler(uow, anchor)
-      box = await reconciler.ensure_mailbox(
-        MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
-      )
-      live = await reconciler.reconcile_message(
-        box, MessageFact(uid=1, uid_validity=1, root=CanonicalEmail(subject="Live"))
-      )
-      assert live.id is not None
-      live_id = live.id
+  await register_archive_source()
+  imported = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+  assert (await read_archive_original(imported.email_id)).raw == raw
+  async with source_uow() as uow:
+    # This is a real IMAP graph occurrence, without archive provenance.
+    anchor = await uow.graph.blocks.create(
+      BlockForm(resolver="core.text.v1", content="IMAP fixture")
+    )
+    reconciler = MailGraphReconciler(uow, anchor)
+    box = await reconciler.ensure_mailbox(
+      MailboxFact(mailbox=CanonicalMailbox(name="INBOX"), uid_validity=1)
+    )
+    live = await reconciler.reconcile_message(
+      box, MessageFact(uid=1, uid_validity=1, root=CanonicalEmail(subject="Live"))
+    )
+    assert live.id is not None
+    live_id = live.id
 
-    assert await export_archive(nonarchive, [imported.email_id, live_id]) == 1
-    assert not nonarchive.exists()
-    error = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert error["block"] == live_id and "no offline archive" in error["error"]
+  assert await export_archive(nonarchive, [imported.email_id, live_id]) == 1
+  assert not nonarchive.exists()
+  error = json.loads(capsys.readouterr().out.splitlines()[-1])
+  assert error["block"] == live_id and "no offline archive" in error["error"]
 
-    assert await export_archive(output, [imported.email_id, imported.email_id]) == 0
-    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert records[-1]["exported"] == 1
-    exported = list(read_archive(output, "maildir"))
-    assert len(exported) == 1 and exported[0].raw == raw
-    assert exported[0].flags == ("\\Flagged", "\\Seen")
-    assert set(child.name for child in output.iterdir()) == {"cur", "new", "tmp"}
-    assert (output / exported[0].location).stat().st_mode & 0o777 == 0o600
+  assert await export_archive(output, [imported.email_id, imported.email_id]) == 0
+  records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+  assert records[-1]["exported"] == 1
+  exported = list(read_archive(output, "maildir"))
+  assert len(exported) == 1 and exported[0].raw == raw
+  assert exported[0].flags == ("\\Flagged", "\\Seen")
+  assert set(child.name for child in output.iterdir()) == {"cur", "new", "tmp"}
+  assert (output / exported[0].location).stat().st_mode & 0o777 == 0o600
 
-    # An existing Maildir must not be replaced or merged.
-    assert await export_archive(output, [imported.email_id]) == 1
-    assert list(read_archive(output, "maildir"))[0].raw == raw
-    capsys.readouterr()
+  # An existing Maildir must not be replaced or merged.
+  assert await export_archive(output, [imported.email_id]) == 1
+  assert list(read_archive(output, "maildir"))[0].raw == raw
+  capsys.readouterr()
 
-    # Alter stored bytes and prove the exporter fails even if metadata exists.
-    async with source_uow() as uow:
-      original = await uow.graph.blocks.get(imported.original_id)
-      assert original is not None and original.storage is not None
-      storage = StorageManager.from_record(await uow.graph.storage.get(original.storage))
-      assert isinstance(storage, WritableStorage)
-      await storage.update_content(original.storage_pointer, b"tampered", uow.graph.storage)
-    assert await export_archive(incomplete, [imported.email_id]) == 1
-    error = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert "do not match the archive digest" in error["error"]
-    assert not incomplete.exists()
-
-  async_runner.run(journey())
+  # Alter stored bytes and prove the exporter fails even if metadata exists.
+  async with source_uow() as uow:
+    original = await uow.graph.blocks.get(imported.original_id)
+    assert original is not None and original.storage is not None
+    storage = StorageManager.from_record(await uow.graph.storage.get(original.storage))
+    assert isinstance(storage, WritableStorage)
+    await storage.update_content(original.storage_pointer, b"tampered", uow.graph.storage)
+  assert await export_archive(incomplete, [imported.email_id]) == 1
+  error = json.loads(capsys.readouterr().out.splitlines()[-1])
+  assert "do not match the archive digest" in error["error"]
+  assert not incomplete.exists()
 
 
 @pytest.mark.database
-def test_export_refuses_legacy_archive_without_original_and_replay_recovers(
-  async_runner, tmp_path, capsys
+async def test_export_refuses_legacy_archive_without_original_and_replay_recovers(
+  tmp_path, capsys
 ):
   identifier = uuid4().hex
   raw = f"Subject: Legacy\nMessage-ID: <{identifier}@example.org>\n\nLegacy body\n".encode()
   parsed = parse_archive_message(ArchiveInput("legacy.eml", raw))
   output = tmp_path / "legacy"
 
-  async def journey():
-    await register_archive_source()
-    source = await SourceManager.create(
-      ARCHIVE_SOURCE_TYPE, config={"name": identifier}, nickname=identifier
-    )
-    # Simulate a successful import from the earlier archive implementation.
-    async with source_uow() as uow:
-      reconciler = await MailGraphReconciler.for_source(uow, source)
-      box = await reconciler.ensure_mailbox_anchor(CanonicalMailbox(name="Archive"))
-      email, _ = await reconciler.reconcile_archive_message(box, parsed.fact)
-      assert email.id is not None
-      email_id = email.id
-    assert await export_archive(output, [email_id]) == 1
-    error = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert "no saved original EML" in error["error"]
-    assert not output.exists()
+  await register_archive_source()
+  source = await SourceManager.create(
+    ARCHIVE_SOURCE_TYPE, config={"name": identifier}, nickname=identifier
+  )
+  # Simulate a successful import from the earlier archive implementation.
+  async with source_uow() as uow:
+    reconciler = await MailGraphReconciler.for_source(uow, source)
+    box = await reconciler.ensure_mailbox_anchor(CanonicalMailbox(name="Archive"))
+    email, _ = await reconciler.reconcile_archive_message(box, parsed.fact)
+    assert email.id is not None
+    email_id = email.id
+  assert await export_archive(output, [email_id]) == 1
+  error = json.loads(capsys.readouterr().out.splitlines()[-1])
+  assert "no saved original EML" in error["error"]
+  assert not output.exists()
 
-    recovered = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
-    assert not recovered.created and recovered.email_id == email_id
-    assert await export_archive(output, [email_id]) == 0
-    assert next(read_archive(output, "maildir")).raw == raw
-
-  async_runner.run(journey())
+  recovered = await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+  assert not recovered.created and recovered.email_id == email_id
+  assert await export_archive(output, [email_id]) == 0
+  assert next(read_archive(output, "maildir")).raw == raw
 
 
 @pytest.mark.database
-def test_original_write_failure_rolls_back_archive_message(async_runner, monkeypatch):
+async def test_original_write_failure_rolls_back_archive_message(monkeypatch):
   identifier = uuid4().hex
   parsed = parse_archive_message(ArchiveInput("message.eml", _message(identifier)))
 
@@ -485,16 +466,13 @@ def test_original_write_failure_rolls_back_archive_message(async_runner, monkeyp
     archive_original, "resolve_writable_storage_async", fail_original_write
   )
 
-  async def journey():
-    await register_archive_source()
-    with pytest.raises(OSError, match="Original Storage"):
-      await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
-    async with source_uow() as uow:
-      assert not await uow.graph.blocks.find_json_field(
-        EMAIL_RESOLVER, "message_id", f"{identifier}@example.org"
-      )
-      assert not await uow.graph.blocks.get_by_file_origin(
-        ORIGINAL_ORIGIN_PREFIX + parsed.fact.archive_sha256
-      )
-
-  async_runner.run(journey())
+  await register_archive_source()
+  with pytest.raises(OSError, match="Original Storage"):
+    await apply_archive_message(parsed, archive=identifier, mailbox="Archive")
+  async with source_uow() as uow:
+    assert not await uow.graph.blocks.find_json_field(
+      EMAIL_RESOLVER, "message_id", f"{identifier}@example.org"
+    )
+    assert not await uow.graph.blocks.get_by_file_origin(
+      ORIGINAL_ORIGIN_PREFIX + parsed.fact.archive_sha256
+    )

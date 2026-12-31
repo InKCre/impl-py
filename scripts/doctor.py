@@ -1,3 +1,4 @@
+from importlib.util import find_spec
 from pathlib import Path
 import re
 import sys
@@ -55,6 +56,10 @@ def main() -> int:
     result = run_command(tool, ["--version"], cwd=PROJECT_ROOT)
     if result is None or result.returncode != 0:
       errors.append(f"required project tool is unavailable: {tool}")
+
+  for package in ("build", "wheel", "filelock", "dotenv", "inkcre_extension_toolkit"):
+    if find_spec(package) is None:
+      errors.append(f"missing development dependency: {package}")
 
   if errors:
     for error in errors:

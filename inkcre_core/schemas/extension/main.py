@@ -3,8 +3,9 @@ import uuid
 
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
+
+from inkcre_core.schemas import fields
 
 
 ExtensionName: typing.TypeAlias = str
@@ -23,63 +24,50 @@ ExtensionSourceRepository = typing.Annotated[
 ]
 
 
-class InstallExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class InstallExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["install"]
   extension: ExtensionName
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
 
 
-class SelectExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  action: typing.Literal["select"]
-  extension: ExtensionName
+class SelectExtensionInput(pydantic.BaseModel, extra="forbid", frozen=True):
   distribution: NativeDistribution
   version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
   source_repository: ExtensionSourceRepository | None = None
 
 
-class ExtensionStatusCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+class SelectExtensionCommand(SelectExtensionInput):
+  action: typing.Literal["select"]
+  extension: ExtensionName
 
+
+class ExtensionStatusCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["status"]
   extension: ExtensionName | None = None
 
 
-class UnselectExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class UnselectExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["unselect"]
   extension: ExtensionName
 
 
-class EnableExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EnableExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["enable"]
   extension: ExtensionName
 
 
-class DisableExtensionCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class DisableExtensionCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["disable"]
   extension: ExtensionName
 
 
-class PatchExtensionConfigCommand(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class PatchExtensionConfigCommand(pydantic.BaseModel, extra="forbid", frozen=True):
   action: typing.Literal["patch_config"]
   extension: ExtensionName
   patch: dict[str, typing.Any]
 
 
-class ExtensionPeerStatusRow(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionPeerStatusRow(pydantic.BaseModel, extra="forbid", frozen=True):
   name: ExtensionName
   peer_id: uuid.UUID
   distribution: NativeDistribution | None
@@ -97,20 +85,10 @@ class ExtensionPeerStatusRow(pydantic.BaseModel):
   error: str | None
 
 
-class ExtensionPeerStatus(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionPeerStatus(pydantic.BaseModel, extra="forbid", frozen=True):
   peer_id: uuid.UUID
   supported_distributions: tuple[NativeDistribution, ...]
   extensions: tuple[ExtensionPeerStatusRow, ...]
-
-
-class SelectExtensionInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
-  distribution: NativeDistribution
-  version: str = pydantic.Field(pattern=EXTENSION_SEMVER_PATTERN)
-  source_repository: ExtensionSourceRepository | None = None
 
 
 ExtensionManagementCommand: typing.TypeAlias = typing.Annotated[
@@ -153,34 +131,8 @@ class ExtensionModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  name: ExtensionName = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
-  nickname: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  config: dict = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
-  state: dict = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
-  installations: dict[str, ExtensionInstallation] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-  )
+  name: ExtensionName = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
+  nickname: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  config: dict = fields.json_object()
+  state: dict = fields.json_object()
+  installations: dict[str, ExtensionInstallation] = fields.json_object()

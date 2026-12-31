@@ -20,35 +20,34 @@ async def discover(
   if not 1 <= limit <= 100:
     raise ValueError("Discovery limit must be between 1 and 100")
   scope = {"tool": "meta_discover", "collection": collection}
-  after = page_after(cursor, scope, numeric=collection == "storages")
   rows: list[dict[str, typing.Any]]
   if collection == "resolvers":
-    ids = sorted(ResolverManager.RESOLVER_CLS)
-    ids = [key for key in ids if after is None or key > typing.cast(str, after)][
-      : limit + 1
-    ]
+    after = page_after(cursor, scope, str)
+    ids = sorted(
+      key for key in ResolverManager.RESOLVER_CLS if after is None or key > after
+    )
     rows = [
       {
         "id": key,
         "description": (inspect.getdoc(ResolverManager.RESOLVER_CLS[key]) or "")[:512],
         "registered_locally": True,
       }
-      for key in ids
+      for key in ids[: limit + 1]
     ]
   elif collection == "source_types":
     rows = await SourceManager.discover_types(
-      limit=limit, after=typing.cast(str | None, after)
+      limit=limit, after=page_after(cursor, scope, str)
     )
     for row in rows:
       row["registered_locally"] = SourceManager.has_source_type(row["id"])
   elif collection == "storage_types":
     rows = await StorageManager.discover_types(
-      limit=limit, after=typing.cast(str | None, after)
+      limit=limit, after=page_after(cursor, scope, str)
     )
     for row in rows:
       row["registered_locally"] = row["id"] in StorageManager._STORAGE_CLASSES
   else:
     rows = await StorageManager.discover_instances(
-      limit=limit, after=typing.cast(int | None, after)
+      limit=limit, after=page_after(cursor, scope, int)
     )
   return {"collection": collection, **page_result(rows, limit=limit, scope=scope)}

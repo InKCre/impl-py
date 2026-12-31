@@ -56,15 +56,12 @@ def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
   )
   name = f"accounting-report{'-trial' if trial else ''}.{format_}"
   definition = report["definition"]
-  columns = ["book", "period", "definition", "version", "line", "label", "value"]
-  include_balances = definition["kind"] == "trial-balance"
-  if include_balances:
-    columns.extend(("opening", "debit", "credit", "closing"))
-  comparison = report.get("comparison")
-  if comparison:
-    columns.append(comparison["label"])
-  if label := report.get("value_label"):
-    columns[6] = label
+  amounts = {"value": report.get("value_label") or "value"}
+  if definition["kind"] == "trial-balance":
+    amounts.update((key, key) for key in ("opening", "debit", "credit", "closing"))
+  if comparison := report.get("comparison"):
+    amounts["comparison"] = comparison["label"]
+  columns = ["book", "period", "definition", "version", "line", "label", *amounts.values()]
   amount_columns = set(range(7, len(columns) + 1))
   columns.extend(("role", "line_number"))
   difference_fields = [
@@ -109,33 +106,25 @@ def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
     definition["key"],
     definition["version"],
   ]
-  values = []
-  for row in report["rows"]:
+
+  def render(row: Data):
     semantics = row_semantics(definition, row["key"]) | row
-    has_comparison = report.get("comparison_basis") != "missing_recorded_activity" and (
-      not prior_year or row["key"] in prior_year["rows"]
-    )
-    values.append(
-      [
-        *metadata,
-        row["key"],
-        row["label"],
-        row["value"],
-        *(
-          [row[field] for field in ("opening", "debit", "credit", "closing")]
-          if include_balances
-          else []
-        ),
-        *([row.get("comparison") if has_comparison else None] if comparison else []),
-        semantics["role"],
-        semantics.get("line_number"),
-        *[
-          row.get(field) if has_comparison or not field.startswith("comparison_") else None
-          for field in difference_fields
-        ],
-        *export_scope.values(),
-      ]
-    )
+    # Issued snapshots predating sparse comparisons stored placeholder zeroes.
+    if report.get("comparison_basis") == "missing_recorded_activity":
+      row = {key: value for key, value in row.items() if not key.startswith("comparison")}
+
+    return [
+      *metadata,
+      row["key"],
+      row["label"],
+      *map(row.get, amounts),
+      semantics["role"],
+      semantics.get("line_number"),
+      *map(row.get, difference_fields),
+      *export_scope.values(),
+    ]
+
+  values = map(render, report["rows"])
   if format_ == "csv":
     stream = StringIO(newline="")
     writer = csv.writer(stream)

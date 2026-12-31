@@ -12,7 +12,6 @@ from inkcre_core.schemas.job import JobModel
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 
 
-@pytest.mark.anyio
 async def test_automatic_collection_admits_only_supported_media(monkeypatch):
   host = SimpleNamespace(
     running={"inkcre/twitter"},
@@ -38,7 +37,6 @@ async def test_automatic_collection_admits_only_supported_media(monkeypatch):
   )
 
 
-@pytest.mark.anyio
 async def test_collection_retains_success_and_records_later_failure(monkeypatch):
   save = AsyncMock(
     side_effect=[

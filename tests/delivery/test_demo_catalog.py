@@ -1,16 +1,10 @@
 """Exercise the Demo database gate with the candidate's real readiness format."""
 
 import json
-import os
-from pathlib import Path
-import subprocess
-
 import pytest
 
 from app.database_contract.readiness import ContractReadiness
-
-
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts/automation/production_delivery.sh"
+from tests.delivery.command_stubs import run_script, stub
 
 
 def report(problem=None, **changes):
@@ -33,8 +27,9 @@ def report(problem=None, **changes):
 
 
 def prepare(tmp_path, before, after=None, *, route="regular", reconcile_status=0):
-  docker = tmp_path / "docker"
-  docker.write_text("""#!/bin/sh
+  stub(
+    tmp_path / "docker",
+    """#!/bin/sh
 case "$*" in
   *' db ready '*)
     echo ready >> "$CALLS"
@@ -45,15 +40,16 @@ case "$*" in
   *' scripts/rebind_database_url.py '*) echo rebind >> "$CALLS"; echo test ;;
   *) exit 88 ;;
 esac
-""")
-  docker.chmod(0o700)
+""",
+  )
   calls = tmp_path / "calls"
   output = tmp_path / "outputs"
   after = after or before
-  result = subprocess.run(  # noqa: S603 - run the repository script with isolated Docker.
-    ["bash", str(SCRIPT), "prepare-database"],
+  result = run_script(
+    tmp_path,
+    "production_delivery.sh",
+    "prepare-database",
     env={
-      "PATH": f"{tmp_path}:{os.environ['PATH']}",
       "HEAD_SHA": "a" * 40,
       "CORE_DATABASE_PASSWORD": "test",
       "POSTGREST_DATABASE_PASSWORD": "test",
@@ -70,9 +66,6 @@ esac
       "AFTER_STATUS": "0" if after["status"] == "ok" else "1",
       "RECONCILE_STATUS": str(reconcile_status),
     },
-    capture_output=True,
-    text=True,
-    check=False,
   )
   assert output.exists() == (result.returncode == 0)
   return result, calls.read_text().splitlines()

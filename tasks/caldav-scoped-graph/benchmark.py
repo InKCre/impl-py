@@ -158,8 +158,12 @@ def seed():
       for resource, value, link in zip(blocks[::2], blocks[1::2], links, strict=True):
         relations.extend(
           [
-            {"from_": collections[index + 1].id, "to_": resource.id, "content": MEMBER},
-            {"from_": resource.id, "to_": value.id, "content": link},
+            {
+              "from_block_id": collections[index + 1].id,
+              "to_block_id": resource.id,
+              "content": MEMBER,
+            },
+            {"from_block_id": resource.id, "to_block_id": value.id, "content": link},
           ]
         )
       session.execute(insert(RelationModel), relations)

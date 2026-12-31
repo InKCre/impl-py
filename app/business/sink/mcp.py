@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
+from collections.abc import Awaitable, Callable
 import json
-import logging
 import typing
 
+from asgi_lifespan import LifespanManager
 import fastapi
+from fastapi.responses import JSONResponse
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 from mcp.server import MCPServer
@@ -15,50 +18,60 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import (
   CallToolResult,
   ContentBlock,
-  EmbeddedResource,
   InputRequiredResult,
   ResourceLink,
   TextContent,
-  TextResourceContents,
   Tool as MCPTool,
   ToolAnnotations,
 )
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.libs.obsrv.telemetry import record_safely
+from inkcre_core.business.graph_retrieval.navigation import (
+  FoundPath,
+  Neighborhood,
+  shortest_path,
+  NeighborhoodKey,
+  neighborhoods,
+)
 from inkcre_core.business.media_retrieval.search import (
   MediaSearchError,
   coverage,
 )
 from inkcre_core.schemas.media_retrieval import MediaStatusRequest
-from inkcre_core.business.graph_retrieval import GraphNavigationRetrievalManager
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
+  ResolverMethodInputError,
   UnknownResolverError,
   UnknownResolverMethodError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.business.info_base.services import BlockService, get_entity_records
+from inkcre_core.business.info_base.resolver.contracts import read_failure_message
+from inkcre_core.business.info_base.services import BlockService
 from inkcre_core.business.job import JobManager, UnknownJobTypeError
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.schemas.pagination import InvalidCursor
 from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.business.source import SourceSearchError
 from inkcre_core.business.source.resolver import SOURCE_SEARCH_METHOD
+from inkcre_core.persistence.info_base.uow import entity_read_uow, graph_uow
+from inkcre_core.persistence.info_base.repository import BlockRepository
 from inkcre_core.schemas.pagination import SEARCH_PAGE_SIZE, CursorScope, SearchCursor
 from inkcre_core.schemas.graph_navigation_retrieval import (
   DEFAULT_MAX_EXPLORED_BLOCKS,
   DEFAULT_MAX_HOPS,
   DEFAULT_NEIGHBORHOOD_LIMIT,
-  MAX_MAX_EXPLORED_BLOCKS,
-  MAX_MAX_HOPS,
-  MAX_NEIGHBORHOOD_LIMIT,
+  NeighborhoodLimit,
+  PathHops,
+  PathBlockLimit,
   GraphDirection,
-  GraphModel,
-  PathFound,
+  GraphPathForm,
 )
 from inkcre_core.schemas.extension import EXTENSION_NAME_PATTERN
-from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.block import BlockMetadata, BlockModel
+from inkcre_core.schemas.info_base.query import fits_postgres_integer
 from inkcre_core.schemas.job import JobStatus
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalMaintenanceJobParameters,
@@ -66,11 +79,13 @@ from inkcre_core.schemas.lexical_retrieval import (
 from inkcre_core.schemas.retrieval_program import (
   ProgramDiagnostic,
   ProgramError,
+  ProgramSource,
   RetrievalProgramRequest,
   script_help,
 )
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 
+from app.business.extension.runtime import ExtensionPublication
 from app.business.extension_program.runner import (
   ExtensionAccess as ProgramAccess,
   ExtensionProgramError,
@@ -97,10 +112,12 @@ from .projection import (
   block_preview,
   decode_selector,
   method_read,
-  project_value,
-  read_value,
+  content_delivery,
+  resource_text,
+  stored_delivery,
+  text_size,
+  read_content,
   relation_preview,
-  resource_prefix,
   select_value,
 )
 from .skill import SKILL_CONTENT, SKILL_URI, InkCreSkillsExtension
@@ -115,12 +132,10 @@ from .system_resources import (
   read_system_resources,
 )
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 
-class ExtensionAccess(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExtensionAccess(pydantic.BaseModel, extra="forbid", frozen=True):
   write: pydantic.StrictBool = False
 
 
@@ -129,9 +144,7 @@ ExtensionName = typing.Annotated[
 ]
 
 
-class _MCPConfig(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class _MCPConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   pat: str = pydantic.Field(min_length=1, repr=False)
 
   def grants(self) -> dict[str, ProgramAccess]:
@@ -156,12 +169,8 @@ class ExtensionMCPConfig(_MCPConfig):
     return {self.extension: ProgramAccess(self.write, self.blocks)}
 
 
-class ExtensionQuery(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  script: str = pydantic.Field(
-    min_length=1,
-    max_length=32768,
+class ExtensionQuery(pydantic.BaseModel, extra="forbid", hide_input_in_errors=True):
+  script: ProgramSource = pydantic.Field(
     description="Python source. Return JSON as the final expression.",
   )
 
@@ -185,47 +194,37 @@ class ExtensionAction(ExtensionQuery):
   )
 
 
-_EXTENSION_TOOLS = {
+_EXTENSION_TOOLS: dict[str, tuple[type[ExtensionQuery], str]] = {
   "query_extensions": (
-    "Run read-only Python. Use help() to list extensions and help(name) for signatures."
+    ExtensionQuery,
+    "Run read-only Python. Use help() to list extensions and help(name) for signatures.",
   ),
   "run_extension_action": (
+    ExtensionAction,
     "Run Python atomically with write access. Discover functions using query_extensions. "
     "An error saves nothing, except outcome_unknown. Then, or after a lost response, "
-    "check with query_extensions before running the script again."
+    "check with query_extensions before running the script again.",
   ),
 }
 
 
 class _BearerPAT:
-  def __init__(self, app: ASGIApp, config: typing.Callable[[], _MCPConfig]) -> None:
+  def __init__(self, app: ASGIApp, config: Callable[[], _MCPConfig]) -> None:
     self.app = app
     self.config = config
 
   async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-    if scope["type"] != "http":
-      await self.app(scope, receive, send)
-      return
-    headers = {key.lower(): value for key, value in scope.get("headers", ())}
-    config = self.config()
-    expected = f"Bearer {config.pat}".encode()
-    if headers.get(b"authorization") != expected:
-      body = b'{"detail":"Invalid MCP Sink bearer token"}'
-      await send(
-        {
-          "type": "http.response.start",
-          "status": 401,
-          "headers": [
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(body)).encode()),
-          ],
-        }
-      )
-      await send({"type": "http.response.body", "body": body})
-      return
-    # A delayed script authenticated before a live config change must never
-    # inherit a different PAT's grants at admission.
-    scope["inkcre.mcp.config"] = config
+    if scope["type"] == "http":
+      headers = {key.lower(): value for key, value in scope.get("headers", ())}
+      config = self.config()
+      if headers.get(b"authorization") != f"Bearer {config.pat}".encode():
+        response = JSONResponse(
+          {"detail": "Invalid MCP Sink bearer token"}, status_code=401
+        )
+        await response(scope, receive, send)
+        return
+      # Bind admission to the grants of the PAT authenticated for this request.
+      scope["inkcre.mcp.config"] = config
     await self.app(scope, receive, send)
 
 
@@ -235,20 +234,24 @@ def _error(code: str, message: str) -> dict[str, object]:
 
 def _tool_result(
   payload: dict[str, object],
-  content: list[ContentBlock] | None = None,
+  links: typing.Iterable[ResourceLink] = (),
   *,
   is_error: bool = False,
 ) -> CallToolResult:
-  blocks = content or []
-  if not blocks:
-    blocks.append(TextContent(text=json.dumps(payload, ensure_ascii=False, default=str)))
-  return CallToolResult(content=blocks, structured_content=payload, is_error=is_error)
+  # Hosts that consume only content must see the same ordered successes and errors.
+  text = TextContent(text=json.dumps(payload, ensure_ascii=False, default=str))
+  content: list[ContentBlock] = [text, *links]
+  return CallToolResult(content=content, structured_content=payload, is_error=is_error)
 
 
 def _tool_error(code: str, message: str, *, reason: str | None = None) -> CallToolResult:
   if reason:
     rejection_reason(reason)
   return _tool_result(_error(code, message), is_error=True)
+
+
+def _invalid(reason: str, message: str) -> CallToolResult:
+  return _tool_error("invalid_arguments", message, reason=reason)
 
 
 type EntityRef = tuple[typing.Literal["block", "relation"], int]
@@ -258,19 +261,24 @@ def _parse_entity(value: str) -> EntityRef:
   kind, separator, raw_id = value.partition(":")
   if separator != ":" or kind not in ("block", "relation"):
     raise ValueError("Entity must use block:<id> or relation:<id>")
-  return kind, int(raw_id)
+  key = int(raw_id)
+  if not fits_postgres_integer(key):
+    raise ValueError("Entity ID is outside the supported range")
+  return kind, key
 
 
-def _graph_preview(graph: GraphModel) -> dict[str, object]:
+def _graph_preview(
+  graph: FoundPath[BlockMetadata] | Neighborhood[BlockMetadata],
+) -> dict[str, object]:
   return {
     "blocks": [block_preview(row) for row in graph.blocks],
     "relations": [relation_preview(row) for row in graph.relations],
   }
 
 
-def _read_annotations(*, may_materialize: bool = False) -> ToolAnnotations:
+def _read_annotations() -> ToolAnnotations:
   return ToolAnnotations(
-    read_only_hint=not may_materialize,
+    read_only_hint=True,
     destructive_hint=False,
     open_world_hint=False,
   )
@@ -280,15 +288,17 @@ async def _selected(read: Read, selector: str) -> object:
   block = await BlockService.get(read.block)
   if block is None:
     raise ValueError("Block does not exist")
-  return select_value(await read_value(block, read), decode_selector(selector))
+  if isinstance(read, BlockRead):
+    value = await read_content(block, read.mode)
+  else:
+    # Storage can be remote. Source acquisition is a separate request.
+    value = await ResolverManager.invoke_method(block, read.method, read.arguments)
+  return select_value(value, decode_selector(selector))
 
 
 async def _text_resource(read: Read, selector: str) -> str:
   value = await _selected(read, selector)
-  if isinstance(value, str):
-    return value
-  projected, _ = project_value(value, prefix=resource_prefix(read))
-  return json.dumps(projected, ensure_ascii=False)
+  return resource_text(value, read)
 
 
 async def _blob_resource(read: Read, selector: str) -> bytes:
@@ -297,58 +307,6 @@ async def _blob_resource(read: Read, selector: str) -> bytes:
     subject = "Block content" if isinstance(read, BlockRead) else "Resolver method result"
     raise ValueError(f"{subject} is not binary")
   return value
-
-
-def _content_delivery(
-  value: object, read: Read
-) -> tuple[pydantic.JsonValue, list[ContentBlock], str]:
-  prefix = resource_prefix(read)
-  label = (
-    f"{read.mode} content"
-    if isinstance(read, BlockRead)
-    else f"Resolver method {read.method}"
-  )
-  title = f"Block {read.block} {label}"
-  if isinstance(value, bytes):
-    uri = f"{prefix}/blob/root"
-    descriptor: dict[str, pydantic.JsonValue] = {"resource": uri, "size": len(value)}
-    if isinstance(read, BlockRead):
-      return descriptor, [], uri
-    return descriptor, [ResourceLink(name=title, uri=uri, size=len(value))], uri
-
-  projected, resources = project_value(value, prefix=prefix)
-  uri = f"{prefix}/text/root"
-  text = value if isinstance(value, str) else json.dumps(projected, ensure_ascii=False)
-  size = len(text.encode())
-  if isinstance(read, BlockRead):
-    if size > INLINE_BUDGET:
-      if read.mode == "solved" and not isinstance(value, str):
-        files: dict[int, pydantic.JsonValue] = {}
-        compact, _ = project_value(value, prefix=prefix, limit_text=True, files=files)
-        if len(json.dumps(compact, ensure_ascii=False).encode()) <= INLINE_BUDGET:
-          return compact, [], uri
-        if files:
-          return {"resource": uri, "size": size, "files": list(files.values())}, [], uri
-      return {"resource": uri, "size": size}, [], uri
-    return projected, [], uri
-
-  root: ContentBlock
-  if size <= INLINE_BUDGET:
-    mime = "text/plain" if isinstance(value, str) else "application/json"
-    root = EmbeddedResource(
-      resource=TextResourceContents(uri=uri, text=text, mime_type=mime)
-    )
-  else:
-    root = ResourceLink(name=title, uri=uri, size=size)
-    reference: dict[str, pydantic.JsonValue] = {"resource": uri, "size": size}
-    projected = reference
-  parts = [ResourceLink(name=f"{title} part", **part) for part in resources]
-  return projected, [root, *parts], uri
-
-
-async def _load_blocks(ids: typing.Iterable[int]) -> dict[int | None, BlockModel]:
-  rows = await BlockService.get_many(set(ids))
-  return {row.id: row for row in rows}
 
 
 async def _external_read(
@@ -361,7 +319,7 @@ async def _external_read(
     return {"result": value}
   except UnknownResolverMethodError:
     return _error("unavailable", "Resolver method is not available")
-  except pydantic.ValidationError:
+  except ResolverMethodInputError:
     return _error("invalid_arguments", "Invalid arguments")
   except SourceSearchError as error:
     return _error(error.code, str(error))
@@ -369,48 +327,7 @@ async def _external_read(
     return _error("failed", "External method failed")
 
 
-async def _read_batch(reads: tuple[Read, ...]) -> CallToolResult:
-  blocks = await _load_blocks(read.block for read in reads)
-
-  async def run(index: int, read: Read) -> tuple[dict[str, object], list[ContentBlock]]:
-    ref: dict[str, object] = {"block": read.block}
-    if isinstance(read, ResolverMethodCall):
-      ref = {"index": index, "block": read.block, "method": read.method}
-    block = blocks.get(read.block)
-    if block is None:
-      return {**ref, **_error("not_found", "Block does not exist")}, []
-    try:
-      if isinstance(read, ResolverMethodCall):
-        # Each invocation owns its Block and hydration cache, even for repeated IDs.
-        block = BlockModel.model_validate(block)
-        if ResolverManager.get_method_contract(block.resolver, read.method) is None:
-          return {**ref, **await _external_read(block, read, len(reads))}, []
-      value = await read_value(block, read)
-      projected, content, uri = _content_delivery(value, read)
-      if isinstance(read, BlockRead):
-        ref.update(resolver=block.resolver, storage=block.storage, content=projected)
-        if (metadata := block.file_metadata) is not None:
-          ref["file_metadata"] = metadata.model_dump(mode="json")
-      else:
-        ref["result"] = projected
-      return {**ref, "resource": uri}, content
-    except UnsupportedResolverCapability as error:
-      return {**ref, **_error("unavailable", str(error))}, []
-    except Exception as error:
-      code = "failed"
-      if isinstance(read, BlockRead) and isinstance(error, UnknownResolverError):
-        code = "unavailable"
-      if isinstance(read, ResolverMethodCall) and isinstance(
-        error, pydantic.ValidationError
-      ):
-        code = "invalid_arguments"
-      return {**ref, **_error(code, str(error))}, []
-
-  items = await asyncio.gather(*(run(i, read) for i, read in enumerate(reads)))
-  return _tool_result(
-    {"results": [result for result, _ in items]},
-    [part for _, parts in items for part in parts],
-  )
+type _ReadResult = tuple[dict[str, object], list[ResourceLink]]
 
 
 async def _query_sources(
@@ -419,9 +336,9 @@ async def _query_sources(
   if not scopes:
     return []
   # Preserve per-scope errors for IDs outside the database range without querying them.
-  ids = {scope.block for scope in scopes if -(2**31) <= scope.block < 2**31}
+  ids = {scope.block for scope in scopes if fits_postgres_integer(scope.block)}
   try:
-    anchors = await _load_blocks(ids)
+    anchors = await BlockService.get_many_indexed(ids)
   except Exception:
     logger.exception("MCP Source anchors unavailable")
     anchors = None
@@ -440,19 +357,21 @@ async def _query_sources(
       arguments["cursor"] = scope.cursor
     try:
       return await ResolverManager.invoke_external_method(
-        BlockModel.model_validate(block),
+        block.copy_for_read(),
         SOURCE_SEARCH_METHOD,
         arguments,
         require_text_query=True,
       )
     except UnknownResolverMethodError:
       return {"source": source, **_error("unavailable", "Text search is unavailable")}
-    except pydantic.ValidationError:
+    except ResolverMethodInputError:
       return {"source": source, **_error("invalid_arguments", "Invalid Source options")}
     except SourceSearchError as error:
       return {"source": source, **_error(error.code, str(error))}
-    except Exception:
-      logger.exception("MCP Source search unavailable for Block %s", scope.block)
+    except Exception as error:
+      logger.error(
+        "MCP Source search unavailable for Block %s (%s)", scope.block, type(error).__name__
+      )
       return {"source": source, **_error("unavailable", "Source search unavailable")}
 
   return await asyncio.gather(*(search(scope) for scope in scopes))
@@ -466,7 +385,7 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
   cursor = result.next_cursor
   for hit in result.items:
     row = hit.model_dump(mode="json", exclude_none=True, by_alias=True)
-    remaining -= len(json.dumps(row, ensure_ascii=False).encode()) + 2
+    remaining -= text_size(json.dumps(row, ensure_ascii=False)) + 2
     if remaining < 0 and rows:
       window = request.window
       if result.selected_profile is not None:
@@ -481,96 +400,68 @@ def _ranked_page(request: FeatureQuery, result: FeatureResult) -> dict[str, obje
   }
 
 
-async def _query_entities(arguments: QueryArguments) -> CallToolResult:
-  query, features, filters = arguments.query, arguments.features, arguments.filters
-  if arguments.profile is not None and (
-    not features or set(features) == {"lexical"} or not arguments.include_info_base
-  ):
-    return _tool_error(
-      "invalid_arguments",
-      "An explicit profile requires semantic or media features",
-      reason="incompatible_scope",
+async def _block_page(arguments: QueryArguments) -> CallToolResult:
+  filters, limit = arguments.filters, arguments.limit
+  if arguments.source_scopes or not arguments.include_info_base:
+    return _invalid("missing_query", "Source scopes require a lexical text query")
+  if filters is None or not filters.has_conditions:
+    return _invalid(
+      "missing_filter", "Without text, provide at least one exact Block filter"
     )
-  limit, cursor = arguments.limit, arguments.cursor
-  source_scopes, include_info_base = arguments.source_scopes, arguments.include_info_base
-  if "evidence_for" in arguments.model_fields_set and (
-    not include_info_base or not features or "lexical" not in features
-  ):
-    return _tool_error(
-      "invalid_arguments",
-      "Evidence options require local lexical retrieval",
-      reason="incompatible_scope",
+  if arguments.features is not None:
+    return _invalid(
+      "unexpected_features", "Condition-only queries do not accept retrieval features"
     )
-  if query is None and arguments.reference is None:
-    if arguments.target or "matches_limit" in arguments.model_fields_set:
-      return _tool_error(
-        "invalid_arguments", "Supply query text or a reference", reason="missing_query"
-      )
-    if source_scopes or not include_info_base:
-      return _tool_error(
-        "invalid_arguments",
-        "Source scopes require a lexical text query",
-        reason="missing_query",
-      )
-    if filters is None or not filters.has_conditions:
-      return _tool_error(
-        "invalid_arguments",
-        "Without text, provide at least one exact Block filter",
-        reason="missing_filter",
-      )
-    if features is not None:
-      return _tool_error(
-        "invalid_arguments",
-        "Condition-only queries do not accept retrieval features",
-        reason="unexpected_features",
-      )
-    scope = {
-      "tool": "query",
-      "branch": "labels" if arguments.labels_only else "conditions",
-      "filters": filters.model_dump(mode="json", exclude_none=True),
-    }
-    try:
-      after = page_after(cursor, scope, numeric=True)
-    except ValueError as error:
-      return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
-    if arguments.labels_only:
-      rows = await LexicalRetrievalManager.label_page(
-        filters, limit=limit, after=typing.cast(int | None, after)
-      )
-      return _tool_result(page_result(rows, limit=limit, scope=scope))
-    rows = await BlockService.query_blocks(
-      filters, limit=limit, after=typing.cast(int | None, after)
-    )
+  scope = {
+    "tool": "query",
+    "branch": "labels" if arguments.labels_only else "conditions",
+    "filters": filters.model_dump(mode="json", exclude_none=True),
+  }
+  try:
+    after = page_after(arguments.cursor, scope, int)
+  except ValueError as error:
+    return _invalid("invalid_cursor", str(error))
+  if arguments.labels_only:
+    rows = await LexicalRetrievalManager.label_page(filters, limit=limit, after=after)
+  else:
+    rows = await BlockService.query_blocks(filters, limit=limit, after=after)
     for row in rows:
       row["entity"] = f"block:{row['id']}"
       for field in ("created_at", "updated_at"):
-        row[field] = row[field].isoformat() if row[field] is not None else None
-    return _tool_result(page_result(rows, limit=limit, scope=scope))
+        if row[field] is not None:
+          row[field] = row[field].isoformat()
+  return _tool_result(page_result(rows, limit=limit, scope=scope))
 
+
+async def _query_entities(arguments: QueryArguments) -> CallToolResult:
+  scopes = arguments.source_scopes
+  features = arguments.features or ()
+  local = features if arguments.include_info_base else ()
+  if arguments.profile is not None and not set(local) - {"lexical"}:
+    return _invalid(
+      "incompatible_scope", "An explicit profile requires semantic or media features"
+    )
+  if arguments.evidence_for is not None and "lexical" not in local:
+    return _invalid(
+      "incompatible_scope", "Evidence options require local lexical retrieval"
+    )
+  if arguments.query is None and arguments.reference is None:
+    if arguments.target or "matches_limit" in arguments.model_fields_set:
+      return _invalid("missing_query", "Supply query text or a reference")
+    return await _block_page(arguments)
   if arguments.labels_only:
-    return _tool_error(
-      "invalid_arguments",
-      "labels_only requires filters without text",
-      reason="labels_with_text",
-    )
+    return _invalid("labels_with_text", "labels_only requires filters without text")
   if not features:
-    return _tool_error(
-      "invalid_arguments", "Ranked query requires features", reason="missing_features"
-    )
-  if cursor is not None and not include_info_base:
-    return _tool_error(
-      "invalid_arguments",
-      "For a Source, pass its cursor inside source_scopes",
-      reason="invalid_cursor",
-    )
-  if (source_scopes and "lexical" not in features) or (
-    not include_info_base and (not source_scopes or set(features) != {"lexical"} or filters)
+    return _invalid("missing_features", "Ranked query requires features")
+  if arguments.cursor is not None and not local:
+    return _invalid("invalid_cursor", "For a Source, pass its cursor inside source_scopes")
+  if (scopes and "lexical" not in features) or (
+    not local and (not scopes or set(features) != {"lexical"} or arguments.filters)
   ):
-    return _tool_error(
-      "invalid_arguments",
+    return _invalid(
+      "incompatible_scope",
       "Source scopes require the lexical feature; Source-only queries require scopes "
       "and omit Block filters and other features",
-      reason="incompatible_scope",
     )
 
   try:
@@ -578,37 +469,79 @@ async def _query_entities(arguments: QueryArguments) -> CallToolResult:
   except InvalidCursor as error:
     return _tool_error("invalid_arguments", str(error))
   except pydantic.ValidationError as error:
-    validation_reason(error)
+    record_safely(validation_reason, error)
     return _tool_error("invalid_arguments", str(error))
 
-  payload: dict[str, object]
-  if include_info_base:
-    result, source_results = await asyncio.gather(
-      retrieve_features(request),
-      _query_sources(source_scopes, request.query or "", limit),
-    )
-    payload = _ranked_page(request, result)
-    if result.empty_lexical:
-      try:
-        coverage = await LexicalRetrievalManager.projection_coverage(filters)
-        payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
-      except Exception:
-        logger.exception("MCP lexical index coverage unavailable")
-        payload["lexical_index_coverage"] = None
-  else:
-    payload = {"results": [], "errors": []}
-    source_results = await _query_sources(source_scopes, request.query or "", limit)
-  if source_scopes:
+  sources = _query_sources(scopes, request.query or "", request.limit)
+  if not local:
+    return _tool_result({"results": [], "errors": [], "source_results": await sources})
+  result, source_results = await asyncio.gather(retrieve_features(request), sources)
+  payload = _ranked_page(request, result)
+  if result.empty_lexical:
+    try:
+      coverage = await LexicalRetrievalManager.projection_coverage(request.filters)
+      payload["lexical_index_coverage"] = coverage.model_dump(mode="json")
+    except Exception:
+      logger.exception("MCP lexical index coverage unavailable")
+      payload["lexical_index_coverage"] = None
+  if scopes:
     payload["source_results"] = source_results
   return _tool_result(payload)
 
 
-def _wire_arguments(ctx: Context) -> object:
-  return (ctx.request_context.params or {}).get("arguments") or {}
+def _invalid_program(error: pydantic.ValidationError) -> CallToolResult:
+  diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
+  return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
+
+
+async def _run_program(request: RetrievalProgramRequest) -> CallToolResult:
+  from inkcre_core.business.retrieval_program import run_retrieval_program
+
+  try:
+    result = await run_retrieval_program(request)
+  except pydantic.ValidationError as error:
+    record_safely(validation_reason, error)
+    return _invalid_program(error)
+  except ProgramError as error:
+    return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
+  return _tool_result(result.model_dump(mode="json", by_alias=True))
 
 
 class _SinkMCPServer(MCPServer):
-  extension_grants: typing.Callable[[], dict[str, ProgramAccess]]
+  extension_grants: Callable[[], dict[str, ProgramAccess]]
+  sink_id: int
+
+  def add_model_tool[Request: pydantic.BaseModel](  # noqa: PLR0913
+    self,
+    name: str,
+    model: type[Request],
+    run: Callable[[Request, Context], Awaitable[CallToolResult]],
+    *,
+    invalid: Callable[[pydantic.ValidationError], CallToolResult],
+    annotations: ToolAnnotations,
+    description: str | None = None,
+  ) -> None:
+    """Advertise and validate the same raw input before SDK argument coercion."""
+
+    async def invoke(ctx: Context) -> CallToolResult:
+      try:
+        request = model.model_validate(
+          (ctx.request_context.params or {}).get("arguments") or {}
+        )
+      except pydantic.ValidationError as error:
+        record_safely(validation_reason, error)
+        return invalid(error)
+      return await run(request, ctx)
+
+    # The SDK derives the schema from invoke(ctx), which has no public arguments.
+    tool = self._tool_manager.add_tool(
+      invoke,
+      name=name,
+      description=description,
+      annotations=annotations,
+      structured_output=False,
+    )
+    tool.parameters = model.model_json_schema()
 
   @typing.override
   async def list_tools(self) -> list[MCPTool]:
@@ -628,12 +561,10 @@ class _SinkMCPServer(MCPServer):
       if tool.name in _EXTENSION_TOOLS:
         if not grants:
           continue
-        description = f"{_EXTENSION_TOOLS[tool.name]} Active extension access: {listing}."
+        description = f"{tool.description} Active extension access: {listing}."
         tool = tool.model_copy(update={"description": description})
       result.append(tool)
     return result
-
-  sink_id: int
 
   @typing.override
   async def call_tool(
@@ -646,10 +577,10 @@ class _SinkMCPServer(MCPServer):
       "inkcre.tool.id": tool_id,
     }
     with observe("mcp.tool", attrs) as observation:
-      summary = ToolSummary(tool_id, arguments, attrs)
+      summary = record_safely(ToolSummary, tool_id, arguments, attrs)
       result = await super().call_tool(name, arguments, context)
-      if isinstance(result, CallToolResult):
-        summary.record(result, observation)
+      if summary is not None and isinstance(result, CallToolResult):
+        record_safely(summary.record, result, observation)
       return result
 
   @typing.override
@@ -662,15 +593,15 @@ class _SinkMCPServer(MCPServer):
 
 
 class _MCPSink[Config: _MCPConfig](SinkBase[Config]):
-  _close: typing.Callable[[], typing.Awaitable[None]] | None = None
+  _resources: AsyncExitStack | None = None
 
   def _server(self) -> _SinkMCPServer:
     raise NotImplementedError
 
   def _create_server(self) -> _SinkMCPServer:
     server = self._server()
-    server.sink_id = typing.cast(int, self.model.id)
     server.extension_grants = lambda: self.config.grants()
+    server.sink_id = self.id
     self._register_extension_tools(server)
     return server
 
@@ -682,63 +613,29 @@ class _MCPSink[Config: _MCPConfig](SinkBase[Config]):
       stateless_http=True,
       transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    sink_id = typing.cast(int, self.model.id)
-    session_ready = asyncio.get_running_loop().create_future()
-    session_stop = asyncio.Event()
-
-    async def run_session_manager() -> None:
-      try:
-        async with server.session_manager.run():
-          session_ready.set_result(None)
-          await session_stop.wait()
-      except BaseException as error:
-        if not session_ready.done():
-          session_ready.set_exception(error)
-        raise
-
-    session_task = asyncio.create_task(
-      run_session_manager(), name=f"mcp-sink-{sink_id}-sessions"
-    )
-    try:
-      await session_ready
-    except BaseException:
-      session_stop.set()
-      await asyncio.gather(session_task, return_exceptions=True)
-      raise
-    mount = Mount(
-      f"/sinks/{sink_id}",
-      app=_BearerPAT(child, lambda: self.config),
-      name=f"sink-{sink_id}-mcp",
-    )
-    app.router.routes.append(mount)
-    app.openapi_schema = None
-
-    async def close() -> None:
-      app.router.routes[:] = [route for route in app.router.routes if route is not mount]
+    async with AsyncExitStack() as resources:
+      # The MCP app owns the session manager. Its lifespan runs on one task,
+      # even if different HTTP requests enable and disable the sink.
+      await resources.enter_async_context(
+        LifespanManager(child, startup_timeout=None, shutdown_timeout=None)
+      )
+      mount = Mount(
+        f"/sinks/{self.id}",
+        app=_BearerPAT(child, lambda: self.config),
+        name=f"sink-{self.id}-mcp",
+      )
+      app.router.routes.append(mount)
       app.openapi_schema = None
-      session_stop.set()
-      await session_task
-
-    self._close = close
+      resources.callback(ExtensionPublication(app, (mount,)).withdraw)
+      self._resources = resources.pop_all()
 
   async def on_close(self) -> None:
-    if self._close is not None:
-      await self._close()
-      self._close = None
+    if self._resources is not None:
+      await self._resources.aclose()
+      self._resources = None
 
-  def _register_extension_tools(self, server: MCPServer) -> None:
-    async def execute(ctx: Context, *, writable: bool) -> CallToolResult:
-      try:
-        request = (ExtensionAction if writable else ExtensionQuery).model_validate(
-          _wire_arguments(ctx)
-        )
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        return _tool_error(
-          "invalid_arguments",
-          "Supply a script and, for actions, a summary",
-        )
-
+  def _register_extension_tools(self, server: _SinkMCPServer) -> None:
+    async def execute(request: ExtensionQuery, ctx: Context) -> CallToolResult:
       def current_grants() -> dict[str, ProgramAccess]:
         http = ctx.request_context.request
         if http is not None and http.scope.get("inkcre.mcp.config") is not self.config:
@@ -749,46 +646,34 @@ class _MCPSink[Config: _MCPConfig](SinkBase[Config]):
         result = await run_extension_program(
           request.script,
           current_grants,
-          writable=writable,
+          writable=isinstance(request, ExtensionAction),
           password=request.password if isinstance(request, ExtensionAction) else None,
         )
       except ExtensionProgramError as error:
-        extension_reason(error.reason)
+        record_safely(extension_reason, error.reason)
         return _tool_result(error.diagnostic(), is_error=True)
       except ProgramError as error:
         return _tool_result(error.diagnostic.model_dump(exclude_none=True), is_error=True)
       return _tool_result({"value": result})
 
-    @server.tool(
-      name="query_extensions",
-      description=_EXTENSION_TOOLS["query_extensions"],
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=False
-      ),
-    )
-    async def query_extensions(ctx: Context) -> CallToolResult:
-      return await execute(ctx, writable=False)
+    def invalid(_: pydantic.ValidationError) -> CallToolResult:
+      return _tool_error("invalid_arguments", "Supply a script and, for actions, a summary")
 
-    @server.tool(
-      name="run_extension_action",
-      description=_EXTENSION_TOOLS["run_extension_action"],
-      annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=True,
-        idempotent_hint=False,
-        open_world_hint=False,
-      ),
+    write = ToolAnnotations(
+      read_only_hint=False,
+      destructive_hint=True,
+      idempotent_hint=False,
+      open_world_hint=False,
     )
-    async def run_extension_action(ctx: Context) -> CallToolResult:
-      return await execute(ctx, writable=True)
-
-    for name, model in (
-      ("query_extensions", ExtensionQuery),
-      ("run_extension_action", ExtensionAction),
-    ):
-      tool = server._tool_manager.get_tool(name)
-      assert tool is not None
-      tool.parameters = model.model_json_schema()
+    for name, (model, description) in _EXTENSION_TOOLS.items():
+      server.add_model_tool(
+        name,
+        model,
+        execute,
+        invalid=invalid,
+        description=description,
+        annotations=write if model is ExtensionAction else _read_annotations(),
+      )
 
 
 class ExtensionMCPSink(
@@ -826,34 +711,37 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     self._register_resources(server)
     return server
 
-  def _register_retrieval_tools(self, server: MCPServer) -> None:
-    # Read original params from Context before SDK argument coercion can hide errors.
-    @server.tool(
-      name="media_index_status",
+  def _register_tools(self, server: _SinkMCPServer) -> None:
+    open_world_read = ToolAnnotations(
+      read_only_hint=True, destructive_hint=False, open_world_hint=True
+    )
+
+    async def media_status(body: MediaStatusRequest, _: Context) -> CallToolResult:
+      try:
+        status = await coverage(**body.model_dump())
+      except MediaSearchError as error:
+        return _tool_error("invalid_arguments", str(error))
+      return _tool_result(status.model_dump(mode="json", exclude_none=True))
+
+    server.add_model_tool(
+      "media_index_status",
+      MediaStatusRequest,
+      media_status,
+      annotations=_read_annotations(),
+      invalid=lambda _: _tool_error("invalid_arguments", "Invalid media status parameters"),
       description=(
         "Inspect media coverage without calling AI. Pass block to see the archived "
         "original and frame or sound window states. Rejected frames keep local evidence. "
         "Or pass a failure reason from targets to list matching blocks and retry times. "
         "Continue with after_block=next_after_block, keeping the same profile and reason."
       ),
-      structured_output=False,
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=False
-      ),
     )
-    async def media_status(ctx: Context) -> CallToolResult:
-      try:
-        body = MediaStatusRequest.model_validate(_wire_arguments(ctx))
-        status = await coverage(**body.model_dump())
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        return _tool_error("invalid_arguments", "Invalid media status parameters")
-      except MediaSearchError as error:
-        return _tool_error("invalid_arguments", str(error))
-      return _tool_result(status.model_dump(mode="json", exclude_none=True))
-
-    @server.tool(
-      name="query",
+    server.add_model_tool(
+      "query",
+      QueryArguments,
+      lambda request, _: _query_entities(request),
+      annotations=open_world_read,
+      invalid=lambda error: _tool_error("invalid_arguments", str(error)),
       description=(
         "Search features with RRF scores and reasons. Choose lexical, semantic, "
         "exact (same file), duplicate (near image), shape, words (OCR/subtitles/"
@@ -876,56 +764,15 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "source_scopes[].cursor, same query, block and options, even after an empty page. "
         "Use include_info_base=false for Sources only. Omit scopes for local pages."
       ),
-      structured_output=False,
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=True
-      ),
     )
-    async def query(ctx: Context) -> CallToolResult:
-      try:
-        request = QueryArguments.model_validate(_wire_arguments(ctx))
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        return _tool_error("invalid_arguments", str(error))
-      return await _query_entities(request)
-
-    @server.tool(
-      name="run_retrieval_program",
-      structured_output=False,
-      annotations=ToolAnnotations(
-        read_only_hint=True, destructive_hint=False, open_world_hint=True
-      ),
+    server.add_model_tool(
+      "run_retrieval_program",
+      RetrievalProgramRequest,
+      lambda request, _: _run_program(request),
+      annotations=open_world_read,
+      invalid=_invalid_program,
     )
-    async def run_program(ctx: Context) -> CallToolResult:
-      from inkcre_core.business.retrieval_program import run_retrieval_program
-
-      try:
-        request = RetrievalProgramRequest.model_validate(_wire_arguments(ctx))
-        result = await run_retrieval_program(request)
-      except pydantic.ValidationError as error:
-        validation_reason(error)
-        diagnostic = ProgramDiagnostic(kind="preflight", message=str(error)[:4096])
-      except ProgramError as error:
-        diagnostic = error.diagnostic
-      else:
-        return _tool_result(result.model_dump(mode="json", by_alias=True))
-      return _tool_result(diagnostic.model_dump(exclude_none=True), is_error=True)
-
-    # The pinned SDK derives schema from the function signature and has no schema
-    # override on @tool. Publish each raw contract on its registered tool record.
-    for name, model in (
-      ("query", QueryArguments),
-      ("media_index_status", MediaStatusRequest),
-      ("run_retrieval_program", RetrievalProgramRequest),
-    ):
-      tool = server._tool_manager.get_tool(name)
-      assert tool is not None
-      tool.parameters = model.model_json_schema()
-
-  def _register_tools(self, server: MCPServer) -> None:
-    self._register_retrieval_tools(server)
     annotations = _read_annotations()
-    materializing_annotations = _read_annotations(may_materialize=True)
     self._register_management_tools(server)
 
     @server.tool(
@@ -950,7 +797,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       try:
         payload = await discover(collection, limit=limit, cursor=cursor)
       except ValueError as error:
-        return _tool_error("invalid_arguments", str(error), reason="invalid_cursor")
+        return _invalid("invalid_cursor", str(error))
       return _tool_result(payload)
 
     @server.tool(
@@ -970,7 +817,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           continue
         parsed[entity] = kind, key
         ids[kind].add(key)
-      blocks, relations = await get_entity_records(ids["block"], ids["relation"])
+      async with entity_read_uow(ids["block"], ids["relation"]) as uow:
+        blocks = await uow.blocks.metadata(ids["block"])
+        relations = await uow.relations.get_many_indexed(ids["relation"])
       results = []
       for entity in entities:
         match parsed.get(entity):
@@ -990,15 +839,49 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       description=(
         "Read Blocks at one content layer: raw persisted content, hydrated actual "
         "content, or Resolver-solved use-facing content. File bytes are referenced by "
-        "URI for explicit resources/read; solved reads can fetch missing attachments."
+        "URI for explicit resources/read. Large content or individual solved fields "
+        "may be resource links. Use expand_entities to list related Blocks separately. "
+        "Use hydrated to link a stored file without "
+        "downloading or inspecting it. To fetch missing mail attachments, use "
+        "invoke_resolver_methods with get_solved_content and materialize_missing=true."
       ),
-      annotations=materializing_annotations,
+      annotations=open_world_read,
     )
     async def read_blocks(
       blocks: tuple[int, ...],
       content: ContentMode = "solved",
     ) -> CallToolResult:
-      return await _read_batch(tuple(BlockRead(block, content) for block in blocks))
+      rows = await BlockService.get_many_indexed(set(blocks))
+
+      async def read(key: int, block: BlockModel) -> dict[str, object]:
+        try:
+          request = BlockRead(key, content)
+          if content == "hydrated" and block.storage is not None:
+            projected, _, uri = stored_delivery(request)
+          else:
+            projected, _, uri = content_delivery(
+              await read_content(block, content), request, block
+            )
+        except (UnknownResolverError, UnsupportedResolverCapability) as error:
+          return _error("unavailable", str(error))
+        except Exception as error:
+          return _error("failed", read_failure_message(error))
+        result: dict[str, object] = {
+          "resolver": block.resolver,
+          "storage": block.storage,
+          "content": projected,
+          "resource": uri,
+        }
+        if (metadata := block.file_metadata) is not None:
+          result["file_metadata"] = metadata.model_dump(mode="json")
+        return result
+
+      values = await asyncio.gather(*(read(key, block) for key, block in rows.items()))
+      by_id = dict(zip(rows, values, strict=True))
+      missing = _error("not_found", "Block does not exist")
+      return _tool_result(
+        {"results": [{"block": key, **by_id.get(key, missing)} for key in blocks]}
+      )
 
     @server.tool(
       name="expand_entities",
@@ -1010,59 +893,55 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     )
     async def expand_entities(
       entities: tuple[str, ...],
-      context_limit: typing.Annotated[
-        int, pydantic.Field(ge=1, le=MAX_NEIGHBORHOOD_LIMIT)
-      ] = DEFAULT_NEIGHBORHOOD_LIMIT,
+      context_limit: NeighborhoodLimit = DEFAULT_NEIGHBORHOOD_LIMIT,
       direction: GraphDirection = "both",
       contents: tuple[str, ...] = (),
       cursors: dict[str, SearchCursor] | None = None,
     ) -> CallToolResult:
       if cursors and cursors.keys() - set(entities):
-        return _tool_error(
-          "invalid_arguments",
-          "Cursor keys must be requested entities",
-          reason="invalid_cursor",
-        )
-      results = []
-      for entity in entities:
+        return _invalid("invalid_cursor", "Cursor keys must be requested entities")
+      keys: dict[str, NeighborhoodKey] = {}
+      results: dict[str, dict[str, object]] = {}
+      scopes = {}
+      filters = sorted(set(contents))
+      for entity in dict.fromkeys(entities):
         try:
           kind, entity_id = _parse_entity(entity)
           position = (cursors or {}).get(entity)
-          next_cursor = None
-          if kind == "block":
-            scope = CursorScope("neighborhood", entity, direction, sorted(set(contents)))
-            neighborhood = await GraphNavigationRetrievalManager.get_block_neighborhood(
-              entity_id,
-              direction=direction,
-              contents=contents,
-              limit=context_limit,
-              cursor=scope.decode(position),
-            )
-            if neighborhood is not None and neighborhood.next_cursor is not None:
-              next_cursor = scope.encode(neighborhood.next_cursor)
-          else:
-            if position is not None:
-              raise ValueError("Relation endpoints have no next page")
-            neighborhood = await GraphNavigationRetrievalManager.get_relation_neighborhood(
-              entity_id
-            )
-          if neighborhood is None:
-            results.append(
-              {"entity": entity, **_error("not_found", "Entity does not exist")}
-            )
-          else:
-            results.append(
-              {
-                "entity": entity,
-                "graph": _graph_preview(neighborhood.graph),
-                "next_cursor": next_cursor,
-              }
-            )
-        except (ValueError, TypeError) as error:
-          results.append({"entity": entity, **_error("invalid_arguments", str(error))})
-        except Exception as error:
-          results.append({"entity": entity, **_error("failed", str(error))})
-      return _tool_result({"results": results})
+          if kind == "relation" and position is not None:
+            raise ValueError("Relation endpoints have no next page")
+          scope = scopes[entity] = CursorScope("neighborhood", entity, direction, filters)
+          keys[entity] = kind, entity_id, scope.decode(position)
+        except ValueError as error:
+          results[entity] = _error("invalid_arguments", str(error))
+      try:
+        pages = await neighborhoods(
+          keys.values(),
+          BlockRepository.metadata,
+          direction=direction,
+          contents=filters,
+          limit=context_limit,
+        )
+      except Exception as error:
+        logger.error("Neighborhood lookup failed (%s)", type(error).__name__)
+        missing = _error("failed", "Could not load the neighborhood")
+      else:
+        missing = _error("not_found", "Entity does not exist")
+        for entity, key in keys.items():
+          if page := pages.get(key):
+            results[entity] = {
+              "graph": _graph_preview(page),
+              "next_cursor": scopes[entity].encode(page.next_cursor)
+              if page.next_cursor is not None
+              else None,
+            }
+      return _tool_result(
+        {
+          "results": [
+            {"entity": entity, **results.get(entity, missing)} for entity in entities
+          ]
+        }
+      )
 
     @server.tool(
       name="find_path",
@@ -1075,27 +954,30 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     async def find_path(  # noqa: PLR0913
       from_block: int,
       to_block: int,
-      max_hops: typing.Annotated[
-        int, pydantic.Field(ge=0, le=MAX_MAX_HOPS)
-      ] = DEFAULT_MAX_HOPS,
-      max_explored_blocks: typing.Annotated[
-        int, pydantic.Field(ge=1, le=MAX_MAX_EXPLORED_BLOCKS)
-      ] = DEFAULT_MAX_EXPLORED_BLOCKS,
+      max_hops: PathHops = DEFAULT_MAX_HOPS,
+      max_explored_blocks: PathBlockLimit = DEFAULT_MAX_EXPLORED_BLOCKS,
       contents: tuple[str, ...] = (),
       direction: GraphDirection = "both",
     ) -> CallToolResult:
-      result = await GraphNavigationRetrievalManager.find_path(
-        from_block,
-        to_block,
+      request = GraphPathForm(
+        from_block_id=from_block,
+        to_block_id=to_block,
+        direction=direction,
+        contents=contents,
         max_hops=max_hops,
         max_explored_blocks=max_explored_blocks,
-        contents=contents,
-        direction=direction,
       )
-      payload = result.model_dump(mode="json")
-      if isinstance(result, PathFound):
-        payload["graph"] = _graph_preview(result.graph)
-      return _tool_result(payload)
+      path = await shortest_path(request, BlockRepository.metadata)
+      if not isinstance(path, FoundPath):
+        return _tool_result(path.model_dump(mode="json"))
+      return _tool_result(
+        {
+          "status": "found",
+          "graph": _graph_preview(path),
+          "block_path": list(path.block_path),
+          "relation_path": list(path.relation_path),
+        }
+      )
 
     @server.tool(
       name="resolver_methods",
@@ -1112,35 +994,39 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     ) -> CallToolResult:
       if not blocks and not resolvers:
         raise ValueError("At least one Block or Resolver is required")
-      grouped: dict[str, list[int]] = {}
+      grouped: dict[str, list[int]] = {} if blocks else {key: [] for key in resolvers}
       errors: list[dict[str, object]] = []
       external_reads = []
       if blocks:
-        found = await _load_blocks(blocks)
-        for block_id in dict.fromkeys(blocks):
-          block = found.get(block_id)
-          if block is None:
-            errors.append(
-              {"block": block_id, **_error("not_found", "Block does not exist")}
+        # Instance-bound methods must see the same version as the metadata.
+        async with graph_uow(repeatable_read=True) as uow:
+          found = await uow.blocks.metadata(blocks)
+          ids = []
+          for key in dict.fromkeys(blocks):
+            if (row := found.get(key)) is None:
+              errors.append({"block": key, **_error("not_found", "Block does not exist")})
+              continue
+            grouped.setdefault(row.resolver, []).append(key)
+            owner = ResolverManager.RESOLVER_CLS.get(row.resolver)
+            if owner is not None and owner.has_external_methods:
+              ids.append(key)
+          instances = await uow.blocks.get_many_indexed(ids)
+        for key in ids:
+          methods = await ResolverManager.get_external_methods(instances[key])
+          if methods:
+            external_reads.append(
+              {
+                "block": key,
+                "methods": [
+                  {**method.describe(), "accepts_text_query": method.accepts_text_query}
+                  for method in methods
+                ],
+              }
             )
-          else:
-            grouped.setdefault(block.resolver, []).append(block_id)
-            methods = await ResolverManager.get_external_methods(block)
-            if methods:
-              external_reads.append(
-                {
-                  "block": block_id,
-                  "methods": [
-                    {**method.describe(), "accepts_text_query": method.accepts_text_query}
-                    for method in methods
-                  ],
-                }
-              )
-      else:
-        grouped = {resolver: [] for resolver in resolvers}
       results = []
       for resolver, resolver_blocks in grouped.items():
-        if resolver not in ResolverManager.RESOLVER_CLS:
+        methods = ResolverManager.method_table(resolver)
+        if methods is None:
           errors.append(
             {"resolver": resolver, **_error("unavailable", "Resolver is not registered")}
           )
@@ -1149,9 +1035,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           {
             "resolver": resolver,
             **({"blocks": resolver_blocks} if blocks else {}),
-            "methods": [
-              method.describe() for method in ResolverManager.get_method_contracts(resolver)
-            ],
+            "methods": [method.describe() for method in methods.values()],
           }
         )
       payload: dict[str, object] = {"results": results, "errors": errors}
@@ -1162,7 +1046,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     @server.tool(
       name="invoke_resolver_methods",
       description=(
-        "Invoke typed Resolver reads for Blocks. Discovered external methods "
+        "Invoke typed Resolver methods. Use get_faithful_text for saved media text. "
+        "Setting materialize_missing=true may fetch and save content or charge for "
+        "model use. Discovered external methods "
         "contact the selected Source and return inline results in batches of up to "
         "four calls."
       ),
@@ -1173,7 +1059,38 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     async def invoke_resolver_methods(
       calls: tuple[ResolverMethodCall, ...],
     ) -> CallToolResult:
-      return await _read_batch(calls)
+      rows = await BlockService.get_many_indexed({call.block for call in calls})
+
+      async def invoke(index: int, call: ResolverMethodCall) -> _ReadResult:
+        ref = {"index": index, "block": call.block, "method": call.method}
+        row = rows.get(call.block)
+        if row is None:
+          return {**ref, **_error("not_found", "Block does not exist")}, []
+        try:
+          block = row.copy_for_read()
+          method = ResolverManager.get_method_contract(block.resolver, call.method)
+          if method is None:
+            return {**ref, **await _external_read(block, call, len(calls))}, []
+          if method.returns_stored_bytes(block, call.arguments):
+            result, parts, uri = stored_delivery(call)
+          else:
+            result, parts, uri = content_delivery(
+              await method.invoke(block, call.arguments), call, block
+            )
+          return {**ref, "result": result, "resource": uri}, parts
+        except UnsupportedResolverCapability as error:
+          return {**ref, **_error("unavailable", str(error))}, []
+        except Exception as error:
+          code = (
+            "invalid_arguments" if isinstance(error, ResolverMethodInputError) else "failed"
+          )
+          return {**ref, **_error(code, read_failure_message(error))}, []
+
+      items = await asyncio.gather(*(invoke(i, call) for i, call in enumerate(calls)))
+      return _tool_result(
+        {"results": [result for result, _ in items]},
+        [part for _, parts in items for part in parts],
+      )
 
   def _register_management_tools(self, server: MCPServer) -> None:
     @server.tool(
@@ -1199,11 +1116,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           collection, id_=id, cursor=cursor, limit=limit, job_filters=job_filters
         )
       except ValueError:
-        return _tool_error(
-          "invalid_arguments",
-          "Invalid resource identity, cursor or filter",
-          reason="invalid_selector",
-        )
+        return _invalid("invalid_selector", "Invalid resource identity, cursor or filter")
       return _tool_result(payload)
 
     @server.tool(
@@ -1224,8 +1137,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="submit_lexical_maintenance",
       description=(
         "Submit one bounded lexical index Job. Maintain processes missing or stale "
-        "records; rebuild also refreshes existing records and can require external "
-        "content reads. Pass continue_from_job to resume a finished batch of the same "
+        "records. Rebuild also refreshes existing records. Both may read external "
+        "documents. Request media extraction separately with get_faithful_text. "
+        "Pass continue_from_job to resume a finished batch of the same "
         "operation. Submission creates a pending Job. Inspect its lifecycle, report "
         "and diagnostics with system_resources collection=jobs and the returned ID."
       ),
@@ -1274,7 +1188,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
           reason="job_schema",
         )
       except pydantic.ValidationError as error:
-        validation_reason(error)
+        record_safely(validation_reason, error)
         return _tool_error("invalid_continuation", "The recorded continuation is invalid")
       await JobManager.notify_worker()
       return _tool_result({"job": job_view(job)})

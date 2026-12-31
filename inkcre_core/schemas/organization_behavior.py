@@ -12,54 +12,40 @@ from inkcre_core.schemas.info_base.block import BlockID, ResolverType
 from inkcre_core.schemas.info_base.relation import RelationID
 
 
-class BehaviorAgentConfig(pydantic.BaseModel):
+class BehaviorAgentConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Deployment selection of one purpose-built Agent definition."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   agent: int
 
 
-class RelationWriteResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RelationWriteResult(pydantic.BaseModel, extra="forbid", frozen=True):
   relation_id: RelationID
   created: bool
 
 
-class CandidateWriteResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class CandidateWriteResult(pydantic.BaseModel, extra="forbid", frozen=True):
   descriptor_block_id: BlockID
   relation_id: RelationID
   created: bool
 
 
-class SupersessionProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SupersessionProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   successor_block_id: BlockID
   predecessor_block_id: BlockID
 
 
-class RefinementProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RefinementProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   refinement_block_id: BlockID
   predecessor_block_id: BlockID
 
 
-class EvidenceStanceProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EvidenceStanceProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   evidence_block_id: BlockID
   assertion_block_id: BlockID
   stance: typing.Literal["supports", "challenges"]
 
 
-class SynthesisProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SynthesisProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   text: str
   source_block_ids: tuple[BlockID, ...] = pydantic.Field(
     min_length=2, description="Actual contributing sources, not all inspected context."
@@ -83,18 +69,14 @@ class SynthesisProposal(pydantic.BaseModel):
     return value
 
 
-class SynthesisWriteResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SynthesisWriteResult(pydantic.BaseModel, extra="forbid", frozen=True):
   synthesis_block_id: BlockID
   synthesis_created: bool
   basis: tuple[RelationWriteResult, ...]
   edited: RelationWriteResult | None = None
 
 
-class ExistingReferentAnchorProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExistingReferentAnchorProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   source_block_id: BlockID
   selected_text: str = pydantic.Field(
     description="Minimal sufficient referring fragment from the source."
@@ -109,32 +91,24 @@ class ExistingReferentAnchorProposal(pydantic.BaseModel):
     return value
 
 
-class ExistingReferentAnchorResult(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class ExistingReferentAnchorResult(pydantic.BaseModel, extra="forbid", frozen=True):
   fragment_block_id: BlockID
   fragment_created: bool
   has_mention: RelationWriteResult | None
   refers_to: RelationWriteResult
 
 
-class DuplicateAssertionProposal(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class DuplicateAssertionProposal(pydantic.BaseModel, extra="forbid", frozen=True):
   left_block_id: BlockID
   right_block_id: BlockID
 
 
-class RecordOrganizationCandidateInput(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class RecordOrganizationCandidateInput(pydantic.BaseModel, extra="forbid", frozen=True):
   block_id: BlockID
   behavior: ResolverType
 
 
-class SupersessionLineage(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SupersessionLineage(pydantic.BaseModel, extra="forbid", frozen=True):
   graph: GraphModel
   current_block_ids: tuple[BlockID, ...]
   truncated: bool

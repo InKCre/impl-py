@@ -19,25 +19,22 @@ from inkcre_core.database_contract.jobs import (
   SourceCollectParameters,
   SourceBackfillParameters,
 )
+from inkcre_core.schemas import fields
 from inkcre_core.schemas.info_base.block import BlockID
 from inkcre_core.schemas.info_base.storage import StorageID
 
 SourceID: typing.TypeAlias = int
 
 
-class SourceCreateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class SourceCreateForm(pydantic.BaseModel, extra="forbid"):
   type: str
   nickname: str | None = None
   config: dict = pydantic.Field(default_factory=dict)
   storage: StorageID | None = None
 
 
-class SourceUpdateForm(pydantic.BaseModel):
+class SourceUpdateForm(pydantic.BaseModel, extra="forbid"):
   """Only submitted fields are written; config is replaced, not deep-merged."""
-
-  model_config = pydantic.ConfigDict(extra="forbid")
 
   nickname: str | None = None
   config: dict = pydantic.Field(default_factory=dict)
@@ -70,30 +67,16 @@ class CollectAtType(sqlmodel.TypeDecorator):
 class SourceTypesModel(sqlmodel.SQLModel, table=True):
   __tablename__: str = "sources_types"  # type: ignore
 
-  id: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True))
+  id: str = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
   """Type of source.
 
     An absolute import path to the module where souce class at.
     """
   description: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text))
   """Description of this source type."""
-  config_schema: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default=dict,
-  )
-  collect_config_schema: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default=dict,
-  )
-  backfill_config_schema: dict | None = sqlmodel.Field(
+  config_schema: dict[str, object] = fields.json_object()
+  collect_config_schema: dict[str, object] = fields.json_object()
+  backfill_config_schema: dict[str, object] | None = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.dialects.postgresql.JSONB,
       nullable=True,
@@ -105,10 +88,7 @@ class SourceTypesModel(sqlmodel.SQLModel, table=True):
 class SourceModel(sqlmodel.SQLModel, table=True):
   __tablename__: str = "sources"  # type: ignore
 
-  id: Opt[SourceID] = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Integer, primary_key=True, autoincrement=True),
-    default=None,
-  )
+  id: Opt[SourceID] = fields.serial_id()
   type: str = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.Text,
@@ -120,18 +100,8 @@ class SourceModel(sqlmodel.SQLModel, table=True):
     An absolute import path to the module where souce class at.
     When delete a source type, all sources of this type will be deleted too.
     """
-  nickname: Opt[str] = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  config: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default=dict,
-  )
+  nickname: Opt[str] = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  config: dict = fields.json_object()
   storage: Opt[StorageID] = sqlmodel.Field(
     default=None,
     sa_column=sqlalchemy.Column(
@@ -149,29 +119,8 @@ class SourceModel(sqlmodel.SQLModel, table=True):
       unique=True,
     ),
   )
-  state: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default_factory=dict,
-  )
+  state: dict = fields.json_object()
   """Store source-specific state (e.g., last_uid for mail,
     latest_tweet_id for twitter)."""
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()

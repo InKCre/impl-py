@@ -4,13 +4,11 @@ import pydantic
 
 from .inspection import decode_text, decode_unicode_bytes
 from .label import format_label
-from .main import Resolver, TextProjectionContext
+from .main import Draftable, Resolver, TextProjectionContext
 
 
-class TextDraftInput(pydantic.BaseModel):
+class TextDraftInput(pydantic.BaseModel, extra="forbid", frozen=True):
   """Resolver-native input for drafting one plain-text Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   text: str
 
@@ -20,9 +18,10 @@ class TextPage(pydantic.BaseModel):
   next_offset: int | None
 
 
-class TextResolver(Resolver[str, str | bytes], rso_type="core.text.v1"):
+class TextResolver(
+  Resolver[str, str | bytes], Draftable[TextDraftInput], rso_type="core.text.v1"
+):
   draft_description = "Create one ordinary plain-text semantic content Block."
-  draft_input_model = TextDraftInput
 
   @classmethod
   def create_graph(cls, input: str | TextDraftInput):

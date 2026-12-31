@@ -5,6 +5,7 @@ import sqlalchemy
 import sqlmodel
 from pydantic import PrivateAttr
 from typing import Optional as Opt
+from inkcre_core.schemas import fields
 from .storage import StorageID
 
 ResolverType: typing.TypeAlias = str
@@ -14,14 +15,15 @@ Extension resolvers should follows `extensions.{extension_id}.{resolver_name}` p
 """
 BlockID: typing.TypeAlias = int
 HydratedContent: typing.TypeAlias = str | bytes
+# Use the declared serializers in every transport. Python mode retains nested bytes.
+CONTENT_VALUE = pydantic.TypeAdapter(object)
+MediaModality: typing.TypeAlias = typing.Literal["image", "audio", "video"]
 ResolverTV = typing.TypeVar("ResolverTV", bound="ResolverType")
 """Resolver type variable"""
 
 
-class FileMetadata(pydantic.BaseModel):
+class FileMetadata(pydantic.BaseModel, extra="forbid", frozen=True, strict=True):
   """Optional file attributes for a block's own content."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True, strict=True)
 
   filename: str | None = None
   media_type: str | None = None
@@ -49,11 +51,17 @@ class FileMetadata(pydantic.BaseModel):
     ).model_dump_json()
 
 
-class _FileContent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", strict=True)
-
+class _FileContent(pydantic.BaseModel, extra="forbid", strict=True):
   pointer: str
-  file_metadata: dict[str, typing.Any]
+  file_metadata: dict[str, object]
+
+
+class BlockMetadata(typing.NamedTuple):
+  id: BlockID
+  resolver: ResolverType
+  storage: StorageID | None
+  created_at: datetime.datetime | None
+  updated_at: datetime.datetime | None
 
 
 class BlockForm(sqlmodel.SQLModel):
@@ -69,12 +77,8 @@ class BlockForm(sqlmodel.SQLModel):
       nullable=True,
     ),
   )
-  resolver: ResolverType = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  content: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
+  resolver: ResolverType = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  content: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
   """Content of the block.
 
   Block content stored as text in database.
@@ -113,6 +117,9 @@ class BlockForm(sqlmodel.SQLModel):
     return file.pointer if file is not None else self.content
 
 
+type _Hydration = tuple[tuple[StorageID | None, str], HydratedContent]
+
+
 class BlockModel(BlockForm, table=True):
   __tablename__ = "blocks"  # type: ignore
   __table_args__ = (
@@ -120,27 +127,33 @@ class BlockModel(BlockForm, table=True):
     sqlalchemy.Index("blocks_storage_id_idx", "storage", "id"),
   )
 
-  id: Opt[BlockID] = sqlmodel.Field(
-    sa_column=sqlmodel.Column(sqlmodel.Integer, primary_key=True, autoincrement=True),
-    default=None,
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  id: Opt[BlockID] = fields.serial_id()
+  created_at: datetime.datetime = fields.current_timestamp(nullable=True)
+  updated_at: datetime.datetime = fields.current_timestamp(nullable=True)
 
-  _hydrated_content: HydratedContent | None = PrivateAttr(default=None)
-  _hydrated_content_source: tuple[StorageID | None, str] | None = PrivateAttr(default=None)
+  _hydrated: _Hydration | None = PrivateAttr(default=None)
+
+  @classmethod
+  def from_form(cls, form: BlockForm) -> typing.Self:
+    """Only producer fields belong on a new row, never a graph-local or persisted ID."""
+    return cls(
+      storage=form.storage,
+      resolver=form.resolver,
+      content=form.content,
+    )
+
+  def copy_for_read(self) -> "BlockModel":
+    """Preserve nullable timestamps. Each call owns its ORM state and byte cache."""
+    return BlockModel(**self.model_dump())
+
+  @property
+  def cached_hydrated_content(self) -> HydratedContent | None:
+    """Only the original for this exact pointer on this instance, without I/O."""
+    # SQLAlchemy loads rows without running the model initializer.
+    cached: _Hydration | None = (self.__pydantic_private__ or {}).get("_hydrated")
+    if cached is not None and cached[0] == (self.storage, self.storage_pointer):
+      return cached[1]
+    return None
 
   async def get_hydrated_content(self, *, refresh: bool = False) -> HydratedContent:
     """Return inline content or bytes loaded through the configured storage.
@@ -148,18 +161,10 @@ class BlockModel(BlockForm, table=True):
     The cache belongs only to this block instance. It is keyed by the persisted
     storage pointer fields and is replaced when ``refresh`` is requested.
     """
-    source = (self.storage, self.storage_pointer)
-    private_state = self.__pydantic_private__
-    if private_state is None:
-      private_state = {}
-      object.__setattr__(self, "__pydantic_private__", private_state)
-    if (
-      not refresh
-      and private_state.get("_hydrated_content_source") == source
-      and private_state.get("_hydrated_content") is not None
-    ):
-      return typing.cast(HydratedContent, private_state["_hydrated_content"])
+    if not refresh and (cached := self.cached_hydrated_content) is not None:
+      return cached
 
+    source = (self.storage, self.storage_pointer)
     if self.storage is None:
       hydrated_content: HydratedContent = self.content
     else:
@@ -174,8 +179,7 @@ class BlockModel(BlockForm, table=True):
         )
       hydrated_content = stored_content
 
-    private_state["_hydrated_content"] = hydrated_content
-    private_state["_hydrated_content_source"] = source
+    self._hydrated = source, hydrated_content
     return hydrated_content
 
   def release_hydrated_content(self) -> None:
@@ -189,4 +193,15 @@ class BlockModel(BlockForm, table=True):
     from inkcre_core.business.info_base.resolver import ResolverManager
 
     resolver = ResolverManager.get(self)
-    return await resolver.get_text()
+    return await resolver.get_text(materialize_missing=False)
+
+
+def _block_link(block: BlockModel) -> dict[str, typing.Any]:
+  """Send a navigation target, keeping the actual Block available to local readers."""
+  link = block.model_dump(exclude={"content"})
+  if (metadata := block.file_metadata) is not None:
+    link["file_metadata"] = metadata.model_dump(mode="json")
+  return link
+
+
+BlockLink = typing.Annotated[BlockModel, pydantic.PlainSerializer(_block_link)]

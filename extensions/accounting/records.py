@@ -8,9 +8,7 @@ from .domain import VoucherState
 from .migration import OpeningTrial, PriorYearComparison
 
 
-class Record(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class Record(BaseModel, extra="allow"):
   id: int
 
 
@@ -33,9 +31,7 @@ class AccountRecord(NamedRecord):
   parent_id: int | None
 
 
-class BalanceValues(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BalanceValues(BaseModel, extra="allow"):
   opening: str
   debit: str
   credit: str
@@ -56,7 +52,7 @@ class VoucherCounts(BaseModel):
 class ExcludedTrialDraft(BaseModel):
   id: int
   date: str
-  reason: Literal["held", "excluded", "incomplete_amounts"]
+  reason: Literal["held", "excluded", "incomplete_amounts", "unposted_transfer"]
 
 
 BalanceBasis = Literal[
@@ -167,7 +163,8 @@ class ReportLine(BaseModel):
     default_factory=list, description="Account IDs directly matched by the row's rules."
   )
   comparison: str | None = Field(
-    default=None, description="Exact comparison-column amount."
+    default=None,
+    description="Exact comparison amount if supported. Missing means unknown.",
   )
   draft_difference: str | None = Field(
     default=None, description="Trial amount minus posted amount, when including drafts."
@@ -183,9 +180,7 @@ class ReportLine(BaseModel):
   )
 
 
-class ReportCheck(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class ReportCheck(BaseModel, extra="allow"):
   key: str
   ok: bool
   difference: str = Field(
@@ -200,9 +195,7 @@ class ReportCheck(BaseModel):
   right_value: str | None = None
 
 
-class Report(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class Report(BaseModel, extra="allow"):
   definition: ReportDefinition
   period: str
   rows: list[ReportLine]
@@ -228,9 +221,7 @@ class IssuedReport(Report, IssueReceipt):
   pass
 
 
-class PeriodStatus(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class PeriodStatus(BaseModel, extra="allow"):
   key: str
   closed: bool
   accepts_postings: bool
@@ -362,9 +353,7 @@ class BillPreviewSummary(BaseModel):
   token: str
 
 
-class BillReviewItem(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillReviewItem(BaseModel, extra="allow"):
   id: int
   source: str
   at: str
@@ -378,18 +367,14 @@ class BillReviewItem(BaseModel):
   status_file: int | None
 
 
-class BillProposalLine(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillProposalLine(BaseModel, extra="allow"):
   account_id: int
   side: Literal["debit", "credit"]
   value: str
   memo: str
 
 
-class BillProposal(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillProposal(BaseModel, extra="allow"):
   date: str
   memo: str
   reference: str
@@ -402,9 +387,7 @@ class BillDuplicate(BaseModel):
   vouchers: list[int]
 
 
-class BillReviewRow(BaseModel):
-  model_config = ConfigDict(extra="allow")
-
+class BillReviewRow(BaseModel, extra="allow"):
   date: str
   status: Literal[
     "pending", "ready", "draft", "held", "excluded", "posted", "ignored", "link"

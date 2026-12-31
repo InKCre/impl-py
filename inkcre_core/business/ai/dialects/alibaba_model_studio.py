@@ -3,11 +3,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Unpack
 
-import pydantic
 from opentelemetry import trace
 from opentelemetry.trace import INVALID_SPAN
 
-from inkcre_core.libs.obsrv.telemetry import is_enabled
+from inkcre_core.libs.obsrv.telemetry import is_enabled, record_safely
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AssistantMessage,
@@ -28,11 +27,11 @@ from inkcre_core.schemas.ai import (
 
 from ..contracts import AIOutputContractError
 from ..main import AIManager
-from ..telemetry import record_response_usage
 from .openai_compatible import (
   _ToolOptions,
   OpenAICompatibleConfig,
   OpenAICompatibleDialect,
+  openai_request,
   parse_tool_call,
 )
 
@@ -61,10 +60,7 @@ def _is_qwen_omni(model: str) -> bool:
   return model.startswith("qwen") and "-omni-" in model
 
 
-@AIManager.register_dialect(
-  "core.alibaba-model-studio.v1",
-  config_model=OpenAICompatibleConfig,
-)
+@AIManager.register_dialect("core.alibaba-model-studio.v1")
 class AlibabaModelStudioDialect(OpenAICompatibleDialect):
   """Translate canonical chat through Model Studio's multimodal extensions."""
 
@@ -93,7 +89,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     tools: Sequence[FunctionTool],
@@ -103,7 +99,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       config,
       native_model_id,
       messages,
-      operation_name="chat",
+      capability="chat",
       modalities=["text"],
       **self._tool_options(tools, tool_choice),
     )
@@ -120,21 +116,20 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
 
   async def _stream_chat(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     messages: Sequence[Message],
     *,
-    operation_name: str,
+    capability: Literal["chat", "ocr", "transcription"],
     **options: Unpack[_StreamOptions],
   ) -> tuple[str, dict[int, _StreamCall]]:
-    client = self._client_factory(self._config(config))
-    span = trace.get_current_span() if is_enabled() else INVALID_SPAN
-    span.set_attribute("gen_ai.request.stream", True)
-    started = time.monotonic()
-    usage = None
-    finish_reasons: list[str] = []
-    first_chunk = True
-    try:
+    client = self._client_factory(config)
+    async with openai_request(client, capability) as observation:
+      span = (
+        record_safely(trace.get_current_span) if is_enabled() else None
+      ) or INVALID_SPAN
+      record_safely(span.set_attribute, "gen_ai.request.stream", True)
+      started = time.monotonic()
       stream = await client.chat.completions.create(
         model=native_model_id,
         messages=self._message_params(messages),
@@ -144,41 +139,44 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       )
       text_parts: list[str] = []
       calls: dict[int, _StreamCall] = {}
-      active_slots: dict[int, int] = {}
+      active: dict[int, _StreamCall] = {}
+      next_slot = 0
       async for chunk in stream:
-        if first_chunk:
-          span.set_attribute(
-            "gen_ai.response.time_to_first_chunk", time.monotonic() - started
+        if started is not None:
+          record_safely(
+            span.set_attribute,
+            "gen_ai.response.time_to_first_chunk",
+            time.monotonic() - started,
           )
-          first_chunk = False
-        usage = chunk.usage or usage
+          started = None
+        if chunk.usage is not None:
+          observation.usage = chunk.usage
         if not chunk.choices:
           continue
         if chunk.choices[0].finish_reason is not None:
-          finish_reasons = [chunk.choices[0].finish_reason]
+          observation.finish_reasons = [chunk.choices[0].finish_reason]
         delta = chunk.choices[0].delta
         if isinstance(delta.content, str):
           text_parts.append(delta.content)
         for call in delta.tool_calls or ():
-          raw_index = call.index
-          slot = active_slots.get(raw_index, raw_index)
-          if call.id and slot in calls and calls[slot].id and calls[slot].id != call.id:
-            slot = max(calls) + 1
-          active_slots[raw_index] = slot
-          current = calls.setdefault(slot, _StreamCall())
+          current = active.get(call.index)
+          if current is None or (call.id and current.id and current.id != call.id):
+            # Only the provider's index identifies a continuation. Reused indices
+            # append to the result without claiming a new index in the stream.
+            slot = call.index if call.index not in calls else next_slot
+            next_slot = max(next_slot, slot + 1)
+            current = _StreamCall()
+            active[call.index] = calls[slot] = current
           current.id = call.id or current.id
           if call.function is not None:
             current.name += call.function.name or ""
             current.arguments += call.function.arguments or ""
-    finally:
-      record_response_usage(operation_name, usage, finish_reasons)
-      await client.close()
 
     return "".join(text_parts), calls
 
   async def transcribe(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     audio: AudioContentPart,
     *,
@@ -211,14 +209,14 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       config,
       native_model_id,
       messages,
-      operation_name="transcription",
+      capability="transcription",
       **options,
     )
     return TranscriptionResult(text=text.strip())
 
   async def ocr(
     self,
-    config: pydantic.BaseModel,
+    config: OpenAICompatibleConfig,
     native_model_id: str,
     image: ImageContentPart,
     *,
@@ -238,7 +236,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       config,
       native_model_id,
       messages,
-      operation_name="ocr",
+      capability="ocr",
       **options,
     )
     text = text.strip()

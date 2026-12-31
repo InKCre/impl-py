@@ -19,17 +19,14 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 
 from inkcre_core.libs.obsrv.telemetry import get_export_connection
 
+from .validation import bounded_body, http_error
+
 
 ROUTER = fastapi.APIRouter(prefix="/telemetry", tags=["telemetry"])
-_REQUESTS = {
-  "traces": ExportTraceServiceRequest,
-  "logs": ExportLogsServiceRequest,
-  "metrics": ExportMetricsServiceRequest,
-}
-_RESPONSES = {
-  "traces": ExportTraceServiceResponse,
-  "logs": ExportLogsServiceResponse,
-  "metrics": ExportMetricsServiceResponse,
+_MESSAGES = {
+  "traces": (ExportTraceServiceRequest, ExportTraceServiceResponse),
+  "logs": (ExportLogsServiceRequest, ExportLogsServiceResponse),
+  "metrics": (ExportMetricsServiceRequest, ExportMetricsServiceResponse),
 }
 _MAX_BYTES = 256 * 1024
 _MAX_IN_FLIGHT = 4
@@ -61,16 +58,11 @@ async def export_telemetry(
   _in_flight += 1
   try:
     async with asyncio.timeout(timeout + 2):
-      body = bytearray()
-      async for chunk in request.stream():
-        if len(body) + len(chunk) > _MAX_BYTES:
-          raise fastapi.HTTPException(413, "Telemetry request exceeds 256 KiB")
-        body.extend(chunk)
-      message = _REQUESTS[signal]()
-      try:
-        message.ParseFromString(bytes(body))
-      except DecodeError as error:
-        raise fastapi.HTTPException(400, "Invalid OTLP request") from error
+      body = await bounded_body(request, _MAX_BYTES, "Telemetry request exceeds 256 KiB")
+      request_type, response_type = _MESSAGES[signal]
+      message = request_type()
+      with http_error(400, DecodeError, detail="Invalid OTLP request"):
+        message.ParseFromString(body)
 
       headers = {
         **{
@@ -87,13 +79,9 @@ async def export_telemetry(
         )
       if response.status_code not in (200, 204):
         raise fastapi.HTTPException(502, "Telemetry destination did not accept the batch")
-      exported = _RESPONSES[signal]()
-      try:
+      exported = response_type()
+      with http_error(502, DecodeError, detail="Invalid telemetry destination response"):
         exported.ParseFromString(response.content)
-      except DecodeError as error:
-        raise fastapi.HTTPException(
-          502, "Invalid telemetry destination response"
-        ) from error
       return fastapi.Response(exported.SerializeToString(), media_type=media_type)
   except (TimeoutError, httpx.HTTPError) as error:
     raise fastapi.HTTPException(502, "Telemetry forwarding did not complete") from error

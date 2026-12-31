@@ -3,6 +3,8 @@ import uuid
 import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
+
+from inkcre_core.schemas import fields
 from typing import Optional as Opt
 
 
@@ -31,43 +33,22 @@ class StorageBlobModel(sqlmodel.SQLModel, table=True):
 class StorageTypesModel(sqlmodel.SQLModel, table=True):
   __tablename__: str = "storage_types"  # type: ignore
 
-  id: StorageTypeID = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
+  id: StorageTypeID = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
   """Type of storage.
 
   A custom string to identify the storage type.
   For extension storages, must follow `extensions.{extension_id}.{type}` format.
   """
-  description: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
+  description: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
   """Description of this storage type."""
-  config_schema: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default=dict,
-  )
-  writable: bool = sqlmodel.Field(
-    default=False,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean,
-      nullable=False,
-      server_default=sqlalchemy.false(),
-    ),
-  )
+  config_schema: dict[str, object] = fields.json_object()
+  writable: bool = fields.flag(default=False)
 
 
 class StorageModel(sqlmodel.SQLModel, table=True):
   __tablename__: str = "storages"  # type: ignore
 
-  id: Opt[StorageID] = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Integer, primary_key=True, autoincrement=True),
-    default=None,
-  )
+  id: Opt[StorageID] = fields.serial_id()
   type: str = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.Text,
@@ -80,15 +61,5 @@ class StorageModel(sqlmodel.SQLModel, table=True):
     An absolute import path to the module where storage class at.
     When delete a storage type, all storages of this type will be deleted too.
     """
-  nickname: Opt[str] = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  config: dict = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-      nullable=False,
-    ),
-    default=dict,
-  )
+  nickname: Opt[str] = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  config: dict = fields.json_object()

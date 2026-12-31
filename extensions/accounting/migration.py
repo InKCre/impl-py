@@ -39,7 +39,7 @@ class PriorYearComparison(Input):
 
 async def require_source(graph: Graph, book: int, evidence: list[int]) -> None:
   await graph.require_references(book, evidence, ())
-  missing = set(evidence) - await graph.known_ids(evidence)
+  missing = set(evidence) - await graph.uow.blocks.existing_ids(evidence)
   if missing:
     fail("evidence", "source blocks must exist", 404, ids=sorted(missing))
 

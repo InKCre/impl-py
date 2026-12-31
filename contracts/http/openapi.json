@@ -397,9 +397,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Create Relation Relations Post"
+                  "$ref": "#/components/schemas/RelationModel"
                 }
               }
             }
@@ -443,8 +441,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "type": "object",
-                    "additionalProperties": true
+                    "$ref": "#/components/schemas/RelationModel"
                   },
                   "title": "Response Get Relations By Block Relations By Block  Block Id  Get"
                 }
@@ -927,7 +924,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InstalledExtension"
+                  "$ref": "#/components/schemas/ExtensionInfo"
                 }
               }
             }
@@ -988,7 +985,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InstalledExtension"
+                  "$ref": "#/components/schemas/ExtensionInfo"
                 }
               }
             }
@@ -1341,7 +1338,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceModel"
+                  "$ref": "#/components/schemas/SourceInfo"
                 }
               }
             }
@@ -1433,7 +1430,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceModel"
+                  "$ref": "#/components/schemas/SourceInfo"
                 }
               }
             }
@@ -3082,9 +3079,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Block Neighborhood Blocks  Block Id  Neighborhood Get"
+                  "$ref": "#/components/schemas/BlockNeighborhood"
                 }
               }
             }
@@ -3126,9 +3121,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Relation Neighborhood Relations  Relation Id  Neighborhood Get"
+                  "$ref": "#/components/schemas/RelationNeighborhood"
                 }
               }
             }
@@ -3169,9 +3162,26 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Graph Path Graph Path Post"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PathFound"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PathNotFound"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PathLimitReached"
+                    }
+                  ],
+                  "title": "Response Graph Path Graph Path Post",
+                  "discriminator": {
+                    "propertyName": "status",
+                    "mapping": {
+                      "found": "#/components/schemas/PathFound",
+                      "not_found": "#/components/schemas/PathNotFound",
+                      "limit_reached": "#/components/schemas/PathLimitReached"
+                    }
+                  }
                 }
               }
             }
@@ -3212,9 +3222,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Graph Components Graph Components Post"
+                  "$ref": "#/components/schemas/ConnectedComponentsResult"
                 }
               }
             }
@@ -4026,7 +4034,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeploymentConfigView"
+                  "$ref": "#/components/schemas/ConfigInfo"
                 }
               }
             }
@@ -4078,7 +4086,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeploymentConfigView"
+                  "$ref": "#/components/schemas/ConfigInfo"
                 }
               }
             }
@@ -4319,7 +4327,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/SinkModel"
+                    "$ref": "#/components/schemas/SinkInfo"
                   },
                   "type": "array",
                   "title": "Response List Sinks Sinks Get"
@@ -4351,7 +4359,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4480,7 +4488,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4522,7 +4530,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4564,7 +4572,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -5016,6 +5024,35 @@
         ],
         "title": "BlockModel"
       },
+      "BlockNeighborhood": {
+        "properties": {
+          "focal_block": {
+            "type": "integer",
+            "title": "Focal Block"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "focal_block",
+          "graph"
+        ],
+        "title": "BlockNeighborhood"
+      },
       "BlockQueryFilters": {
         "properties": {
           "resolver": {
@@ -5108,6 +5145,97 @@
           "output_modalities"
         ],
         "title": "ChatCapability"
+      },
+      "ConfigInfo": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "schema": {
+            "type": "string",
+            "title": "Schema"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "schema",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ConfigInfo"
+      },
+      "ConnectedComponentsResult": {
+        "properties": {
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectedSeedComponent"
+            },
+            "type": "array",
+            "title": "Components"
+          },
+          "proof_graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "missing_seed_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Missing Seed Block Ids"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "components",
+          "proof_graph",
+          "missing_seed_block_ids",
+          "truncated"
+        ],
+        "title": "ConnectedComponentsResult",
+        "description": "Bounded seed partition plus an endpoint-closed spanning proof."
+      },
+      "ConnectedSeedComponent": {
+        "properties": {
+          "seed_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Seed Block Ids"
+          },
+          "member_block_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Member Block Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "seed_block_ids",
+          "member_block_ids"
+        ],
+        "title": "ConnectedSeedComponent",
+        "description": "One observed undirected component containing one or more input seeds."
       },
       "CronForm": {
         "properties": {
@@ -5481,6 +5609,31 @@
           "id"
         ],
         "title": "EntityReference"
+      },
+      "ExtensionInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "nickname"
+        ],
+        "title": "ExtensionInfo"
       },
       "ExtensionPeerStatus": {
         "properties": {
@@ -6095,6 +6248,32 @@
         "title": "GraphForm",
         "description": "Flat command for adding arbitrarily connected Blocks and Relations."
       },
+      "GraphModel": {
+        "properties": {
+          "blocks": {
+            "items": {
+              "$ref": "#/components/schemas/BlockModel"
+            },
+            "type": "array",
+            "title": "Blocks"
+          },
+          "relations": {
+            "items": {
+              "$ref": "#/components/schemas/RelationModel"
+            },
+            "type": "array",
+            "title": "Relations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "blocks",
+          "relations"
+        ],
+        "title": "GraphModel",
+        "description": "Endpoint-closed persisted graph read model."
+      },
       "GraphPathForm": {
         "properties": {
           "from_block_id": {
@@ -6152,21 +6331,21 @@
             "type": "string",
             "title": "Content"
           },
-          "from_": {
+          "from_block_id": {
             "type": "integer",
-            "title": "From"
+            "title": "From Block Id"
           },
-          "to_": {
+          "to_block_id": {
             "type": "integer",
-            "title": "To"
+            "title": "To Block Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "content",
-          "from_",
-          "to_"
+          "from_block_id",
+          "to_block_id"
         ],
         "title": "GraphRelationForm",
         "description": "A Relation declaration over the GraphForm signed Block-ID namespace."
@@ -7012,6 +7191,67 @@
         ],
         "title": "ObservationStatus"
       },
+      "PathFound": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "found",
+            "title": "Status",
+            "default": "found"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          },
+          "block_path": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Block Path"
+          },
+          "relation_path": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Relation Path"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "graph",
+          "block_path",
+          "relation_path"
+        ],
+        "title": "PathFound"
+      },
+      "PathLimitReached": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "limit_reached",
+            "title": "Status",
+            "default": "limit_reached"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PathLimitReached"
+      },
+      "PathNotFound": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "not_found",
+            "title": "Status",
+            "default": "not_found"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PathNotFound"
+      },
       "PostgreSQLPosition": {
         "properties": {
           "backend": {
@@ -7224,24 +7464,82 @@
             "type": "string",
             "title": "Content"
           },
-          "from_": {
+          "from_block_id": {
             "type": "integer",
-            "title": "From"
+            "title": "From Block Id"
           },
-          "to_": {
+          "to_block_id": {
             "type": "integer",
-            "title": "To"
+            "title": "To Block Id"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "content",
-          "from_",
-          "to_"
+          "from_block_id",
+          "to_block_id"
         ],
         "title": "RelationCreateForm",
         "description": "Standalone Relation creation command with persisted Block endpoints."
+      },
+      "RelationModel": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "from_block_id": {
+            "type": "integer",
+            "title": "From Block Id",
+            "default": 0
+          },
+          "to_block_id": {
+            "type": "integer",
+            "title": "To Block Id",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "title": "RelationModel"
+      },
+      "RelationNeighborhood": {
+        "properties": {
+          "focal_relation": {
+            "type": "integer",
+            "title": "Focal Relation"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphModel"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "focal_relation",
+          "graph"
+        ],
+        "title": "RelationNeighborhood"
       },
       "RelationUpdateForm": {
         "properties": {
@@ -7498,6 +7796,45 @@
         ],
         "title": "SinkCreateForm"
       },
+      "SinkInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          },
+          "enabled": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "nickname",
+          "enabled"
+        ],
+        "title": "SinkInfo"
+      },
       "SinkModel": {
         "properties": {
           "id": {
@@ -7609,6 +7946,72 @@
           "type"
         ],
         "title": "SourceCreateForm"
+      },
+      "SourceInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          },
+          "storage": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage"
+          },
+          "block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "nickname",
+          "storage",
+          "block",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SourceInfo"
       },
       "SourceModel": {
         "properties": {

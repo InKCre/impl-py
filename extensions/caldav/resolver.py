@@ -134,7 +134,7 @@ async def compose_resource(block: BlockModel, uow: GraphUnitOfWork) -> ResourceC
   for relation in await uow.relations.get(block.id, include_in=False):
     if not relation.content.startswith(PROPERTY_PREFIX):
       continue
-    target = await uow.blocks.get(relation.to_)
+    target = await uow.blocks.get(relation.to_block_id)
     if target is None:
       raise LookupError("DAV property target is missing")
     properties.append(

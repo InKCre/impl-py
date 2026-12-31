@@ -6,7 +6,6 @@ import uuid
 from pydantic import (
   AwareDatetime,
   BaseModel,
-  ConfigDict,
   Field,
   JsonValue,
   field_validator,
@@ -20,8 +19,7 @@ EVENT_KEY = "inkcre.event.name"
 ID_KEY = "inkcre.record.id"
 
 
-class ObservationRecord(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationRecord(BaseModel, extra="forbid"):
   id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=1, max_length=128)
   timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
   kind: RecordKind = "log"
@@ -64,15 +62,13 @@ def nanoseconds(value: datetime) -> int:
   return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
 
 
-class PostgreSQLPosition(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class PostgreSQLPosition(BaseModel, extra="forbid"):
   backend: Literal["postgresql"] = "postgresql"
   timestamp: AwareDatetime
   id: int = Field(strict=True, gt=0, lt=2**63)
 
 
-class LokiPosition(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class LokiPosition(BaseModel, extra="forbid"):
   backend: Literal["loki"] = "loki"
   # Preserve nanoseconds across JavaScript clients.
   timestamp_ns: str = Field(pattern=r"^-?[0-9]{1,19}$")
@@ -82,8 +78,7 @@ class LokiPosition(BaseModel):
 type ObservationPosition = PostgreSQLPosition | LokiPosition
 
 
-class ObservationQuery(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationQuery(BaseModel, extra="forbid"):
   since: datetime
   until: datetime
   limit: int = Field(default=100, ge=1, le=500)
@@ -140,8 +135,7 @@ class ObservationStatus(BaseModel):
   error: str | None
 
 
-class ObservationRequest(BaseModel):
-  model_config = ConfigDict(extra="forbid")
+class ObservationRequest(BaseModel, extra="forbid"):
   action: Literal["status", "query", "ingest"]
   expected_backend: BackendName | None = None
   query: ObservationQuery | None = None

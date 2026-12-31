@@ -3,17 +3,22 @@ from opentelemetry.context import Context
 from opentelemetry.trace import Link
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from opentelemetry import trace
-from .telemetry import emit_event, is_enabled
+from .telemetry import emit_event, is_enabled, record_safely
 
 PROPAGATOR = TraceContextTextMapPropagator()
 
 
 def inject_context() -> dict[str, str]:
   """Inject only standard Trace Context when this runtime explicitly enabled telemetry."""
-  carrier: dict[str, str] = {}
-  if is_enabled():
+  if not is_enabled():
+    return {}
+
+  def inject() -> dict[str, str]:
+    carrier: dict[str, str] = {}
     PROPAGATOR.inject(carrier)
-  return carrier
+    return carrier
+
+  return record_safely(inject) or {}
 
 
 def submission_context() -> dict[str, str | None]:
@@ -37,14 +42,18 @@ def extract_context(carrier: Mapping[str, str]) -> Context:
     for key in ("traceparent", "tracestate")
     if (value := carrier.get(key)) is not None and len(value.encode("utf-8")) <= 512
   }
-  return PROPAGATOR.extract(bounded, context=Context())
+  return record_safely(PROPAGATOR.extract, bounded, context=Context()) or Context()
 
 
 def submission_links(parent: str | None, state: str | None) -> tuple[Link, ...]:
-  carrier = {}
-  if parent is not None:
-    carrier["traceparent"] = parent
-  if state is not None:
-    carrier["tracestate"] = state
-  context = trace.get_current_span(extract_context(carrier)).get_span_context()
-  return (Link(context),) if context.is_valid else ()
+  if not is_enabled() or not parent:
+    return ()
+
+  def links() -> tuple[Link, ...]:
+    carrier = {"traceparent": parent}
+    if state is not None:
+      carrier["tracestate"] = state
+    context = trace.get_current_span(extract_context(carrier)).get_span_context()
+    return (Link(context),) if context.is_valid else ()
+
+  return record_safely(links) or ()

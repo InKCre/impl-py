@@ -7,9 +7,7 @@ class LocalFilesConfig(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid")
 
 
-class Extension(
-  ExtensionBase[LocalFilesConfig], ext_id="local-files", config_cls=LocalFilesConfig
-):
+class Extension(ExtensionBase[LocalFilesConfig], ext_id="local-files"):
   @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver as resolver_module  # noqa: F401

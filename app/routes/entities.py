@@ -1,67 +1,44 @@
-import typing
-
 import fastapi
 
-from inkcre_core.business.info_base import get_entity_records
+from inkcre_core.business.info_base.services import get_entity_metadata, get_entity_records
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.rest import EntitiesGetForm
-from inkcre_core.libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .content import CONTENT_RESPONSES, content_response
 
 
 ROUTER = fastapi.APIRouter(tags=["info-base"])
-LOGGER = get_logger().getChild(__name__)
-
-
-def relation_record(relation: RelationModel) -> dict[str, typing.Any]:
-  record = relation.model_dump(mode="json", exclude={"from_", "to_"})
-  return {**record, "from_block_id": relation.from_, "to_block_id": relation.to_}
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 
 
 @ROUTER.post("/entities/get", responses=CONTENT_RESPONSES)
 async def get_entities(body: EntitiesGetForm) -> fastapi.Response:
-  blocks, relations = await get_entity_records(
+  read = get_entity_metadata if body.content == "none" else get_entity_records
+  blocks, relations = await read(
     [ref.id for ref in body.entities if ref.type == "block"],
     [ref.id for ref in body.entities if ref.type == "relation"],
   )
-  results: list[dict[str, typing.Any]] = []
+  results: list[dict[str, object]] = []
   for ref in body.entities:
     record = blocks.get(ref.id) if ref.type == "block" else relations.get(ref.id)
-    correlation = ref.model_dump()
+    item = ref.model_dump()
+    results.append(item)
     if record is None:
-      results.append(
-        {
-          **correlation,
-          "error": {
-            "code": "not_found",
-            "message": f"{ref.type} {ref.id} not found",
-          },
-        }
-      )
-      continue
-    if isinstance(record, RelationModel):
-      projected = relation_record(record)
-      if body.content == "none":
-        projected.pop("content")
+      item["error"] = {"code": "not_found", "message": f"{ref.type} {ref.id} not found"}
+    elif not isinstance(record, (BlockModel, RelationModel)):
+      item.update(record._asdict())
+    elif isinstance(record, RelationModel) or body.content == "raw":
+      item.update(record.model_dump(mode="json"))
     else:
-      projected = record.model_dump(mode="json", exclude={"content"})
-      if body.content == "raw":
-        projected["content"] = record.content
-      elif body.content == "hydrated":
-        try:
-          projected["hydrated_content"] = await record.get_hydrated_content()
-        except Exception as error:
-          LOGGER.exception("Block hydration failed", extra={"block_id": ref.id})
-          results.append(
-            {
-              **correlation,
-              "error": {
-                "code": "content_read_failed",
-                "message": str(error),
-              },
-            }
-          )
-          continue
-    results.append({**correlation, **projected})
+      try:
+        value = await record.get_hydrated_content()
+      except Exception as error:
+        LOGGER.exception("Block hydration failed", extra={"block_id": ref.id})
+        item["error"] = {"code": "content_read_failed", "message": str(error)}
+      else:
+        item.update(
+          record.model_dump(mode="json", exclude={"content"}), hydrated_content=value
+        )
   return await content_response(results)

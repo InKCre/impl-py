@@ -4,6 +4,7 @@ import socket
 
 import aiohttp
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 import pytest
 
 from inkcre_core.business.source import webpage
@@ -36,12 +37,8 @@ def serve_page(monkeypatch):
 
       application = web.Application()
       application.router.add_get("/{path:.*}", respond)
-      runner = web.AppRunner(application)
-      await runner.setup()
-      try:
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        _, port = runner.addresses[0]
+      async with TestServer(application) as server:
+        port = server.port
         loop = asyncio.get_running_loop()
         connect_local = loop.sock_connect
 
@@ -61,8 +58,6 @@ def serve_page(monkeypatch):
         monkeypatch.setattr(loop, "getaddrinfo", resolve)
         monkeypatch.setattr(loop, "sock_connect", connect)
         return await fetch_webpage(f"http://{host}:{port}{path}"), port
-      finally:
-        await runner.cleanup()
 
     return asyncio.run(run())
 

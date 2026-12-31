@@ -47,8 +47,8 @@ _TARIFF = TokenTariff(
 )
 
 
-class _Config(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
+class _Config(pydantic.BaseModel, extra="forbid"):
+  pass
 
 
 @dataclass(repr=False)
@@ -101,8 +101,8 @@ class _Response(pydantic.BaseModel):
   usage: _Usage
 
 
-@AIManager.register_dialect("core.heroku-inference.v1", config_model=_Config)
-class HerokuInferenceDialect(AIDialectAdapter):
+@AIManager.register_dialect("core.heroku-inference.v1")
+class HerokuInferenceDialect(AIDialectAdapter[_Config]):
   embedding_mode = "manual"
   supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
     "embedding": frozenset({"text"})
@@ -110,7 +110,7 @@ class HerokuInferenceDialect(AIDialectAdapter):
 
   def prepare_embedding(
     self,
-    config: pydantic.BaseModel,
+    config: _Config,
     model: str,
     inputs: tuple[str, ...],
     dimensions: int,
@@ -241,7 +241,7 @@ def _request(
       or sorted(item.index for item in result.data) != list(range(len(inputs)))
     ):
       raise AIOutputContractError("Inconsistent Heroku embedding receipt")
-    record_response_usage("embeddings", result.usage)
+    record_response_usage("embedding", result.usage)
     vectors = tuple(
       tuple(item.embedding) for item in sorted(result.data, key=lambda item: item.index)
     )

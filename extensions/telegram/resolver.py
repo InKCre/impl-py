@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import mimetypes
-from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 
 import telegram
 
 from app.business.info_base.services import BlockService
-from app.business.info_base.resolver import Resolver, ResolverManager, TextProjectionContext
+from app.business.info_base.resolver import (
+  DocumentResolver,
+  Resolver,
+  ResolverManager,
+  TextProjectionContext,
+)
 from app.business.info_base.resolver.inspection import detect_media_type
 from app.business.info_base.resolver.label import format_label
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import SourceUnitOfWork, source_uow
-from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
+from app.schemas.info_base import BlockForm, BlockModel, FileMetadata, row_id
 from app.schemas.info_base.main import StarsGraphForm
 from app.schemas.source import SourceModel
 
@@ -37,27 +40,11 @@ class TelegramMaterializationUnavailable(RuntimeError):
   """The attachment's exact live Telegram access context is unavailable."""
 
 
-def _id(block: BlockModel) -> int:
-  if block.id is None:
-    raise RuntimeError("persisted Block has no ID")
-  return block.id
-
-
 class TelegramMessageResolver(
-  Resolver[TelegramMessage, str],
+  DocumentResolver[TelegramMessage, str | None],
   rso_type=MESSAGE_RESOLVER,
 ):
   """Resolve a Telegram media message or a published 0.1.0 message."""
-
-  def __post_init__(self, raw_content):
-    if raw_content is not None:
-      self.set_solved_content(TelegramMessage.model_validate_json(raw_content))
-
-  async def _get_solved_content(
-    self, *, refresh: bool = False, materialize_missing: bool = True
-  ) -> TelegramMessage:
-    del materialize_missing
-    return TelegramMessage.model_validate_json(await self.get_raw_content(refresh=refresh))
 
   @classmethod
   def create_block(cls, content: TelegramMessage, storage: int | None = None) -> BlockForm:
@@ -71,17 +58,7 @@ class TelegramMessageResolver(
   def create_graph(cls, message: TelegramMessage) -> StarsGraphForm:
     return StarsGraphForm(block=cls.create_block(message))
 
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str | None:
-    del context
-    message = await self.get_solved_content(
-      refresh=refresh, materialize_missing=materialize_missing
-    )
+  def text_from(self, message: TelegramMessage) -> str | None:
     parts = [message.text or message.caption]
     if message.pending_file is not None:
       parts.extend((message.pending_file.filename, message.pending_file.mime_type))
@@ -90,8 +67,7 @@ class TelegramMessageResolver(
       parts.append(f"[{message.media_type}]")
     return "\n".join(part for part in parts if part) or None
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    message = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, message: TelegramMessage) -> str:
     return format_label(
       "telegram message",
       message.text
@@ -131,7 +107,7 @@ class TelegramAttachmentResolver(
       include_in=False, include_out=True, refresh=refresh
     )
     content_ids = [
-      relation.to_ for relation in relations if relation.content == CONTENT_RELATION
+      relation.to_block_id for relation in relations if relation.content == CONTENT_RELATION
     ]
     if len(content_ids) > 1:
       raise RuntimeError(
@@ -181,14 +157,7 @@ class TelegramAttachmentResolver(
 
 
 async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceModel:
-  relations = await uow.graph.relations.get(
-    block_id, include_out=False, content=SOURCE_RELATION
-  )
-  sources = [
-    source
-    for relation in relations
-    if (source := await uow.sources.get_by_block(relation.from_)) is not None
-  ]
+  sources = await uow.sources.linked_sources(block_id, content=SOURCE_RELATION)
   if len(sources) != 1:
     raise TelegramMaterializationUnavailable(
       "Telegram media has no unique live owning Source"
@@ -199,14 +168,12 @@ async def _get_owning_source(block_id: int, uow: SourceUnitOfWork) -> SourceMode
 async def _get_materialized_content(
   block_id: int, uow: SourceUnitOfWork
 ) -> BlockModel | None:
-  relations = await uow.graph.relations.get(
-    block_id, include_in=False, content=CONTENT_RELATION
-  )
-  if len(relations) > 1:
+  children = await uow.graph.relations.related_blocks(block_id, CONTENT_RELATION)
+  if len(children) > 1:
     raise RuntimeError("Telegram media has multiple content children")
-  if not relations:
+  if not children:
     return None
-  content = await uow.graph.blocks.get(relations[0].to_)
+  _, content = children[0]
   if content is None:
     raise RuntimeError("Telegram media content child is missing")
   return content
@@ -219,7 +186,7 @@ async def _materialize_content(
   kind: str | None,
   pending: TelegramPendingFile | None,
 ) -> BlockModel:
-  async with source_uow() as uow:
+  async with source_uow(repeatable_read=True) as uow:
     existing = await _get_materialized_content(block_id, uow)
     if existing is not None:
       return existing
@@ -282,12 +249,7 @@ async def _materialize_content(
       raise TelegramMaterializationUnavailable("Telegram Source no longer exists")
     storage = await resolve_writable_storage_async(live_source, uow)
 
-  write = (
-    storage.prepare_write(body)
-    if hasattr(storage, "prepare_write")
-    else nullcontext(partial(storage.create_content, body))
-  )
-  async with write as write_pointer, source_uow() as uow:
+  async with storage.prepare_write(body) as write_pointer, source_uow() as uow:
     root = await uow.graph.blocks.get(block_id, lock=True)
     if root is None or root.resolver != root_resolver:
       raise TelegramMaterializationUnavailable("Telegram media block no longer exists")
@@ -312,5 +274,5 @@ async def _materialize_content(
         content=file_metadata.wrap(pointer),
       )
     )
-    await uow.graph.relations.create(_id(root), _id(child), CONTENT_RELATION)
+    await uow.graph.relations.create(row_id(root), row_id(child), CONTENT_RELATION)
     return child

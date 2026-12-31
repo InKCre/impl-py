@@ -10,7 +10,7 @@ from inkcre_core.business.ai.dialects import multilingual_e5 as e5
 from inkcre_core.schemas.ai import AIModelModel, AIProviderModel, EmbeddingCapability
 
 
-def test_local_e5_prefix_mask_and_query_center(tmp_path, async_runner, monkeypatch):
+async def test_local_e5_prefix_mask_and_query_center(tmp_path, monkeypatch):
   batches = []
 
   def tokenize(inputs):
@@ -64,19 +64,19 @@ def test_local_e5_prefix_mask_and_query_center(tmp_path, async_runner, monkeypat
     ),
   )
   records = (model, provider)
-  (doc,) = async_runner.run(AIManager.embed(2, ["简介"], 384, records=records))
-  query, english = async_runner.run(
-    AIManager.embed(2, ["查询", "query"], 384, purpose="query", records=records)
+  (doc,) = await AIManager.embed(2, ["简介"], 384, records=records)
+  query, english = await AIManager.embed(
+    2, ["查询", "query"], 384, purpose="query", records=records
   )
   assert batches == [["passage: 简介"], ["query: 查询", "query: query"], ["query: 样本"]]
   assert doc[:3] == english[:3] == (1.0, 0.0, 0.0)
   assert query[:3] == pytest.approx((2**-0.5, -(2**-0.5), 0))
   with pytest.raises(AIInputUnavailableError):
-    async_runner.run(AIManager.embed(2, ["query"], 1024, records=records))
+    await AIManager.embed(2, ["query"], 1024, records=records)
 
 
-def test_query_peer_lazily_loads_native_model_and_refuses_indexing(
-  tmp_path, async_runner, monkeypatch
+async def test_query_peer_lazily_loads_native_model_and_refuses_indexing(
+  tmp_path, monkeypatch
 ):
 
   batches = []
@@ -124,12 +124,10 @@ def test_query_peer_lazily_loads_native_model_and_refuses_indexing(
   records = (model, provider)
   assert AIManager.embedding_mode(provider) == "query"
   with pytest.raises(AIInputUnavailableError):
-    async_runner.run(AIManager.embed(2, ["not for this peer"], 384, records=records))
+    await AIManager.embed(2, ["not for this peer"], 384, records=records)
   assert not loaded
   for q in ["中文", "a" * 1000]:
-    result = async_runner.run(
-      AIManager.embed(2, [q], 384, records=records, purpose="query")
-    )
+    result = await AIManager.embed(2, [q], 384, records=records, purpose="query")
     assert len(result[0]) == 384
   assert batches[0] == [[0, 10, 3, 13, 2]]
   assert batches[1] == [[0] + [6] * 510 + [2]]

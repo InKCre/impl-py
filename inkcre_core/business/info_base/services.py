@@ -2,11 +2,25 @@ from collections.abc import Awaitable, Callable, Coroutine
 from functools import wraps
 import typing
 
-from inkcre_core.schemas.info_base.block import BlockModel, BlockID, ResolverType
-from inkcre_core.schemas.info_base.relation import RelationModel, RelationID
+from inkcre_core.schemas.info_base.block import (
+  BlockModel,
+  BlockID,
+  BlockMetadata,
+  ResolverType,
+)
+from inkcre_core.schemas.info_base.relation import (
+  RelationModel,
+  RelationID,
+  RelationMetadata,
+)
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.persistence.info_base.repository import BlockRepository, RelationRepository
-from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_read_uow, graph_uow
+from inkcre_core.persistence.info_base.uow import (
+  GraphUnitOfWork,
+  entity_read_uow,
+  graph_read_uow,
+  graph_uow,
+)
 
 
 def _graph_method[R, T, **P](
@@ -32,6 +46,7 @@ def _relations(uow: GraphUnitOfWork) -> RelationRepository:
 
 
 class BlockService:
+  metadata = classmethod(_graph_method(BlockRepository.metadata, _blocks))
   get_random_many = classmethod(_graph_method(BlockRepository.get_random_many, _blocks))
   get_random = classmethod(_graph_method(BlockRepository.get_random, _blocks))
   edit_block = classmethod(_graph_method(BlockRepository.edit_block, _blocks))
@@ -58,6 +73,13 @@ class BlockService:
   async def get_many(block_ids: typing.Collection[BlockID]) -> tuple[BlockModel, ...]:
     async with graph_uow() as uow:
       return await uow.blocks.get_many(block_ids)
+
+  @staticmethod
+  async def get_many_indexed(
+    block_ids: typing.Collection[BlockID],
+  ) -> dict[int, BlockModel]:
+    async with graph_read_uow() as uow:
+      return await uow.blocks.get_many_indexed(block_ids)
 
   @staticmethod
   async def get(block_id: BlockID) -> typing.Optional[BlockModel]:
@@ -88,12 +110,11 @@ class RelationService:
     if not relation.content.strip():
       return None
     async with graph_uow() as uow:
-      endpoints = {
-        block.id: block
-        for block in await uow.blocks.get_many((relation.from_, relation.to_))
-      }
-    from_block = endpoints.get(relation.from_)
-    to_block = endpoints.get(relation.to_)
+      endpoints = await uow.blocks.get_many_indexed(
+        (relation.from_block_id, relation.to_block_id)
+      )
+    from_block = endpoints.get(relation.from_block_id)
+    to_block = endpoints.get(relation.to_block_id)
     if from_block is None or to_block is None:
       return None
 
@@ -114,11 +135,15 @@ async def get_entity_records(
   block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
 ) -> tuple[dict[BlockID, BlockModel], dict[RelationID, RelationModel]]:
   """Read both entity kinds before any content hydration."""
-  async with graph_read_uow() as uow:
-    blocks = await uow.blocks.get_many(block_ids)
-  async with graph_read_uow() as uow:
-    relations = await uow.relations.get_many(relation_ids)
-  return (
-    {typing.cast(BlockID, block.id): block for block in blocks},
-    {typing.cast(RelationID, row.id): row for row in relations},
-  )
+  async with entity_read_uow(block_ids, relation_ids) as uow:
+    return (
+      await uow.blocks.get_many_indexed(block_ids),
+      await uow.relations.get_many_indexed(relation_ids),
+    )
+
+
+async def get_entity_metadata(
+  block_ids: typing.Collection[BlockID], relation_ids: typing.Collection[RelationID]
+) -> tuple[dict[BlockID, BlockMetadata], dict[RelationID, RelationMetadata]]:
+  async with entity_read_uow(block_ids, relation_ids) as uow:
+    return await uow.blocks.metadata(block_ids), await uow.relations.metadata(relation_ids)

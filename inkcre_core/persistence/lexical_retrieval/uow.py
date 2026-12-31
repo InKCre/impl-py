@@ -13,7 +13,6 @@ lexical_read_uow = statement_unit_of_work(LexicalRepository)
 async def store_projections(
   projections: list[LexicalProjection],
   *,
-  replace_current: bool,
   rebuild_cutoff: datetime.datetime | None,
   content_pending: bool = False,
 ) -> int:
@@ -24,7 +23,6 @@ async def store_projections(
     async def write(batch: list[LexicalProjection], *, include_vector: bool = True) -> int:
       return await repository.upsert(
         batch,
-        replace_current=replace_current,
         rebuild_cutoff=rebuild_cutoff,
         content_pending=content_pending,
         include_vector=include_vector,

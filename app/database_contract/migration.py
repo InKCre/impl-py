@@ -3,6 +3,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy import Connection
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,9 +23,12 @@ def get_repository_revisions() -> frozenset[str]:
   return frozenset(revision.revision for revision in _repository_script().walk_revisions())
 
 
-def migrate() -> None:
+def migrate(connection: Connection | None = None) -> None:
   """Upgrade the configured database to the artifact's sole head."""
-  command.upgrade(Config(PROJECT_ROOT / "alembic.ini"), "head")
+  config = Config(PROJECT_ROOT / "alembic.ini")
+  if connection is not None:
+    config.attributes["connection"] = connection
+  command.upgrade(config, "head")
 
 
 def is_linear_upgrade(current: str, target: str) -> bool:

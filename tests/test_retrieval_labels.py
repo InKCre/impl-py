@@ -12,7 +12,7 @@ from inkcre_core.schemas.info_base.block import BlockModel, FileMetadata
 from inkcre_core.schemas.retrieval import RetrievalItem
 
 
-def test_feature_graph_and_program_labels_never_open_storage(monkeypatch, async_runner):
+async def test_feature_graph_and_program_labels_never_open_storage(monkeypatch):
   version = datetime.datetime.now(datetime.UTC)
   records = {
     i: BlockModel(
@@ -49,26 +49,25 @@ def test_feature_graph_and_program_labels_never_open_storage(monkeypatch, async_
     blocks.update(records)
     return FeatureResult.page(items(), None)
 
-  async def scenario():
-    monkeypatch.setattr(feature, "_semantic", semantic_page)
-    result = await feature.retrieve_features(
-      FeatureQuery(query="月报", features=("semantic",))
-    )
-    expected = ["月报.pdf", "PDF <索引标题>", "block:3", "已有证据"]
-    assert [item.label for item in result.items] == expected
-    current.assert_awaited_once_with({2: version, 3: version})
-    current.reset_mock()
-    host = RetrievalHost()
-    host.blocks.update(records)
-    for _ in range(2):
-      assert [row[1] for row in await host._pack(items())] == expected
-    current.assert_awaited_once_with({2: version, 3: version})
-    monkeypatch.setattr(
-      semantic, "get_entity_records", AsyncMock(return_value=(records, {}))
-    )
-    graph = await semantic._decision_input("月报", 1, [Edge(5, 2, "附录", "out")])
-    assert graph.node.label == expected[0]
-    assert graph.candidates[0].neighbor.label == expected[1]
-    open_object.assert_not_awaited()
-
-  async_runner.run(scenario())
+  monkeypatch.setattr(feature, "_semantic", semantic_page)
+  result = await feature.retrieve_features(
+    FeatureQuery(query="月报", features=("semantic",))
+  )
+  expected = ["月报.pdf", "PDF <索引标题>", "block:3", "已有证据"]
+  assert [item.label for item in result.items] == expected
+  current.assert_awaited_once_with({2: version, 3: version})
+  current.reset_mock()
+  host = RetrievalHost()
+  host.blocks.update(records)
+  for _ in range(2):
+    assert [row[1] for row in await host._pack(items())] == expected
+  current.assert_awaited_once_with({2: version, 3: version})
+  monkeypatch.setattr(semantic, "get_entity_records", AsyncMock(return_value=(records, {})))
+  judge = AsyncMock(return_value=["follow"])
+  monkeypatch.setattr(semantic, "judge_candidates", judge)
+  await semantic._judge_edges(1, "月报", 1, [Edge(5, 2, "附录", "out")])
+  assert judge.await_args is not None
+  _, question, candidates, _ = judge.await_args.args
+  assert expected[0] in question
+  assert expected[1] in candidates[0][1]
+  open_object.assert_not_awaited()

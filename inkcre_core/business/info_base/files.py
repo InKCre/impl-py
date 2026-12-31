@@ -75,7 +75,7 @@ async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
   if _is_core_file(block):
     return block
   candidates = {
-    link.to_: target
+    link.to_block_id: target
     for link, target in await graph.relations.get_outgoing_blocks((block_id,), "content")
     if _is_core_file(target)
   }
@@ -88,9 +88,10 @@ async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
       reason="ambiguous_file",
     )
   raise FileError(
-    f"Block {block_id} has no linked file. For an attachment, call "
-    f'read_blocks with {{"blocks": [{block_id}], "content": "solved"}} '
-    "to fetch it, then retry with the returned file block ID.",
+    f"Block {block_id} has no linked file. For a mail attachment, call "
+    f'invoke_resolver_methods with {{"calls":[{{"block":{block_id},'
+    '"method":"get_solved_content","arguments":{"materialize_missing":true}}]}. '
+    "Retry with the same attachment ID.",
     reason="missing_file",
   )
 

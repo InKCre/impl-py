@@ -30,6 +30,39 @@ class DeploymentConfigNotFoundError(LookupError):
 
 
 @dataclasses.dataclass(frozen=True)
+class DeploymentConfig[T: pydantic.BaseModel]:
+  """Register a known use of a schema and read the model this owner accepts."""
+
+  key: DeploymentConfigKey
+  schema_id: DeploymentConfigSchemaID
+  model: type[T]
+  ignore_mismatch: bool = dataclasses.field(default=False, kw_only=True)
+
+  def __post_init__(self) -> None:
+    DeploymentConfigManager.register_schema(self.schema_id, self.model, keys=(self.key,))
+
+  async def get(self) -> T | None:
+    return self._checked(await DeploymentConfigService.get(self.key))
+
+  def restore(self, record: DeploymentConfigModel | None) -> T | None:
+    """Use a row already read in the caller's transaction."""
+    if record is None:
+      return None
+    return self._checked(DeploymentConfigManager.restore_record(record))
+
+  def _checked(self, value: pydantic.BaseModel | None) -> T | None:
+    # PUT can change a key's schema. Its decoder must run before the owner uses it.
+    if value is None or isinstance(value, self.model):
+      return value
+    if self.ignore_mismatch:
+      return None
+    raise TypeError(
+      f"Deployment config {self.key!r} expects {self.model.__name__}, "
+      f"got {type(value).__name__}"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class _SchemaRegistration:
   contract: ConfigContract
   keys: tuple[str, ...]

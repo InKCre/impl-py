@@ -52,11 +52,6 @@ case "${1:-}" in
       emit_output selected "$selected"
       exit 0
     fi
-    required_checks=(
-      "impl-py checks"
-      "impl-py e2e tests"
-      "Provision isolated branch"
-    )
     ;;
   *)
     echo "usage: $0 select-current-main|preview|preview-current" >&2
@@ -76,19 +71,16 @@ for _ in $(seq 1 120); do
       -H "Accept: application/vnd.github+json" \
       "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?per_page=100"
   )"
+  checks="$(jq -er '
+    ("impl-py checks", "impl-py e2e tests", "Provision isolated branch") as $name |
+    [.check_runs[] | select(.name == $name and .app.slug == "github-actions")] |
+    max_by(.id) |
+    [$name, (if .status == "completed" then .conclusion else null end) // "pending",
+      .html_url // ""] | @tsv
+  ' <<<"$checks_json")"
   waiting=false
   blocked_checks=""
-  for check_name in "${required_checks[@]}"; do
-    check="$(
-      jq -r --arg name "$check_name" \
-        '[.check_runs[] |
-          select(.name == $name and .app.slug == "github-actions")] |
-          max_by(.id) |
-          [(if .status == "completed" then .conclusion else null end) // "pending",
-            .html_url // ""] | @tsv' \
-        <<<"$checks_json"
-    )"
-    IFS=$'\t' read -r conclusion check_url <<<"$check"
+  while IFS=$'\t' read -r check_name conclusion check_url; do
     case "$conclusion" in
       success) ;;
       pending) waiting=true ;;
@@ -97,7 +89,7 @@ for _ in $(seq 1 120); do
         blocked_checks+="$blocked_check"
         ;;
     esac
-  done
+  done <<<"$checks"
   if [ -n "$blocked_checks" ]; then
     printf '### 应用预览已跳过\n\n提交 `%s` 的下列必需检查未通过。\n\n%s\n%s\n' \
       "$HEAD_SHA" "$blocked_checks" \

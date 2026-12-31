@@ -6,8 +6,7 @@ from inkcre_core.context import execution_scope
 from inkcre_core.business.info_base.resolver.label import format_label
 from inkcre_core.business.info_base.resolver.main import (
   ExternalResolverMethod,
-  Resolver,
-  TextProjectionContext,
+  DocumentResolver,
 )
 
 from .search import (
@@ -24,16 +23,15 @@ SOURCE_RESOLVER_ID = "core.source.v1"
 SOURCE_SEARCH_METHOD = "search"
 
 
-class SourceContent(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class SourceContent(pydantic.BaseModel, extra="forbid"):
   id: int
   type: str
   nickname: str | None = None
 
 
-class SourceResolver(Resolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
+class SourceResolver(DocumentResolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
   has_external_methods = True
+  decode_inline = False
 
   async def external_methods(self) -> tuple[ExternalResolverMethod, ...]:
     from .main import SourceManager
@@ -43,8 +41,7 @@ class SourceResolver(Resolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
       return ()
     source, handler = target
 
-    async def invoke(arguments: pydantic.BaseModel) -> dict[str, typing.Any]:
-      options = typing.cast(SourceSearchInput, arguments)
+    async def invoke(options: SourceSearchInput) -> dict[str, typing.Any]:
       try:
         with execution_scope(type(handler)) as admitted:
           if not admitted:
@@ -77,30 +74,9 @@ class SourceResolver(Resolver[SourceContent, str], rso_type=SOURCE_RESOLVER_ID):
       ),
     )
 
-  async def _get_solved_content(
-    self,
-    *,
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> SourceContent:
-    del materialize_missing
-    return SourceContent.model_validate_json(await self.get_raw_content(refresh=refresh))
-
-  async def get_text(
-    self,
-    *,
-    context: TextProjectionContext = "default",
-    refresh: bool = False,
-    materialize_missing: bool = True,
-  ) -> str:
-    del context
-    source = await self.get_solved_content(
-      refresh=refresh,
-      materialize_missing=materialize_missing,
-    )
+  def text_from(self, source: SourceContent) -> str:
     name = f" named {source.nickname}" if source.nickname else ""
     return f"Source {source.id}{name} uses {source.type}."
 
-  async def get_label(self, *, refresh: bool = False) -> str:
-    source = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+  def label_from(self, source: SourceContent) -> str:
     return format_label("source", source.nickname or source.type)

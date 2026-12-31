@@ -1,26 +1,17 @@
-.git/
-.github/
-.venv/
-**/.venv/
-**/.pdm-python
-**/__pycache__/
-*.py[cod]
-*.egg-info/
-.coverage
-.env
-.pytest_cache/
-.ruff_cache/
-.DS_Store
+**/.*
+**/AGENTS.local.md
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
 
+build/
+data/
 docs/
 tasks/
 tests/
 cli/
+extensions/
 
-data/extensions/
-extensions/*/pdm.lock
-
-.dockerignore
 Dockerfile
 docker-compose.yml
 Procfile

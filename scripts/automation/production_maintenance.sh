@@ -118,6 +118,7 @@ case "${1:-}" in
       --env CORE_IMAGE_DIGEST \
       --env REQUIRE_QUIESCENT_DATABASE \
       --env PLAN_DEMO_DELIVERY \
+      --env MANUAL_MAINTENANCE \
       --env PLANNED_REVISION \
       "inkcre-production-web:$HEAD_SHA" \
       python -m scripts.automation.production_preflight)"
@@ -128,7 +129,6 @@ case "${1:-}" in
     route="$(jq -er '.route | select(. == "regular" or . == "maintenance")' <<<"$inventory")"
     current="$(jq -er '.inventory.current_migration_heads[0]' <<<"$inventory")"
     target="$(jq -er '.inventory.candidate_migration_heads[0]' <<<"$inventory")"
-    if [[ "${MANUAL_MAINTENANCE:-}" == true ]]; then route=maintenance; fi
     if [[ "$route" == maintenance && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
       echo 'Start a fresh maintenance run after inspecting the previous attempt.' >&2
       exit 1

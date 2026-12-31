@@ -40,20 +40,16 @@ class FeedSourceConfig(sqlmodel.SQLModel):
   _validate_feed_url = pydantic.field_validator("feed_url")(_require_http_url)
 
 
-class FeedCollectJobConfig(pydantic.BaseModel):
+class FeedCollectJobConfig(pydantic.BaseModel, extra="forbid", frozen=True):
   """Per-run overrides admitted by the RSS collection command."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   fetch_full_text: bool | None = None
   download_enclosures: bool | None = None
   target_storage_id: int | None = None
 
 
-class FeedSourceState(pydantic.BaseModel):
+class FeedSourceState(pydantic.BaseModel, extra="ignore", frozen=True):
   """Long-lived conditional request and unidentified-item watermark state."""
-
-  model_config = pydantic.ConfigDict(extra="ignore", frozen=True)
 
   etag: str | None = None
   last_modified: str | None = None
@@ -62,10 +58,8 @@ class FeedSourceState(pydantic.BaseModel):
   snapshot_feed_block_id: int | None = None
 
 
-class CanonicalFeed(pydantic.BaseModel):
+class CanonicalFeed(pydantic.BaseModel, extra="forbid", frozen=True):
   """Feed-authored facts scoped to one configured source instance."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   source_instance_id: int
   family: FeedFamily
@@ -87,20 +81,16 @@ class CanonicalFeed(pydantic.BaseModel):
     return ("configured_url", self.source_instance_id, self.configured_url)
 
 
-class FeedAuthor(pydantic.BaseModel):
+class FeedAuthor(pydantic.BaseModel, extra="forbid", frozen=True):
   """One author assertion carried by a feed item."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   name: str | None = None
   email: str | None = None
   url: str | None = None
 
 
-class CanonicalFeedItem(pydantic.BaseModel):
+class CanonicalFeedItem(pydantic.BaseModel, extra="forbid", frozen=True):
   """Native item facts; feed membership and derived content remain graph-owned."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   source_native_id: str | None = None
   source_native_id_kind: NativeItemIDKind | None = None
@@ -143,10 +133,8 @@ class CanonicalFeedItem(pydantic.BaseModel):
     return self.authored_updated_at or self.authored_published_at
 
 
-class CanonicalEnclosure(pydantic.BaseModel):
+class CanonicalEnclosure(pydantic.BaseModel, extra="forbid", frozen=True):
   """Protocol-authored enclosure metadata; downloaded bytes stay graph-owned."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   family: FeedFamily
   url: str
@@ -157,29 +145,23 @@ class CanonicalEnclosure(pydantic.BaseModel):
   _validate_url = pydantic.field_validator("url")(_require_http_url)
 
 
-class ParsedFeedItem(pydantic.BaseModel):
+class ParsedFeedItem(pydantic.BaseModel, extra="forbid", frozen=True):
   """Adapter result keeping item facts and graph-owned enclosures together in memory."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   item: CanonicalFeedItem
   enclosures: tuple[CanonicalEnclosure, ...] = ()
 
 
-class ParsedFeedSnapshot(pydantic.BaseModel):
+class ParsedFeedSnapshot(pydantic.BaseModel, extra="forbid", frozen=True):
   """Bounded feedparser adapter result."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   feed: CanonicalFeed
   items: tuple[ParsedFeedItem, ...]
   diagnostics: tuple[dict[str, object], ...] = ()
 
 
-class SolvedFeedItem(pydantic.BaseModel):
+class SolvedFeedItem(pydantic.BaseModel, extra="forbid", frozen=True):
   """Root plus graph references needed by use-time feed item projection."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   root: CanonicalFeedItem
   feed_block_id: int | None = None
@@ -187,10 +169,8 @@ class SolvedFeedItem(pydantic.BaseModel):
   full_text_block_id: int | None = None
 
 
-class SolvedEnclosure(pydantic.BaseModel):
+class SolvedEnclosure(pydantic.BaseModel, extra="forbid", frozen=True):
   """Enclosure metadata plus an optional materialized semantic content child."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   root: CanonicalEnclosure
   content_block_id: int | None = None

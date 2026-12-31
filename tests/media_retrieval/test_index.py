@@ -217,6 +217,62 @@ def test_rejection_is_per_frame_and_does_not_stop_ranking(graph, async_runner, m
   assert run(coverage(pid)).duplicates == 1 and len(calls) == 4
 
 
+def test_media_follows_local_capability_across_claim_and_rebuild(
+  graph, async_runner, monkeypatch
+):
+  from contextlib import nullcontext
+  from unittest.mock import AsyncMock
+
+  from inkcre_core.business.ai.main import AIManager
+  from inkcre_core.business.info_base.resolver import (
+    ResolverManager,
+    UnsupportedResolverCapability,
+  )
+  from inkcre_core.business.media_retrieval.maintenance import kinds
+  from inkcre_core.context import current_core
+  from inkcre_core.persistence.semantic_retrieval.media import MediaRepository
+
+  pid, _, ids = graph
+  run = async_runner.run
+
+  async def unexpected(self):
+    pytest.fail("Disabled reader was called")
+
+  monkeypatch.setattr(AIManager, "embed_media", AsyncMock(return_value=(1.0,) * 256))
+
+  # One Peer loses the reader after reserving the first item.
+  core = current_core()
+  claim = MediaRepository.claim
+
+  async def available_here():
+    async with media_uow() as repo:
+      return await repo.pending(media_resolvers=list(kinds()))
+
+  with monkeypatch.context() as stopped:
+
+    async def stop_after_claim(*args, **kwargs):
+      batch = await claim(*args, **kwargs)
+      stopped.setattr(core, "admit", lambda c: nullcontext(c is not ImageResolver))
+      return batch
+
+    stopped.setattr(ImageResolver, "read_media", unexpected)
+    stopped.setattr(MediaRepository, "claim", stop_after_claim)
+    run(SemanticRetrievalManager.maintain(pid))
+    assert run(coverage(pid)).targets == {"ready": 1, "pending": 2}
+    assert pid not in run(available_here())
+    block = BlockModel(id=ids[0], resolver="core.image.v1", content="one")
+    with pytest.raises(UnsupportedResolverCapability):
+      run(ResolverManager.invoke_method(block, "read_media", {}))
+  assert pid in run(available_here())
+  run(SemanticRetrievalManager.maintain(pid))
+  assert run(coverage(pid)).duplicates == 1
+
+  # A third Peer without the reader must not erase previously paid evidence.
+  monkeypatch.delitem(ResolverManager.RESOLVER_CLS, "core.image.v1")
+  run(SemanticRetrievalManager.rebuild(pid))
+  assert run(coverage(pid)).duplicates == 1
+
+
 def test_http_and_late_completion(graph, async_runner, monkeypatch):
   from run import api_app, settings
 
@@ -536,6 +592,15 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
       cast(aiohttp.RequestInfo, None), (), status=status, message="signed-url-hidden"
     )
 
+  # A broken event recorder must not change the reason or the next retry.
+  reported = []
+
+  def broken(name, attributes):
+    if name == "source.read_failed":
+      reported.append(attributes)
+      raise RuntimeError("event backend is down")
+
+  monkeypatch.setattr("inkcre_core.libs.obsrv.telemetry.record_event", broken)
   monkeypatch.setattr(ImageResolver, "read_media", missing)
   for status, reason, hours in (
     (404, "http_404", 1),
@@ -561,8 +626,10 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
       SemanticRetrievalManager.maintain(pid, EmbeddingMaintenanceOptions(scan_page_size=1))
     )
     assert result.failed == 1
-    assert result.diagnostics[0].reason == reason
-    assert "signed-url-hidden" not in result.model_dump_json()
+    (event,) = reported
+    reported.clear()
+    assert result.diagnostics[0].reason == reason == event["reason"]
+    assert "signed-url-hidden" not in result.model_dump_json() + str(event)
     with TestSession() as db:
       remaining = db.connection().scalar(
         sqlalchemy.text("""

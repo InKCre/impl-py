@@ -25,9 +25,7 @@ DIALECT = "local.multilingual-e5-small.v1"
 MODEL = "intfloat/multilingual-e5-small"
 
 
-class _Config(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class _Config(pydantic.BaseModel, extra="forbid"):
   # Independent, non-sensitive example queries supplied by the operator.
   han_query_baseline: tuple[
     Annotated[str, pydantic.Field(min_length=1, max_length=256)], ...
@@ -130,8 +128,8 @@ def register_multilingual_e5(directory: Path, *, query_only: bool = False) -> No
     with lock:
       return project(inputs, purpose, baseline)
 
-  @AIManager.register_dialect(DIALECT, config_model=_Config)
-  class LocalE5(AIDialectAdapter):
+  @AIManager.register_dialect(DIALECT)
+  class LocalE5(AIDialectAdapter[_Config]):
     embedding_mode = "query" if query_only else "standard"
     supported_input_modalities: dict[AICapabilityType, frozenset[str]] = {
       "embedding": frozenset({"text"})
@@ -139,7 +137,7 @@ def register_multilingual_e5(directory: Path, *, query_only: bool = False) -> No
 
     def prepare_embedding(
       self,
-      config: pydantic.BaseModel,
+      config: _Config,
       model: str,
       inputs: tuple[str, ...],
       dimensions: int,
@@ -148,11 +146,9 @@ def register_multilingual_e5(directory: Path, *, query_only: bool = False) -> No
       if model != MODEL or dimensions != 384:
         raise AIInputUnavailableError("Expected multilingual-e5-small with 384 dimensions")
 
-      settings = _Config.model_validate(config)
-
       async def send():
         return await asyncio.to_thread(
-          run, inputs, purpose, settings.han_query_baseline
+          run, inputs, purpose, config.han_query_baseline
         ), None
 
       return EmbeddingRequest(send)

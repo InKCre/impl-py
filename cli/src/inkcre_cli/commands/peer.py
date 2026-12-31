@@ -1,10 +1,11 @@
 import asyncio
 
 import click
-import httpx
 
 from ..command import Group, Invocation, common, duration, segment
+from ..control import async_http
 from ..errors import CommandError
+from ..http import AsyncCoreRESTClient
 
 
 @click.group(cls=Group)
@@ -20,42 +21,31 @@ list_peers = peer.list_command(
 @peer.command()
 @click.argument("peer_id", default="self")
 @common
-@click.pass_obj
 def get(inv: Invocation, peer_id):
-    """读取 UUID 或内置别名 self 所指向的接入 Peer。"""
+    """按 UUID 读取 Peer 及配置，可能含密钥。self 指接入 Peer。"""
     inv.show(inv.send("GET", "/peers/" + segment(peer_id)))
-
-
-async def wait_ready(inv: Invocation, seconds: float):
-    client = inv.client
-    last_error = None
-    async with httpx.AsyncClient(timeout=30) as http:
-        try:
-            async with asyncio.timeout(seconds):
-                while True:
-                    response = await http.send(
-                        client.build_request("GET", "/readyz", authenticated=False)
-                    )
-                    try:
-                        return {
-                            "endpoint": client.base_url,
-                            "readyz": client.read_response(response),
-                        }
-                    except CommandError as error:
-                        if error.status != 503:
-                            raise
-                        last_error = error
-                    await asyncio.sleep(2)
-        except TimeoutError:
-            if last_error:
-                raise last_error from None
-            raise CommandError("唤醒观察预算已用尽，尚未取得就绪响应") from None
 
 
 @peer.command()
 @click.option("--for", "wait_for", default="30s", show_default=True)
 @common
-@click.pass_obj
-def wake(inv: Invocation, wait_for):
+@async_http
+async def wake(inv: Invocation, client: AsyncCoreRESTClient, wait_for: str) -> None:
     """在有界时间内请求当前 connection 的 /readyz；不发现或猜测其它 Peer 地址。"""
-    inv.show(asyncio.run(wait_ready(inv, duration(wait_for))))
+    last_error = None
+    try:
+        async with asyncio.timeout(duration(wait_for)):
+            while True:
+                try:
+                    ready = await client.request("GET", "/readyz", authenticated=False)
+                    break
+                except CommandError as error:
+                    if error.status != 503:
+                        raise
+                    last_error = error
+                await asyncio.sleep(2)
+    except TimeoutError:
+        if last_error:
+            raise last_error from None
+        raise CommandError("唤醒观察预算已用尽，尚未取得就绪响应") from None
+    inv.show({"endpoint": client.base_url, "readyz": ready})

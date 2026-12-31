@@ -1,65 +1,43 @@
-import os
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests.delivery.command_stubs import run_script, stub
 
-SCRIPT = Path(__file__).parents[1] / "scripts/automation/production_delivery.sh"
 
+def _run(directory: Path, **variables: str):
+  stub(
+    directory / "heroku",
+    r"""
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
 
-def _heroku_cli(directory: Path) -> Path:
-  executable = directory / "heroku"
-  executable.write_text(
-    "#!/usr/bin/env python3\n"
-    "import json, os, sys\n"
-    "from pathlib import Path\n"
-    "args = sys.argv[1:]\n"
-    "with Path(os.environ['HEROKU_CALLS']).open('a') as calls:\n"
-    "  calls.write(' '.join(args) + '\\n')\n"
-    "app = args[args.index('--app') + 1]\n"
-    "if app == os.environ.get('HEROKU_FAILED_APP'):\n"
-    "  raise SystemExit(1)\n"
-    "name = os.environ.get('HEROKU_UNEXPECTED_NAME', app) "
-    "if app == 'inkcre-core-production' else app\n"
-    "print(json.dumps({'app': {'name': name, 'web_url': f'https://{app}.example/'}}))\n",
-    encoding="utf-8",
+    args = sys.argv[1:]
+    with Path(os.environ["HEROKU_CALLS"]).open("a") as calls:
+      calls.write(" ".join(args) + "\n")
+    app = args[args.index("--app") + 1]
+    if app == os.environ.get("HEROKU_FAILED_APP"):
+      raise SystemExit(1)
+    name = app
+    if app == "inkcre-core-production":
+      name = os.environ.get("HEROKU_UNEXPECTED_NAME", app)
+    print(json.dumps({"app": {"name": name, "web_url": f"https://{app}.example/"}}))
+  """,
   )
-  executable.chmod(0o755)
-  return executable
-
-
-def _run(
-  directory: Path,
-  *,
-  failed_app: str | None = None,
-  unexpected_name: str | None = None,
-) -> subprocess.CompletedProcess[str]:
-  bin_directory = directory / "bin"
-  bin_directory.mkdir()
-  _heroku_cli(bin_directory)
-  calls = directory / "heroku-calls.txt"
-  output = directory / "github-output.txt"
-  env = {
-    **os.environ,
-    "PATH": f"{bin_directory}:{os.environ['PATH']}",
-    "GITHUB_OUTPUT": str(output),
-    "HEROKU_API_KEY": "test-only",
-    "HEROKU_APP_NAME": "inkcre-core-production",
-    "POSTGREST_APP_NAME": "inkcre-postgrest-production",
-    "HEROKU_CALLS": str(calls),
-    "REQUIRE_EXISTING_APPS": "true",
-  }
-  if failed_app is not None:
-    env["HEROKU_FAILED_APP"] = failed_app
-  if unexpected_name is not None:
-    env["HEROKU_UNEXPECTED_NAME"] = unexpected_name
-  return subprocess.run(  # noqa: S603 - execute the checked-in shell workflow with a local CLI stub.
-    ["bash", str(SCRIPT), "resolve-apps"],
-    check=False,
-    capture_output=True,
-    text=True,
-    env=env,
+  return run_script(
+    directory,
+    "production_delivery.sh",
+    "resolve-apps",
+    env={
+      "GITHUB_OUTPUT": str(directory / "github-output.txt"),
+      "HEROKU_API_KEY": "test-only",
+      "HEROKU_APP_NAME": "inkcre-core-production",
+      "POSTGREST_APP_NAME": "inkcre-postgrest-production",
+      "HEROKU_CALLS": str(directory / "heroku-calls.txt"),
+      "REQUIRE_EXISTING_APPS": "true",
+      **variables,
+    },
   )
 
 
@@ -79,7 +57,7 @@ def test_production_app_resolution_reads_exact_existing_app_pair(tmp_path: Path)
 def test_production_app_resolution_fails_closed_on_auth_or_lookup_error(
   tmp_path: Path,
 ) -> None:
-  result = _run(tmp_path, failed_app="inkcre-core-production")
+  result = _run(tmp_path, HEROKU_FAILED_APP="inkcre-core-production")
 
   assert result.returncode != 0
   assert "Could not read configured production Heroku app" in result.stderr
@@ -92,7 +70,7 @@ def test_production_app_resolution_rejects_wrong_app_identity(
   tmp_path: Path,
   unexpected_name: str,
 ) -> None:
-  result = _run(tmp_path, unexpected_name=unexpected_name)
+  result = _run(tmp_path, HEROKU_UNEXPECTED_NAME=unexpected_name)
 
   assert result.returncode != 0
   assert "unexpected app identity" in result.stderr

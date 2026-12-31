@@ -10,7 +10,7 @@ x-core-build: &core-build
     SOURCE_REVISION: ${INKCRE_SOURCE_REVISION:-local}
 
 services:
-  postgres:
+  postgres: &postgres
     image: pgvector/pgvector:pg17@sha256:d2ef61f42ef767baa5a1475393303cc235bcd92febd9d7014eddb48b41f3bad0
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-inkcre}
@@ -24,11 +24,21 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-inkcre}",
+          "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-inkcre}",
         ]
       interval: 5s
       timeout: 5s
       retries: 12
+
+  postgres-test:
+    <<: *postgres
+    profiles: [isolated-tests]
+    ports: ["127.0.0.1::5432"]
+    volumes:
+      - type: tmpfs
+        target: /var/lib/postgresql/data
+        tmpfs:
+          size: 1073741824
 
   init:
     <<: *core-image
@@ -45,6 +55,8 @@ services:
 
   core:
     <<: *core-image
+    # init builds this worktree’s image before core starts.
+    pull_policy: never
     command: ["python", "scripts/container.py", "web"]
     depends_on:
       init:

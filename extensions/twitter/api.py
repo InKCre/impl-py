@@ -1,32 +1,26 @@
 from __future__ import annotations
 
-import abc
 import asyncio
 import datetime
+from collections.abc import Mapping
 from email.utils import parsedate_to_datetime
 import html
-from pathlib import Path
 import re
+import time
 import typing
-from authlib.integrations.base_client.errors import OAuthError  # pyrefly: ignore[untyped-import]
-from authlib.integrations.httpx_client import AsyncOAuth2Client  # pyrefly: ignore[untyped-import]
+from authlib.integrations.httpx_client import AsyncOAuth2Client, OAuthError  # pyrefly: ignore[untyped-import]
 import httpx
 import pydantic
-import sqlmodel
-import twikit
-import twikit.media
-from typing import Optional as Opt
-from utils.datetime_ import get_timestamp
-from .model import TwitterBatch, TwitterID, TwitterIdentity
+from .model import TwitterBatch, TwitterID
 from . import Extension
+from .setup_flow import TOKEN_URL, TwitterExtensionState, TwitterSetupConflict
 
 
-class TwitterAPIResult(sqlmodel.SQLModel):
-  next_page: Opt[str] = None
-  previous_page: Opt[str] = None
-  batch: TwitterBatch = pydantic.Field(default_factory=TwitterBatch)
-  primary_post_ids: tuple[str, ...] = ()
-  bookmark_user_id: TwitterID | None = None
+class TwitterAPIResult(pydantic.BaseModel):
+  next_page: str | None = None
+  batch: TwitterBatch
+  primary_post_ids: tuple[TwitterID, ...]
+  bookmark_user_id: TwitterID
 
 
 def _instant(value: str | datetime.datetime) -> str:
@@ -59,15 +53,12 @@ def _media_id(media: dict) -> str | None:
   return match[1] if match else None
 
 
-def _provider_counts(raw: dict, names: dict[str, str], observed_at: str) -> dict:
-  values = {
-    name: raw[source] for source, name in names.items() if raw.get(source) is not None
-  }
-  return (
-    {"counts": values, "countsObservedAt": {name: observed_at for name in values}}
-    if values
-    else {}
-  )
+_MEDIA_KINDS = {"photo": "photo", "video": "video", "animated_gif": "gif"}
+
+
+def _known(**fields: object) -> dict[str, object]:
+  """A missing provider fact must not clear the previously archived value."""
+  return {key: value for key, value in fields.items() if value is not None}
 
 
 def _official_archive(
@@ -80,39 +71,25 @@ def _official_archive(
     if media_id is None:
       continue
     media_ids[raw["media_key"]] = media_id
-    kind = {"photo": "photo", "video": "video", "animated_gif": "gif"}.get(raw["type"])
+    kind = _MEDIA_KINDS.get(raw["type"])
     url = raw.get("url") if kind == "photo" else raw.get("preview_image_url")
     if kind is None or not url:
       continue
-    item = {"id": media_id, "type": kind, "url": url}
-    item.update(
-      {
-        target: raw[source]
-        for source, target in {
-          "width": "width",
-          "height": "height",
-          "alt_text": "alt",
-        }.items()
-        if raw.get(source) is not None
-      }
+    details = _known(
+      width=raw.get("width"), height=raw.get("height"), alt=raw.get("alt_text")
     )
-    if raw.get("variants"):
-      item["video"] = {
+    if variants := raw.get("variants"):
+      details["video"] = {
+        **_known(durationMs=raw.get("duration_ms")),
         "variants": [
-          {
-            "url": variant["url"],
-            "type": variant["content_type"],
-            **({"bitrate": variant["bit_rate"]} if "bit_rate" in variant else {}),
-          }
-          for variant in raw["variants"]
-        ]
+          _known(url=v["url"], type=v["content_type"], bitrate=v.get("bit_rate"))
+          for v in variants
+        ],
       }
-      if raw.get("duration_ms") is not None:
-        item["video"]["durationMs"] = raw["duration_ms"]
-    media.append(item)
+    media.append({"id": media_id, "type": kind, "url": url, **details})
   posts = []
   for raw in [*raw_tweets, *includes.get("tweets", ())]:
-    post = {
+    post: dict[str, object] = {
       "id": raw["id"],
       "authorId": raw["author_id"],
       "createdAt": _instant(raw["created_at"]),
@@ -132,13 +109,7 @@ def _official_archive(
         post["quote"] = {"postId": references["quoted"]}
       if raw.get("conversation_id") and raw["conversation_id"] != raw["id"]:
         post["conversationId"] = raw["conversation_id"]
-      post.update(
-        {
-          target: raw[source]
-          for source, target in {"lang": "lang", "possibly_sensitive": "sensitive"}.items()
-          if raw.get(source) is not None
-        }
-      )
+      post.update(_known(lang=raw.get("lang"), sensitive=raw.get("possibly_sensitive")))
       attached = [
         media_ids[key]
         for key in raw.get("attachments", {}).get("media_keys", ())
@@ -146,400 +117,107 @@ def _official_archive(
       ]
       if attached:
         post["mediaIds"] = attached
-      post.update(
-        _provider_counts(
-          raw.get("public_metrics", {}),
-          {
-            "reply_count": "replies",
-            "retweet_count": "reposts",
-            "quote_count": "quotes",
-            "like_count": "likes",
-            "bookmark_count": "bookmarks",
-            "impression_count": "views",
-          },
-          observed_at,
-        )
+      metrics = raw.get("public_metrics", {})
+      counts = _known(
+        replies=metrics.get("reply_count"),
+        reposts=metrics.get("retweet_count"),
+        quotes=metrics.get("quote_count"),
+        likes=metrics.get("like_count"),
+        bookmarks=metrics.get("bookmark_count"),
+        views=metrics.get("impression_count"),
       )
+      if counts:
+        post.update(counts=counts, countsObservedAt=dict.fromkeys(counts, observed_at))
     posts.append(post)
   return TwitterBatch.model_validate({"posts": posts, "media": media})
 
 
-def _twikit_archive(
-  tweets: typing.Iterable[twikit.Tweet], observed_at: str
-) -> TwitterBatch:
-  posts: dict[str, dict] = {}
-  media: dict[str, dict] = {}
+class TwitterAPI(pydantic.BaseModel, frozen=True):
+  """Pin the authorized reader for this traversal. Refresh credentials per request."""
 
-  def collect(tweet: twikit.Tweet) -> None:
-    if tweet.id in posts:
-      return
-    post: dict[str, typing.Any] = {
-      "id": tweet.id,
-      "authorId": tweet.user.id,
-      "createdAt": _instant(tweet.created_at_datetime),
-    }
-    posts[tweet.id] = post
-    if tweet.retweeted_tweet is not None:
-      post["repostOf"] = tweet.retweeted_tweet.id
-      collect(tweet.retweeted_tweet)
-      return
-    post["text"] = {"text": html.unescape(tweet.full_text)}
-    if tweet.in_reply_to:
-      post["replyTo"] = {"postId": tweet.in_reply_to}
-    conversation_id = tweet._legacy.get("conversation_id_str")
-    if conversation_id and conversation_id != tweet.id:
-      post["conversationId"] = conversation_id
-    if tweet.quote is not None:
-      post["quote"] = {"postId": tweet.quote.id}
-      collect(tweet.quote)
-    if tweet.lang:
-      post["lang"] = tweet.lang
-    post.update(
-      _provider_counts(
-        tweet._legacy,
-        {
-          "reply_count": "replies",
-          "retweet_count": "reposts",
-          "quote_count": "quotes",
-          "favorite_count": "likes",
-          "bookmark_count": "bookmarks",
-        },
-        observed_at,
-      )
-    )
-    attached = []
-    for item in tweet.media:
-      kind = {"photo": "photo", "video": "video", "animated_gif": "gif"}.get(item.type)
-      if kind is None or not item.id or not item.media_url:
-        continue
-      value: dict[str, typing.Any] = {"id": item.id, "type": kind, "url": item.media_url}
-      original = item._data.get("original_info") or {}
-      value.update(
-        {
-          name: original[name]
-          for name in ("width", "height")
-          if original.get(name) is not None
-        }
-      )
-      if item._data.get("ext_alt_text") is not None:
-        value["alt"] = item._data["ext_alt_text"]
-      info = item._data.get("video_info") or {}
-      if info.get("variants"):
-        value["video"] = {
-          "variants": [
-            {
-              "url": variant["url"],
-              "type": variant["content_type"],
-              **({"bitrate": variant["bitrate"]} if "bitrate" in variant else {}),
-            }
-            for variant in info["variants"]
-          ]
-        }
-        if info.get("duration_millis") is not None:
-          value["video"]["durationMs"] = info["duration_millis"]
-      media[item.id] = value
-      attached.append(item.id)
-    if attached:
-      post["mediaIds"] = attached
-
-  for tweet in tweets:
-    collect(tweet)
-  return TwitterBatch.model_validate(
-    {
-      "posts": list(posts.values()),
-      "media": list(media.values()),
-    }
-  )
-
-
-class TwitterAPI(abc.ABC):
-  """Twitter API client.
-
-  Should be singleton.
-  """
-
-  SINGLETON: Opt["TwitterAPI"] = None
+  user_id: TwitterID
+  authorization_id: str
+  _retry_at: typing.ClassVar[int] = 0
 
   @classmethod
-  async def close_singleton(cls) -> None:
-    """Close and forget the singleton so a later enable gets a fresh client."""
-    singleton = cls.SINGLETON
-    if singleton is None:
-      return
-    await singleton.close()
-    cls.SINGLETON = None
-
-  @classmethod
-  async def new(
-    cls,
-    *,
-    expected_authorization_id: str | None = None,
-  ) -> "TwitterAPI":
-    """Create an instance of the Twitter API client.
-
-    Use `config.backend` to determine which backend to use.
-    """
+  async def from_extension(cls) -> TwitterAPI:
+    state = await Extension.get_state_async()
     config = Extension.get_config()
-    backend_type = config.backend
-    if backend_type == "official":
-      return await OfficialAPI.from_extension(
-        expected_authorization_id=expected_authorization_id
+    if config.backend == "twikit":
+      raise TwitterSetupConflict(
+        "Twikit collection has ended. Save an OAuth application and authorize "
+        "the bookmark account in X setup."
       )
-    if cls.SINGLETON is not None:
-      return cls.SINGLETON
-    if backend_type == "twikit":
-      cls.SINGLETON = TwikitAPI(
-        email=config.email,
-        username=config.username,
-        password=config.password,
-        totp_secret=config.totp_secret,
-        language=config.api_language,
-        proxy=config.proxy,
-      )
-      return cls.SINGLETON
-    raise ValueError(f"Unknown backend type: {backend_type}")
-
-  async def close(self): ...
-
-  @property
-  @abc.abstractmethod
-  def user_handle(self) -> str: ...
-
-  @property
-  @abc.abstractmethod
-  def user_id(self) -> str: ...
-
-  async def get_authenticated_user_id(self) -> str:
-    """Resolve this client's actor only when a selected Bookmark write needs it."""
-    return TwitterIdentity(id=self.user_id).id
-
-  @abc.abstractmethod
-  async def get_bookmarks(
-    self, max_results: int = 20, page: Opt[str] = None
-  ) -> TwitterAPIResult: ...
-
-  @abc.abstractmethod
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: Opt[str] = None
-  ) -> TwitterAPIResult: ...
-
-  @abc.abstractmethod
-  async def get_replies(
-    self, *conversation_ids: str, from_: Opt[str] = None, max_results: int = 20
-  ) -> TwitterAPIResult: ...
-
-
-class OfficialAPI(TwitterAPI):
-  """Official Twitter API client."""
-
-  request_records: dict[str, tuple[int, datetime.datetime]] = {}
-  """How many requests made to each endpoint for last 15 mins.
-    """
-  rate_limit_reset: dict[str, int] = {}
-  """When the rate limit for each endpoint will reset.
-    """
-
-  def __init__(  # noqa: PLR0913
-    self,
-    client_id: str,
-    client_secret: str,
-    *,
-    token: dict[str, typing.Any],
-    user_id: str,
-    user_handle: str,
-    authorization_id: str,
-  ):
-    self.__client_id = client_id
-    self.__client_secret = client_secret
-    self.__token = token
-    self.__user_id = user_id
-    self.__user_handle = user_handle
-    self.__authorization_id = authorization_id
-
-  @classmethod
-  async def from_extension(
-    cls,
-    *,
-    expected_authorization_id: str | None = None,
-  ) -> OfficialAPI:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict, _fingerprint
-
-    config = Extension.get_config()
-    state = typing.cast(TwitterExtensionState, await Extension.get_state_async())
-    account = state.account
-    if (
-      account is None
-      or account.reconnect_required
-      or account.app_fingerprint != _fingerprint(config)
-    ):
+    account = state.connected_account(config)
+    if account is None:
       raise TwitterSetupConflict("Twitter account is not connected")
-    if (
-      expected_authorization_id is not None
-      and account.authorization_id != expected_authorization_id
-    ):
-      raise TwitterSetupConflict("Twitter authorization changed before collection")
-    return cls(
-      config.client_id,
-      config.client_secret,
-      token=dict(account.token),
-      user_id=account.user_id,
-      user_handle=account.handle,
-      authorization_id=account.authorization_id,
-    )
+    return cls(user_id=account.user_id, authorization_id=account.authorization_id)
 
-  @property
-  def user_handle(self) -> str:
-    if self.__user_handle is None:
-      raise ValueError("User handle is not set. Please authorize first.")
-    return self.__user_handle
-
-  @property
-  def user_id(self) -> str:
-    if self.__user_id is None:
-      raise ValueError("User ID is not set. Please authorize first.")
-    return self.__user_id
-
-  async def _request(  # noqa: PLR0913
-    self,
-    method: str,
-    endpoint: str,
-    path_params: Opt[dict] = None,
-    query: Opt[dict] = None,
-    body: Opt[dict] = None,
-    retried: int = 0,
-  ) -> dict:
-    from .setup_flow import TwitterExtensionState, TwitterSetupConflict, _fingerprint
-
-    latest = typing.cast(TwitterExtensionState, await Extension.get_state_async())
-    latest_config = Extension.get_config()
-    if (
-      latest.account is None
-      or latest.account.reconnect_required
-      or latest.account.authorization_id != self.__authorization_id
-      or latest.account.app_fingerprint != _fingerprint(latest_config)
-    ):
+  async def _client(self) -> httpx.AsyncClient:
+    latest = await Extension.get_state_async()
+    config = Extension.get_config()
+    account = latest.connected_account(config)
+    if account is None or account.authorization_id != self.authorization_id:
       raise TwitterSetupConflict("Twitter authorization changed before provider access")
-    self.__token = dict(latest.account.token)
-    request_token = dict(self.__token)
-    endpoint_with_params = endpoint.format(**path_params) if path_params else endpoint
+    request_token = dict(account.token)
 
-    rate_limit_reset_at = self.rate_limit_reset.get(endpoint)
-    if rate_limit_reset_at is not None:
-      await asyncio.sleep(max(0, (rate_limit_reset_at - get_timestamp()) + 5))
-      self.rate_limit_reset.pop(endpoint, None)
-      self.request_records.pop(endpoint, None)
-
-    async def update_token(token: dict[str, typing.Any], **_: typing.Any) -> None:
-      from .setup_flow import TwitterExtensionState, TwitterSetupConflict
-
-      def update(model: pydantic.BaseModel) -> pydantic.BaseModel:
-        state = typing.cast(TwitterExtensionState, model)
-        if (
-          state.account is None or state.account.authorization_id != self.__authorization_id
-        ):
+    async def update_token(token: Mapping[str, object], **_: object) -> None:
+      def update(state: TwitterExtensionState) -> TwitterExtensionState:
+        if state.account is None or state.account.authorization_id != self.authorization_id:
           raise TwitterSetupConflict("Twitter authorization changed during refresh")
-        if dict(state.account.token) != request_token:
+        if state.account.token != request_token:
           raise TwitterSetupConflict("Twitter token changed during refresh")
         state.account.token = dict(token)
         return state
 
       await Extension.mutate_state_async(update)
-      self.__token = dict(token)
-
-    async def require_reconnect() -> None:
-      from .setup_flow import TwitterExtensionState
-
-      def update(model: pydantic.BaseModel) -> pydantic.BaseModel:
-        state = typing.cast(TwitterExtensionState, model)
-        if (
-          state.account is not None
-          and state.account.authorization_id == self.__authorization_id
-        ):
-          state.account.reconnect_required = True
-        return state
-
-      await Extension.mutate_state_async(update)
 
     client = AsyncOAuth2Client(
-      client_id=self.__client_id,
-      client_secret=self.__client_secret,
-      token=self.__token,
-      token_endpoint="https://api.x.com/2/oauth2/token",
+      client_id=config.client_id,
+      client_secret=config.client_secret,
+      token=dict(request_token),
+      token_endpoint=TOKEN_URL,
       token_endpoint_auth_method="client_secret_basic",
       update_token=update_token,
       timeout=10,
     )
-    try:
-      response = await client.request(
-        method,
-        f"https://api.x.com/2{endpoint_with_params}",
-        params=query,
-        json=body,
-      )
-      if response.status_code == 429:
-        x_rate_limit_reset = response.headers.get("x-rate-limit-reset")
-        if x_rate_limit_reset:
-          self.rate_limit_reset[endpoint] = int(x_rate_limit_reset)
+    return typing.cast(httpx.AsyncClient, client)
 
-        if retried < 3:
-          return await self._request(
-            method, endpoint, path_params, query, body, retried + 1
-          )
-        raise RuntimeError("Twitter API rate limit exceeded after retries")
-      response.raise_for_status()
-      payload = response.json()
-      if not isinstance(payload, dict):
-        raise RuntimeError("Twitter API returned an invalid response")
-      return payload
-    except OAuthError:
-      await require_reconnect()
-      raise RuntimeError("Twitter authorization requires reconnection") from None
-    except httpx.HTTPStatusError as error:
-      if error.response.status_code == 401:
-        await require_reconnect()
-        raise RuntimeError("Twitter authorization requires reconnection") from None
-      raise RuntimeError("Twitter API request failed") from error
-    except httpx.HTTPError as error:
-      raise RuntimeError("Twitter API request failed") from error
-    finally:
-      await typing.cast(httpx.AsyncClient, client).aclose()
+  async def _bookmarks(self, query: Mapping[str, str | int]) -> dict:
+    def require_reconnect(state: TwitterExtensionState) -> TwitterExtensionState:
+      if state.account and state.account.authorization_id == self.authorization_id:
+        state.account.reconnect_required = True
+      return state
 
-  async def close(self) -> None:
-    """Official clients are operation-scoped and hold no open transport."""
-
-  async def get_user(self) -> tuple[str, str]:
-    """Get the user info the token represents and store to state.
-
-    :returns: (user ID, user handle)
-    """
-    user_info = await self._request("GET", "/users/me")
-    user_id = user_info.get("data", {}).get("id")
-    if not user_id:
-      raise ValueError("Failed to get user ID from Twitter API.")
-    user_handle = user_info.get("data", {}).get("username")
-    if not user_handle:
-      raise ValueError("Failed to get user handle from Twitter API.")
-
-    self.__user_id = user_id
-    self.__user_handle = user_handle
-    return user_id, user_handle
-
-  def _resolve_tweets(
-    self, raw_tweets: list[dict], includes: dict[str, list[dict]]
-  ) -> TwitterBatch:
-    return _official_archive(raw_tweets, includes, _observed_at())
+    url = f"https://api.x.com/2/users/{self.user_id}/bookmarks"
+    for _ in range(4):
+      if (delay := TwitterAPI._retry_at - time.time()) > 0:
+        await asyncio.sleep(delay)
+      async with await self._client() as client:
+        try:
+          response = await client.get(url, params=query)
+          if response.status_code == 429:
+            if value := response.headers.get("x-rate-limit-reset"):
+              TwitterAPI._retry_at = int(value) + 5
+            continue
+          response.raise_for_status()
+        except (OAuthError, httpx.HTTPError) as error:
+          if isinstance(error, OAuthError) or (
+            isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 401
+          ):
+            await Extension.mutate_state_async(require_reconnect)
+            raise RuntimeError("Twitter authorization requires reconnection") from None
+          raise RuntimeError("Twitter API request failed") from error
+        payload = response.json()
+        if not isinstance(payload, dict):
+          raise RuntimeError("Twitter API returned an invalid response")
+        return payload
+    raise RuntimeError("Twitter API rate limit exceeded after retries")
 
   async def get_bookmarks(
     self, max_results: int = 20, page: str | None = None
   ) -> TwitterAPIResult:
-    """Get user bookmarks.
-
-    Rate limit:
-    - Free: 1 req per 15 minutes
-    - Basic: 5 req per 15 minutes
-    - Pro: 50 req per 15 minutes
-    """
-    bookmarks_query = {
+    bookmarks_query: dict[str, str | int] = {
       "max_results": max_results,
       "tweet.fields": (
         "author_id,created_at,attachments,entities,lang,conversation_id,"
@@ -552,194 +230,11 @@ class OfficialAPI(TwitterAPI):
     }
     if page:
       bookmarks_query["pagination_token"] = page
-    actor_id = TwitterIdentity(id=self.user_id).id
-    res = await self._request(
-      "GET",
-      "/users/{id}/bookmarks",
-      path_params={"id": actor_id},
-      query=bookmarks_query,
-    )
-    batch = self._resolve_tweets(res.get("data", []), res.get("includes", {}))
+    res = await self._bookmarks(bookmarks_query)
+    batch = _official_archive(res.get("data", []), res.get("includes", {}), _observed_at())
     return TwitterAPIResult(
       next_page=res.get("meta", {}).get("next_token"),
-      previous_page=res.get("meta", {}).get("previous_token"),
       batch=batch,
       primary_post_ids=tuple(post["id"] for post in res.get("data", ())),
-      bookmark_user_id=actor_id,
-    )
-
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: str | None = None
-  ) -> TwitterAPIResult:
-    res = await self._request(
-      "GET",
-      "/tweets/search/recent",
-      query={
-        "query": query,
-        "max_results": max_results,
-        "tweet.fields": (
-          "author_id,created_at,attachments,entities,lang,conversation_id,"
-          "referenced_tweets,public_metrics,possibly_sensitive,note_tweet"
-        ),
-        "media.fields": (
-          "alt_text,media_key,url,type,preview_image_url,width,height,duration_ms,variants"
-        ),
-        "expansions": "attachments.media_keys,referenced_tweets.id",
-      },
-    )
-    batch = self._resolve_tweets(res.get("data", []), res.get("includes", {}))
-    return TwitterAPIResult(
-      next_page=res.get("meta", {}).get("next_token"),
-      previous_page=res.get("meta", {}).get("previous_token"),
-      batch=batch,
-      primary_post_ids=tuple(post["id"] for post in res.get("data", ())),
-    )
-
-  async def get_replies(
-    self, *conversation_ids: str, from_: str | None = None, max_results: int = 20
-  ) -> TwitterAPIResult:
-    conversations = " OR ".join(
-      f"conversation_id:{conversation_id}" for conversation_id in conversation_ids
-    )
-    res = await self.get_tweets(
-      query=f"from:{from_} ({conversations})",
-      max_results=max_results,
-    )
-    return res
-
-
-class TwikitAPI(TwitterAPI):
-  """Twikit API client."""
-
-  DATA_DIRECTORY = Path("data/extensions/twitter")
-  COOKIES_FILE = DATA_DIRECTORY / "twikit_cookies.json"
-
-  @classmethod
-  def _prepare_data_directory(cls) -> None:
-    cls.DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
-
-  def __init__(  # noqa: PLR0913
-    self,
-    email: str,
-    username: str,
-    password: str,
-    totp_secret: Opt[str] = None,
-    language: Opt[str] = None,
-    proxy: Opt[str] = None,
-  ):
-    """
-    :param language: The language code to use in API requests.
-        Keep the same with your daily use of Twitter.
-    """
-    if not language:
-      language = "en-US"
-    self._client = twikit.Client(language=language, proxy=proxy)
-    self._email = email
-    self._username = username
-    self._password = password
-    self._totp_secret = totp_secret
-
-  async def close(self):
-    self._prepare_data_directory()
-    self._client.save_cookies(str(self.COOKIES_FILE))
-
-  @property
-  def user_handle(self) -> str:
-    return self._username
-
-  @property
-  def user_id(self) -> str:
-    if not self._client._user_id:
-      raise ValueError("User ID is not set. Please login first.")
-    return self._client._user_id
-
-  async def _login(self):
-    self._prepare_data_directory()
-    await self._client.login(
-      auth_info_1=self._email,
-      auth_info_2=self._username,
-      password=self._password,
-      totp_secret=self._totp_secret,
-      cookies_file=str(self.COOKIES_FILE),
-    )
-
-  @staticmethod
-  def _resolve_tweets(result: typing.Iterable[twikit.Tweet]) -> TwitterBatch:
-    return _twikit_archive(result, _observed_at())
-
-  async def get_authenticated_user_id(self) -> str:
-    return TwitterIdentity(id=await self._client.user_id()).id
-
-  async def get_bookmarks(
-    self, max_results: int = 20, page: str | None = None
-  ) -> TwitterAPIResult:
-    if not self._client._user_id:
-      await self._login()
-    res = await self._client.get_bookmarks(count=max_results, cursor=page)
-    return TwitterAPIResult(
-      next_page=res.next_cursor,
-      previous_page=res.previous_cursor,
-      batch=self._resolve_tweets(res),
-      primary_post_ids=tuple(tweet.id for tweet in res),
-    )
-
-  async def get_tweets(
-    self, query: str, max_results: int = 20, page: str | None = None, tried: int = 0
-  ) -> TwitterAPIResult:
-    if not self._client._user_id:
-      await self._login()
-    try:
-      res = await self._client.search_tweet(
-        query=query, product="Latest", count=max_results, cursor=page
-      )
-    except twikit.errors.NotFound:
-      if tried < 3:
-        await asyncio.sleep(3)
-        return await self.get_tweets(query, max_results, page, tried + 1)
-      return TwitterAPIResult()
-    else:
-      return TwitterAPIResult(
-        next_page=res.next_cursor,
-        previous_page=res.previous_cursor,
-        batch=self._resolve_tweets(res),
-        primary_post_ids=tuple(tweet.id for tweet in res),
-      )
-
-  async def _get_a_reply_of(
-    self, from_: str, replies: twikit.utils.Result[twikit.Tweet]
-  ) -> twikit.Tweet | None:
-    if len(replies) == 0:
-      return None
-    for reply in replies:
-      if reply.user.screen_name == from_:
-        return reply
-    else:
-      await asyncio.sleep(5)
-      replies = await replies.next()
-      return await self._get_a_reply_of(from_, replies)
-
-  async def get_replies(
-    self, *conversation_ids: str, from_: str | None = None, max_results: int = 20
-  ) -> TwitterAPIResult:
-    res_tweets: list[twikit.Tweet] = []
-    for cid in conversation_ids:
-      await asyncio.sleep(3)
-      try:
-        tweet = await self._client.get_tweet_by_id(cid)
-      except twikit.errors.TweetNotAvailable:
-        continue
-      else:
-        replies = tweet.replies
-        if not replies:
-          continue
-        if from_:
-          the_reply = await self._get_a_reply_of(from_, replies)
-          if the_reply:
-            res_tweets.append(the_reply)
-        else:
-          res_tweets.extend(replies)
-
-    return TwitterAPIResult(
-      batch=self._resolve_tweets(res_tweets),
-      primary_post_ids=tuple(tweet.id for tweet in res_tweets),
+      bookmark_user_id=self.user_id,
     )

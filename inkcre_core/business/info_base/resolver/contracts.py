@@ -1,4 +1,5 @@
-from typing import Literal, TypeAlias
+from collections.abc import Iterator
+from typing import Literal, TypeAlias, get_args
 
 import pydantic
 
@@ -19,18 +20,7 @@ CoreResolverID: TypeAlias = Literal[
   "core.file.v1",
 ]
 
-CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = (
-  "core.text.v1",
-  "core.markdown.v1",
-  "core.html.v1",
-  "core.image.v1",
-  "core.audio.v1",
-  "core.video.v1",
-  "core.pdf.v1",
-  "core.epub.v1",
-  "core.zip.v1",
-  "core.file.v1",
-)
+CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = get_args(CoreResolverID)
 
 
 class ResolverContractError(RuntimeError):
@@ -39,6 +29,29 @@ class ResolverContractError(RuntimeError):
 
 class ResolverMethodInputError(pydantic.ValidationError):
   """Native input details, distinguishable from errors inside a content method."""
+
+  def issues(self) -> Iterator[tuple[tuple[str | int, ...], str, str]]:
+    """Some validation messages interpolate the submitted value, including union tags."""
+    for item in self.errors(include_input=False, include_context=False):
+      code = item["type"]
+      builtin = "url" in item and code not in (
+        "value_error",
+        "assertion_error",
+        "union_tag_invalid",
+      )
+      yield item["loc"], code, item["msg"] if builtin else "Invalid argument"
+
+
+def read_failure_message(error: Exception) -> str:
+  """Omit input snapshots from failures decoding stored content or configuration."""
+  if isinstance(error, ResolverMethodInputError):
+    return " | ".join(
+      f"{'.'.join(map(str, path)) or 'arguments'}: {message} ({code})"
+      for path, code, message in error.issues()
+    )
+  if isinstance(error, pydantic.ValidationError):
+    return "Resolver could not validate the content or configuration"
+  return str(error)
 
 
 class UnknownResolverMethodError(ResolverContractError, ValueError):

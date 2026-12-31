@@ -10,20 +10,11 @@ from extensions.accounting.catalog import create_book
 from extensions.accounting.domain import Book, Commodity
 from extensions.accounting.graph import Graph
 from inkcre_core.persistence.info_base.uow import graph_uow
-from tests.extension_program.harness import serve_extension
 
 
 @pytest.mark.database
-def test_accounting_mcp_closing(async_runner, monkeypatch):
-  async def journey():
-    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
-      await close_and_issue(mcp)
-
-  async_runner.run(journey())
-
-
-async def close_and_issue(mcp):
-  query, action = mcp.query, mcp.action
+async def test_accounting_mcp_closing(accounting):
+  query, action = accounting.query, accounting.action
   async with graph_uow() as uow:
     graph = Graph(uow)
     settings = Book(
@@ -37,7 +28,7 @@ async def close_and_issue(mcp):
     other = (await create_book(graph, other_settings))["id"]
 
   key = {"book": book, "period": "2026-02"}
-  mcp.grant(write=False)
+  accounting.grant(write=False)
   guide = await query('help("accounting")')
   for name in ("issued_reports", "issued_report", "export_issued_report"):
     assert f"def accounting_{name}(" in guide
@@ -60,7 +51,7 @@ async def close_and_issue(mcp):
   close_args = {**key, "body": {"reason": "二月结账", "actor": "复核"}}
   transfer = f"accounting_profit_transfer({transfer_args!r})"
   close = f"accounting_close_period({close_args!r})"
-  mcp.grant(write=True)
+  accounting.grant(write=True)
   for script in (transfer, close, issue):
     assert (await query(script, error=True))["line"] == 1
   assert await action(transfer) is None
@@ -128,7 +119,7 @@ async def close_and_issue(mcp):
   assert second["id"] != first["id"]
   assert f'"latest": {second["id"]}' in (await action(reissue, error=True))["message"]
 
-  mcp.grant(write=False)
+  accounting.grant(write=False)
   assert await query(listing) == [second, first]
   saved = {"book": book, "report": first["id"]}
   original = await query(f"accounting_issued_report({saved!r})")
@@ -150,7 +141,7 @@ async def close_and_issue(mcp):
   async def download(format_):
     args = {**saved, "format": format_}
     link = await query(f"accounting_export_issued_report({args!r})")
-    response = await mcp.browser.get(link["url"])
+    response = await accounting.browser.get(link["url"])
     assert response.status_code == 200
     return response.content
 

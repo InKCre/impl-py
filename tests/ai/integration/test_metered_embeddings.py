@@ -51,7 +51,7 @@ def _trial():
   )
 
 
-def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
+async def test_prepaid_exact_scope_and_no_resend(monkeypatch):
   tariff = replace(heroku._TARIFF, account=uuid4().hex, trial_nano=102400)
   monkeypatch.setattr(heroku, "_TARIFF", tariff)
 
@@ -92,27 +92,23 @@ def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
-  async def scenario():
-
-    with pytest.raises(AIInputUnavailableError):
-      await _request(["repo A"])
-    with _trial():
-      for items in (["repo A", "private"], ["查找"], ["repo B", "repo B"]):
-        with pytest.raises(AIInputUnavailableError):
-          await _request(items)
-      assert not ledger()
-      vectors = await _request(["repo A", "repo B"])
-      assert [v[0] for v in vectors] == [1, 2]
-      with pytest.raises(httpx.ReadTimeout):
-        await _request(["查找"], purpose="query")
+  with pytest.raises(AIInputUnavailableError):
+    await _request(["repo A"])
+  with _trial():
+    for items in (["repo A", "private"], ["查找"], ["repo B", "repo B"]):
       with pytest.raises(AIInputUnavailableError):
-        await _request(["查找"], purpose="query")
-    with _trial(), pytest.raises(AIQuotaExceeded):
-      await _request(["repo A"])
-    assert sent == ["search_document", "search_query"]
-    assert ledger() == [("document", 102400, 1000), ("query", 51200, None)]
-
-  async_runner.run(scenario())
+        await _request(items)
+    assert not ledger()
+    vectors = await _request(["repo A", "repo B"])
+    assert [v[0] for v in vectors] == [1, 2]
+    with pytest.raises(httpx.ReadTimeout):
+      await _request(["查找"], purpose="query")
+    with pytest.raises(AIInputUnavailableError):
+      await _request(["查找"], purpose="query")
+  with _trial(), pytest.raises(AIQuotaExceeded):
+    await _request(["repo A"])
+  assert sent == ["search_document", "search_query"]
+  assert ledger() == [("document", 102400, 1000), ("query", 51200, None)]
 
 
 @pytest.mark.parametrize(
@@ -126,9 +122,7 @@ def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
     },
   ],
 )
-def test_invalid_receipt_does_not_release_money_or_log_body(
-  async_runner, monkeypatch, receipt
-):
+async def test_invalid_receipt_does_not_release_money_or_log_body(monkeypatch, receipt):
   tariff = replace(heroku._TARIFF, account=uuid4().hex, monthly_nano=51200)
   monkeypatch.setattr(heroku, "_TARIFF", tariff)
 
@@ -137,19 +131,15 @@ def test_invalid_receipt_does_not_release_money_or_log_body(
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
-  async def scenario():
-
-    with _trial():
-      with pytest.raises(AIOutputContractError) as exc:
-        await _request(["repo A"])
-      assert "private input" not in str(exc.value)
-      with pytest.raises(AIQuotaExceeded):
-        await _request(["repo B"])
-
-  async_runner.run(scenario())
+  with _trial():
+    with pytest.raises(AIOutputContractError) as exc:
+      await _request(["repo A"])
+    assert "private input" not in str(exc.value)
+    with pytest.raises(AIQuotaExceeded):
+      await _request(["repo B"])
 
 
-def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
+async def test_managed_embedding_budget_and_batches(monkeypatch):
   from inkcre_core.business.ai import InvalidAIProviderConfigError
 
   account = uuid4().hex
@@ -179,24 +169,22 @@ def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
   with pytest.raises(InvalidAIProviderConfigError):
-    async_runner.run(_request(["doc"], managed=True))
+    await _request(["doc"], managed=True)
   assert not sent
   monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0050688")
-  values = async_runner.run(_request(["doc"] * 97, managed=True))
+  values = await _request(["doc"] * 97, managed=True)
   assert len(values) == 97
   query = "文" * 160 + "末尾"
-  assert (
-    len(async_runner.run(_request([query], managed=True, alias=13, purpose="query"))) == 1
-  )
+  assert len(await _request([query], managed=True, alias=13, purpose="query")) == 1
   assert [len(item["input"]) for item in sent] == [96, 1, 2]
   assert sent[-1]["input_type"] == "search_query" and "".join(sent[-1]["input"]) == query
   with pytest.raises(AIQuotaExceeded):
-    async_runner.run(_request(["new alias"], managed=True, alias=14))
+    await _request(["new alias"], managed=True, alias=14)
   assert len(sent) == 3
 
 
 @pytest.mark.parametrize("status", [401, 429, 502])
-def test_only_explicit_declines_return_the_reservation(async_runner, monkeypatch, status):
+async def test_only_explicit_declines_return_the_reservation(monkeypatch, status):
   from inkcre_core.business.ai.contracts import AIRateLimited, AIRequestDeclined
 
   monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=uuid4().hex))
@@ -213,16 +201,16 @@ def test_only_explicit_declines_return_the_reservation(async_runner, monkeypatch
     status
   ]
   with pytest.raises(expected) as exc:
-    async_runner.run(_request(["private input"], managed=True))
+    await _request(["private input"], managed=True)
   if isinstance(exc.value, AIRateLimited):
     assert exc.value.retry_after == 73
   assert "private input" not in str(exc.value)
   with pytest.raises(AIQuotaExceeded if status == 502 else expected):
-    async_runner.run(_request(["another"], managed=True, alias=123))
+    await _request(["another"], managed=True, alias=123)
   assert len(sent) == (1 if status == 502 else 2)
 
 
-def test_managed_aliases_share_last_reservation_across_months(async_runner, monkeypatch):
+async def test_managed_aliases_share_last_reservation_across_months(monkeypatch):
   import asyncio
 
   account = uuid4().hex
@@ -244,7 +232,7 @@ def test_managed_aliases_share_last_reservation_across_months(async_runner, monk
       return_exceptions=True,
     )
 
-  outcomes = async_runner.run(race())
+  outcomes = await race()
   assert {type(result) for result in outcomes} == {httpx.ReadTimeout, AIQuotaExceeded}
   assert len(sent) == 1
 
@@ -258,11 +246,11 @@ def test_managed_aliases_share_last_reservation_across_months(async_runner, monk
     )
     db.commit()
   with pytest.raises(AIQuotaExceeded):
-    async_runner.run(_request(["next month"], managed=True))
+    await _request(["next month"], managed=True)
   assert len(sent) == 1
 
 
-def test_provider_budgets_and_shared_account_are_independent(async_runner, monkeypatch):
+async def test_provider_budgets_and_shared_account_are_independent(monkeypatch):
   account = uuid4().hex
   monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=account))
   monkeypatch.setenv("INFERENCE_KEY", "test-key")
@@ -282,22 +270,20 @@ def test_provider_budgets_and_shared_account_are_independent(async_runner, monke
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
-  def charge(provider, budget):
-    return async_runner.run(
-      _request(["hello"], managed=True, alias=provider, budget=budget)
-    )
+  async def charge(provider, budget):
+    return await _request(["hello"], managed=True, alias=provider, budget=budget)
 
   # A holds 512 tokens initially, settles 7 and can reserve 512 again.
-  charge(21, "0.0000519")
-  charge(21, "0.0000519")
+  await charge(21, "0.0000519")
+  await charge(21, "0.0000519")
   with pytest.raises(AIQuotaExceeded):
-    charge(21, "0.0000519")
-  charge(22, "0.0000512")
+    await charge(21, "0.0000519")
+  await charge(22, "0.0000512")
   with pytest.raises(AIQuotaExceeded):
-    charge(23, 0)
+    await charge(23, 0)
   monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.0000532")
   with pytest.raises(AIQuotaExceeded):
-    charge(24, "5")
+    await charge(24, "5")
   assert len(sent) == 3
   with TestSession() as db:
     rows = (

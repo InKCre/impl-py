@@ -6,7 +6,13 @@ import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
 
-from .capability import CAPABILITIES_ADAPTER, AIModelCapability, normalize_capabilities
+from inkcre_core.schemas import fields
+from .capability import (
+  CAPABILITIES_ADAPTER,
+  AIModelCapability,
+  normalize_capabilities,
+  order_capabilities,
+)
 
 
 AIDialectID: typing.TypeAlias = str
@@ -38,50 +44,13 @@ class AIProviderModel(sqlmodel.SQLModel, table=True):
 
   __tablename__ = "ai_providers"  # type: ignore
 
-  id: AIProviderID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
-  name: str = sqlmodel.Field(sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False))
-  dialect: AIDialectID = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  config: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
-  enabled: bool = sqlmodel.Field(
-    default=True,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean,
-      nullable=False,
-      server_default=sqlalchemy.true(),
-    ),
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  id: AIProviderID | None = fields.bigint_identity()
+  name: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  dialect: AIDialectID = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  config: dict[str, typing.Any] = fields.json_object()
+  enabled: bool = fields.flag(default=True)
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
 
 class AIModelModel(sqlmodel.SQLModel, table=True):
@@ -94,14 +63,7 @@ class AIModelModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: AIModelID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
+  id: AIModelID | None = fields.bigint_identity()
   provider: AIProviderID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.BigInteger,
@@ -109,46 +71,17 @@ class AIModelModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     )
   )
-  native_model_id: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  name: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
+  native_model_id: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  name: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
   capabilities: tuple[AIModelCapability, ...] = sqlmodel.Field(
     default=(),
     sa_column=sqlalchemy.Column(AICapabilitiesType(), nullable=False),
   )
-  enabled: bool = sqlmodel.Field(
-    default=True,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean,
-      nullable=False,
-      server_default=sqlalchemy.true(),
-    ),
-  )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  enabled: bool = fields.flag(default=True)
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()
 
-  @pydantic.field_validator("capabilities", mode="before")
-  @classmethod
-  def canonical_capabilities(cls, value: typing.Any) -> tuple[AIModelCapability, ...]:
-    return normalize_capabilities(value)
+  _order_capabilities = pydantic.field_validator("capabilities")(order_capabilities)
 
 
 class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
@@ -164,18 +97,8 @@ class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: EmbeddingProfileID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
-  name: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
+  id: EmbeddingProfileID | None = fields.bigint_identity()
+  name: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
   ai_model: AIModelID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.BigInteger,
@@ -198,19 +121,5 @@ class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
   dimensions: int = sqlmodel.Field(
     sa_column=sqlalchemy.Column(sqlalchemy.Integer, nullable=False)
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  updated_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  updated_at: datetime.datetime = fields.current_timestamp()

@@ -9,8 +9,15 @@ from bs4 import BeautifulSoup, Tag
 MAILING_LIST_RESOLVER = "extensions.mail.mailing_list.v1"
 NEWSLETTER_HTML_RESOLVER = "extensions.mail.newsletter_html.v1"
 NEWSLETTER_TEXT_RESOLVER = "extensions.mail.newsletter_text.v1"
-HTML_BODY_RESOLVERS = {"core.html.v1", NEWSLETTER_HTML_RESOLVER}
-TEXT_BODY_RESOLVERS = {"core.text.v1", NEWSLETTER_TEXT_RESOLVER}
+TEXT_RESOLVER = "core.text.v1"
+HTML_RESOLVER = "core.html.v1"
+# Each pair lists the ordinary and newsletter Resolver for the same body format.
+BODY_RESOLVERS = {
+  "text/plain": (TEXT_RESOLVER, NEWSLETTER_TEXT_RESOLVER),
+  "text/html": (HTML_RESOLVER, NEWSLETTER_HTML_RESOLVER),
+}
+TEXT_BODY_RESOLVERS = set(BODY_RESOLVERS["text/plain"])
+HTML_BODY_RESOLVERS = set(BODY_RESOLVERS["text/html"])
 
 _CONTROL = re.compile(
   r"(?:unsubscribe(?: from (?:this list|these emails))?|"
@@ -40,12 +47,11 @@ def clean_link(value: str) -> str:
     return value
   if url.scheme.lower() not in {"http", "https"} or not url.netloc:
     return value
-  keys = {unquote_plus(item.partition("=")[0]).lower() for item in url.query.split("&")}
-  if keys & _SIGNATURE_PARAMETERS:
-    return value
   kept = []
   for item in url.query.split("&"):
     key = unquote_plus(item.partition("=")[0]).lower()
+    if key in _SIGNATURE_PARAMETERS:
+      return value
     if not key.startswith("utm_") and key not in _TRACKING_PARAMETERS:
       kept.append(item)
   query = "&".join(kept)

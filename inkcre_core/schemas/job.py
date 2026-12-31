@@ -4,8 +4,9 @@ import typing
 
 import pydantic
 import sqlalchemy
-import sqlalchemy.dialects.postgresql
 import sqlmodel
+
+from inkcre_core.schemas import fields
 
 
 JobTypeID: typing.TypeAlias = str
@@ -36,20 +37,9 @@ class JobTypeModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: JobTypeID = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, primary_key=True)
-  )
-  description: str = sqlmodel.Field(
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=False)
-  )
-  parameters_schema: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
+  id: JobTypeID = sqlmodel.Field(primary_key=True, sa_type=sqlalchemy.Text)
+  description: str = sqlmodel.Field(sa_type=sqlalchemy.Text)
+  parameters_schema: dict[str, typing.Any] = fields.json_object()
   default_timeout_seconds: int = sqlmodel.Field(
     gt=0,
     sa_column=sqlalchemy.Column(sqlalchemy.Integer, nullable=False),
@@ -83,14 +73,7 @@ class JobModel(sqlmodel.SQLModel, table=True):
     ),
   )
 
-  id: JobID | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.BigInteger,
-      sqlalchemy.Identity(),
-      primary_key=True,
-    ),
-  )
+  id: JobID | None = fields.bigint_identity()
   type: JobTypeID = sqlmodel.Field(
     sa_column=sqlalchemy.Column(
       sqlalchemy.Text,
@@ -98,36 +81,11 @@ class JobModel(sqlmodel.SQLModel, table=True):
       nullable=False,
     )
   )
-  parameters: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
-  submission_traceparent: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  submission_tracestate: str | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.Text, nullable=True),
-  )
-  state: dict[str, typing.Any] = sqlmodel.Field(
-    default_factory=dict,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.dialects.postgresql.JSONB,
-      nullable=False,
-      server_default=sqlalchemy.text("'{}'::jsonb"),
-    ),
-  )
-  abort_requested: bool = sqlmodel.Field(
-    default=False,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()
-    ),
-  )
+  parameters: dict[str, typing.Any] = fields.json_object()
+  submission_traceparent: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  submission_tracestate: str | None = sqlmodel.Field(default=None, sa_type=sqlalchemy.Text)
+  state: dict[str, typing.Any] = fields.json_object()
+  abort_requested: bool = fields.flag(default=False)
   timeout_seconds: int = sqlmodel.Field(
     gt=0,
     sa_column=sqlalchemy.Column(sqlalchemy.Integer, nullable=False),
@@ -145,27 +103,12 @@ class JobModel(sqlmodel.SQLModel, table=True):
       server_default=JobStatus.PENDING.value,
     ),
   )
-  created_at: datetime.datetime = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(
-      sqlalchemy.TIMESTAMP(timezone=True),
-      nullable=False,
-      server_default=sqlalchemy.text("CURRENT_TIMESTAMP"),
-    ),
-  )
-  started_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
-  closed_at: datetime.datetime | None = sqlmodel.Field(
-    default=None,
-    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
-  )
+  created_at: datetime.datetime = fields.current_timestamp()
+  started_at: datetime.datetime | None = fields.optional_timestamp()
+  closed_at: datetime.datetime | None = fields.optional_timestamp()
 
 
-class JobCreateForm(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+class JobCreateForm(pydantic.BaseModel, extra="forbid"):
   type: JobTypeID
   parameters: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
   timeout_seconds: int | None = pydantic.Field(default=None, gt=0)

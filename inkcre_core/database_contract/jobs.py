@@ -1,16 +1,18 @@
 """Built-in Job inputs and catalog facts. Importing them never registers executors."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import pydantic
 
 
-class SourceCollectParameters(pydantic.BaseModel):
+type SourceCommand = Literal["collect", "backfill"]
+
+
+class SourceCollectParameters(pydantic.BaseModel, extra="forbid"):
   """Parameters of the exact ordinary Source Job type."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
-
+  command: ClassVar[SourceCommand] = "collect"
   source: int
   config: dict[str, object] = pydantic.Field(default_factory=dict)
 
@@ -18,38 +20,29 @@ class SourceCollectParameters(pydantic.BaseModel):
 class SourceBackfillParameters(SourceCollectParameters):
   """Parameters of the exact historical Source Job type."""
 
+  command = "backfill"
 
-class LexicalMaintenanceOptions(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
+class LexicalMaintenanceOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   max_records: int = pydantic.Field(default=100, ge=1)
   scan_page_size: int = pydantic.Field(default=100, ge=1)
   diagnostic_limit: int = pydantic.Field(default=20, ge=0)
-  after_block: int = pydantic.Field(default=0, ge=0, le=2147483647)
-  rebuild_cutoff: pydantic.AwareDatetime | None = None
-
-  @pydantic.model_serializer(mode="wrap")
-  def serialize_options(self, handler: pydantic.SerializerFunctionWrapHandler):
-    data = handler(self)
-    if self.after_block == 0:
-      data.pop("after_block", None)
-    if self.rebuild_cutoff is None:
-      data.pop("rebuild_cutoff", None)
-    return data
+  after_block: int = pydantic.Field(
+    default=0, ge=0, le=2147483647, exclude_if=lambda value: value == 0
+  )
+  rebuild_cutoff: pydantic.AwareDatetime | None = pydantic.Field(
+    default=None, exclude_if=lambda value: value is None
+  )
 
 
-class LexicalMaintenanceJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   options: LexicalMaintenanceOptions = pydantic.Field(
     default_factory=LexicalMaintenanceOptions
   )
 
 
-class EmbeddingMaintenanceOptions(pydantic.BaseModel):
+class EmbeddingMaintenanceOptions(pydantic.BaseModel, extra="forbid", frozen=True):
   """Peer-local bounds for one resumable maintenance invocation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   max_embeddings: int = pydantic.Field(default=100, ge=1)
   batch_size: int = pydantic.Field(default=20, ge=1)
@@ -57,18 +50,20 @@ class EmbeddingMaintenanceOptions(pydantic.BaseModel):
   diagnostic_limit: int = pydantic.Field(default=20, ge=0)
 
 
-class EmbeddingMaintenanceJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   profile: int | None = None
   options: EmbeddingMaintenanceOptions = pydantic.Field(
     default_factory=EmbeddingMaintenanceOptions
   )
 
 
-class MediaInterpretationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+class SemanticMaintainParameters(EmbeddingMaintenanceJobParameters):
+  """Automatic work may only consume enabled index targets."""
 
+  automatic: bool = False
+
+
+class MediaInterpretationJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   after_block: int | None = pydantic.Field(
     default=None,
     ge=0,
@@ -86,33 +81,25 @@ class MediaInterpretationJobParameters(pydantic.BaseModel):
   )
 
 
-class RuminationRequest(pydantic.BaseModel):
+class RuminationRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """Explicit request to reconsider one focal Block."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: int
 
 
-class MediaInterpretationRequest(pydantic.BaseModel):
+class MediaInterpretationRequest(pydantic.BaseModel, extra="forbid", frozen=True):
   """Interpret one media Block, optionally revising an existing interpretation."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: int
   recompute: bool = False
 
 
-class AutomaticOrganizationJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AutomaticOrganizationJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   max_seeds: int = pydantic.Field(default=10, ge=3, le=100)
 
 
-class ReferenceExpansionParameters(pydantic.BaseModel):
+class ReferenceExpansionParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   """Discover direct references or collect a selection of them."""
-
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
   block: pydantic.PositiveInt
   action: Literal["discover", "collect"] = "discover"
@@ -131,16 +118,12 @@ class ReferenceExpansionParameters(pydantic.BaseModel):
     return self
 
 
-class SummarizeBlock(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SummarizeBlock(pydantic.BaseModel, extra="forbid", frozen=True):
   block: pydantic.PositiveInt
   model: pydantic.PositiveInt
 
 
-class SummarizeReferences(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class SummarizeReferences(pydantic.BaseModel, extra="forbid", frozen=True):
   references_of: pydantic.PositiveInt
   model: pydantic.PositiveInt
   urls: list[str] | None = pydantic.Field(default=None, min_length=1)
@@ -150,9 +133,7 @@ class MaterialSummaryParameters(pydantic.RootModel[SummarizeBlock | SummarizeRef
   """Summarize a Block or the distinct originals already linked from a Block."""
 
 
-class AgentQueryJobParameters(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class AgentQueryJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   sink: int
   query: str = pydantic.Field(min_length=1)
 
@@ -163,6 +144,17 @@ class JobDefinition[P: pydantic.BaseModel]:
   description: str
   parameters_model: type[P]
   default_timeout_seconds: int
+
+
+def _automatic(
+  behavior: str, description: str
+) -> JobDefinition[AutomaticOrganizationJobParameters]:
+  return JobDefinition(
+    f"core.organization.{behavior}.automatic.v1",
+    description,
+    AutomaticOrganizationJobParameters,
+    1800,
+  )
 
 
 SOURCE_COLLECT = JobDefinition(
@@ -198,7 +190,7 @@ LEXICAL_AUTO_MAINTAIN = JobDefinition(
 SEMANTIC_MAINTAIN = JobDefinition(
   "core.semantic_retrieval.maintain.v1",
   "Maintain missing or stale semantic embedding records.",
-  EmbeddingMaintenanceJobParameters,
+  SemanticMaintainParameters,
   900,
 )
 SEMANTIC_REBUILD = JobDefinition(
@@ -219,47 +211,28 @@ EXPLICIT_RUMINATION = JobDefinition(
   RuminationRequest,
   1800,
 )
-RUMINATION = JobDefinition(
-  "core.organization.rumination.automatic.v1",
-  "Automatically reconsider bounded information seeds through rumination.",
-  AutomaticOrganizationJobParameters,
-  1800,
+RUMINATION = _automatic(
+  "rumination", "Automatically reconsider bounded information seeds through rumination."
 )
-SUPERSESSION = JobDefinition(
-  "core.organization.supersession.automatic.v1",
-  "Automatically judge bounded scoped-supersession candidates.",
-  AutomaticOrganizationJobParameters,
-  1800,
+SUPERSESSION = _automatic(
+  "supersession", "Automatically judge bounded scoped-supersession candidates."
 )
-REFINEMENT = JobDefinition(
-  "core.organization.refinement.automatic.v1",
-  "Automatically judge bounded non-dominating refinement candidates.",
-  AutomaticOrganizationJobParameters,
-  1800,
+REFINEMENT = _automatic(
+  "refinement", "Automatically judge bounded non-dominating refinement candidates."
 )
-EVIDENCE_STANCE = JobDefinition(
-  "core.organization.evidence-stance.automatic.v1",
-  "Automatically judge bounded attributable evidence stances.",
-  AutomaticOrganizationJobParameters,
-  1800,
+EVIDENCE_STANCE = _automatic(
+  "evidence-stance", "Automatically judge bounded attributable evidence stances."
 )
-SYNTHESIS = JobDefinition(
-  "core.organization.synthesis.automatic.v1",
-  "Automatically create bounded provenance-preserving syntheses.",
-  AutomaticOrganizationJobParameters,
-  1800,
+SYNTHESIS = _automatic(
+  "synthesis", "Automatically create bounded provenance-preserving syntheses."
 )
-REFERENT_ANCHORING = JobDefinition(
-  "core.organization.existing-referent-anchoring.automatic.v1",
+REFERENT_ANCHORING = _automatic(
+  "existing-referent-anchoring",
   "Automatically anchor bounded mentions to existing referents.",
-  AutomaticOrganizationJobParameters,
-  1800,
 )
-DUPLICATE_ASSERTION = JobDefinition(
-  "core.organization.duplicate-assertion.automatic.v1",
+DUPLICATE_ASSERTION = _automatic(
+  "duplicate-assertion",
   "Automatically judge bounded provenance-aware duplicate assertions.",
-  AutomaticOrganizationJobParameters,
-  1800,
 )
 REFERENCE_EXPANSION = JobDefinition(
   "core.organization.expand-references.v1",

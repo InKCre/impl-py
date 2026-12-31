@@ -109,8 +109,8 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       db_session, V1, json.dumps(canonical_v1, separators=(",", ":")), -4
     )
     relation = RelationModel(
-      from_=memo_id,
-      to_=attachment_id,
+      from_block_id=memo_id,
+      to_block_id=attachment_id,
       content="attachment:0",
     )
     db_session.add(relation)
@@ -133,7 +133,7 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       db_session=db_session,
     )
     assert len(content_relations) == 1
-    semantic_id = content_relations[0].to_
+    semantic_id = content_relations[0].to_block_id
     semantic = _read_historical_block(semantic_id, db_session)
     assert semantic is not None
     assert semantic.resolver == "core.image.v1"
@@ -146,7 +146,9 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       content="attachment:0",
       db_session=db_session,
     )
-    assert [(item.from_, item.to_) for item in owner] == [(memo_id, attachment_id)]
+    assert [(item.from_block_id, item.to_block_id) for item in owner] == [
+      (memo_id, attachment_id)
+    ]
 
   command.downgrade(config, PREVIOUS_REVISION)
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
@@ -175,7 +177,9 @@ def test_seeded_v1_upgrade_and_downgrade_preserve_identity_blob_and_owner_slot(
       content="attachment:0",
       db_session=db_session,
     )
-    assert [(item.from_, item.to_) for item in owner] == [(memo_id, attachment_id)]
+    assert [(item.from_block_id, item.to_block_id) for item in owner] == [
+      (memo_id, attachment_id)
+    ]
 
   command.upgrade(config, "head")
   with sqlmodel.Session(engine) as db_session:
@@ -213,7 +217,9 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
       for _ in range(2)
     )
     for metadata_id in metadata_ids:
-      db_session.add(RelationModel(from_=metadata_id, to_=semantic_id, content="content"))
+      db_session.add(
+        RelationModel(from_block_id=metadata_id, to_block_id=semantic_id, content="content")
+      )
     db_session.commit()
 
   with sqlmodel.Session(engine, expire_on_commit=False) as db_session:
@@ -226,9 +232,7 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
       relation.model_dump()
       for relation in db_session.exec(
         sqlmodel.select(RelationModel)
-        .where(
-          RelationModel.from_.in_(metadata_ids)  # pyrefly: ignore[missing-attribute]
-        )
+        .where(sqlmodel.col(RelationModel.from_block_id).in_(metadata_ids))
         .order_by(sqlmodel.col(RelationModel.id))
       ).all()
     ]
@@ -245,9 +249,7 @@ def test_failed_downgrade_preserves_shared_semantic_content(attachment_database)
       relation.model_dump()
       for relation in db_session.exec(
         sqlmodel.select(RelationModel)
-        .where(
-          RelationModel.from_.in_(metadata_ids)  # pyrefly: ignore[missing-attribute]
-        )
+        .where(sqlmodel.col(RelationModel.from_block_id).in_(metadata_ids))
         .order_by(sqlmodel.col(RelationModel.id))
       ).all()
     ] == original_relations

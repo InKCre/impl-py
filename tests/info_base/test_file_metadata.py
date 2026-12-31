@@ -73,12 +73,12 @@ def test_unwrapped_pointers_keep_original_content(content):
   assert block.file_metadata is None
 
 
-def test_envelope_like_inline_json_is_untouched(async_runner):
+async def test_envelope_like_inline_json_is_untouched():
   content = FileMetadata(filename="internal").wrap("ordinary")
   block = BlockModel(resolver="core.text.v1", content=content)
   assert block.storage_pointer == content
   assert block.file_metadata is None
-  assert async_runner.run(block.get_hydrated_content()) == content
+  assert await block.get_hydrated_content() == content
 
 
 def test_invalid_file_attributes_do_not_hide_storage_pointer():
@@ -91,8 +91,8 @@ def test_invalid_file_attributes_do_not_hide_storage_pointer():
   assert block.file_metadata is None
 
 
-def test_transfer_url_consumes_unwrapped_pointer(async_runner, monkeypatch):
-  storage = HTTPStorage(StorageModel(id=-1, type="http", name="HTTP", config={}))
+async def test_transfer_url_consumes_unwrapped_pointer(monkeypatch):
+  storage = HTTPStorage(StorageModel(id=-1, type="http"))
   monkeypatch.setattr(StorageManager, "get_storage_async", AsyncMock(return_value=storage))
   pointer = "https://example.invalid/opaque?location=原件"
   block = BlockModel(
@@ -100,4 +100,4 @@ def test_transfer_url_consumes_unwrapped_pointer(async_runner, monkeypatch):
     resolver="core.text.v1",
     content=FileMetadata(filename="原件.txt").wrap(pointer),
   )
-  assert async_runner.run(TextResolver(block).get_transfer_url()) == pointer
+  assert await TextResolver(block).get_transfer_url() == pointer

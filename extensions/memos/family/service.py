@@ -1,11 +1,18 @@
-from app.business.info_base.resolver import ResolverManager
-from app.persistence.info_base.uow import graph_uow
+from collections import defaultdict
+
+from app.persistence.info_base.uow import GraphUnitOfWork, graph_uow
+from app.schemas.info_base import row_id
 from app.schemas.info_base.block import BlockModel
-from libs.obsrv.main import get_logger
+from app.schemas.info_base.relation import RelationModel
 
 from . import graph
 from .graph import MemoNotFoundError as MemoNotFoundError
-from .attachment import AttachmentApplicationService, memo_attachments, set_memo_attachments
+from .attachment import (
+  AttachmentApplicationService,
+  memo_attachments,
+  read_attachments,
+  set_memo_attachments,
+)
 from .schema import (
   CanonicalMemo,
   CanonicalMemoPatch,
@@ -16,15 +23,41 @@ from .schema import (
 )
 
 
-logger = get_logger()
+async def read_memos(
+  uow: GraphUnitOfWork, roots: tuple[BlockModel, ...]
+) -> tuple[SolvedMemo, ...]:
+  """The same projection for a page, a command result or an individual reader."""
+  ids = tuple(row_id(block) for block in roots)
+  outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
+  for edge in await uow.relations.get_outgoing_many(ids):
+    outgoing[edge.from_block_id].append(edge)
+  links = {key: graph.solve_memo_links(key, tuple(outgoing[key])) for key in ids}
+  files = {file for link in links.values() for file in link.attachment_ids}
+  attachments = await read_attachments(uow, await uow.blocks.get_many(files))
+  if missing := files - attachments.keys():
+    raise ValueError(f"Missing attachments: {sorted(missing)}")
+
+  memos = []
+  for block in roots:
+    if block.storage is not None:
+      raise ValueError("CanonicalMemo v1 requires inline JSON content")
+    key = row_id(block)
+    link = links[key]
+    memos.append(
+      SolvedMemo(
+        block_id=key,
+        canonical=CanonicalMemo.from_block_content(block.content),
+        attachments=tuple(attachments[k][0] for k in link.attachment_ids),
+        parent_id=link.parent_id,
+        reference_ids=link.reference_ids,
+      )
+    )
+  return tuple(memos)
 
 
-async def _solve_memo(block: BlockModel, page: graph.MemoRead | None = None) -> SolvedMemo:
-  resolver = page.resolver(block) if page else ResolverManager.get(block)
-  solved = await resolver.get_solved_content()
-  if not isinstance(solved, SolvedMemo):
-    raise TypeError("Memo resolver returned an unexpected solved value")
-  return solved
+def _inherit_visibility(memo: CanonicalMemo, parent: BlockModel) -> CanonicalMemo:
+  visibility = CanonicalMemo.from_block_content(parent.content).visibility
+  return memo.model_copy(update={"visibility": visibility})
 
 
 class MemoApplicationService:
@@ -36,14 +69,18 @@ class MemoApplicationService:
     canonical: CanonicalMemo,
     *,
     attachment_ids: tuple[int, ...] = (),
+    parent_id: int | None = None,
   ) -> SolvedMemo:
     async with graph_uow() as uow:
+      if parent_id is not None:
+        parent = await graph.require_root(parent_id, uow, lock=True)
+        canonical = _inherit_visibility(canonical, parent)
       block = await graph.create_root(canonical, uow)
-      if block.id is None:
-        raise RuntimeError("Persisted memo root has no ID")
-      await set_memo_attachments(block.id, attachment_ids, uow, current=())
-
-    return await _solve_memo(block)
+      key = row_id(block)
+      if parent_id is not None:
+        await uow.relations.create(key, parent_id, graph.PARENT_RELATION)
+      await set_memo_attachments(key, attachment_ids, uow, current=())
+      return (await read_memos(uow, (block,)))[0]
 
   @classmethod
   async def create_comment(
@@ -53,19 +90,7 @@ class MemoApplicationService:
     *,
     attachment_ids: tuple[int, ...] = (),
   ) -> SolvedMemo:
-    async with graph_uow() as uow:
-      parent = await graph.require_root(parent_id, uow, lock=True)
-      parent_canonical = CanonicalMemo.from_block_content(parent.content)
-      comment_canonical = canonical.model_copy(
-        update={"visibility": parent_canonical.visibility}
-      )
-      block = await graph.create_root(comment_canonical, uow)
-      if block.id is None:
-        raise RuntimeError("Persisted memo comment has no ID")
-      await uow.relations.create(block.id, parent_id, graph.PARENT_RELATION)
-      await set_memo_attachments(block.id, attachment_ids, uow, current=())
-
-    return await _solve_memo(block)
+    return await cls.create(canonical, parent_id=parent_id, attachment_ids=attachment_ids)
 
   @classmethod
   async def update(
@@ -89,19 +114,19 @@ class MemoApplicationService:
         if len(parents) > 1:
           raise ValueError(f"Memo memos/{block_id} has multiple parent relations")
         if parents:
-          parent = await graph.find_root(parents[0].to_, uow)
+          parent = await graph.find_root(parents[0].to_block_id, uow)
           if parent is None:
             raise ValueError(f"Memo memos/{block_id} has a missing parent")
-          parent_canonical = CanonicalMemo.from_block_content(parent.content)
-          updated = updated.model_copy(update={"visibility": parent_canonical.visibility})
+          updated = _inherit_visibility(updated, parent)
         block.content = updated.to_block_content()
       if attachment_ids is not None:
         cleanup = await set_memo_attachments(
           block_id, attachment_ids, uow, current=await memo_attachments(block_id, uow)
         )
 
+      (saved,) = await read_memos(uow, (block,))
     await AttachmentApplicationService.cleanup_detached(cleanup, block_id)
-    return await _solve_memo(block)
+    return saved
 
   @classmethod
   async def list_top_level(
@@ -115,11 +140,7 @@ class MemoApplicationService:
       selected, next_cursor = await graph.select_top_level_roots(
         uow, archived=archived, after=after, limit=limit
       )
-      page = await graph.MemoRead.memos(uow, selected)
-    return MemoPage(
-      memos=tuple([await _solve_memo(block, page) for block in selected]),
-      next_cursor=next_cursor,
-    )
+      return MemoPage(memos=await read_memos(uow, selected), next_cursor=next_cursor)
 
   @classmethod
   async def list_comments(
@@ -133,28 +154,15 @@ class MemoApplicationService:
       blocks, next_block_id, total_size = await graph.list_comment_roots(
         parent_id, uow, limit=limit, after_block_id=after_block_id
       )
-      page = await graph.MemoRead.memos(uow, blocks)
-    return CommentPage(
-      comments=tuple([await _solve_memo(block, page) for block in blocks]),
-      next_block_id=next_block_id,
-      total_size=total_size,
-    )
+      return CommentPage(
+        comments=await read_memos(uow, blocks),
+        next_block_id=next_block_id,
+        total_size=total_size,
+      )
 
   @classmethod
   async def delete(cls, block_id: int) -> None:
-    async with graph_uow() as uow:
-      plan = await graph.owned_deletion_plan(block_id, uow)
-      if not await uow.blocks.delete(block_id):
-        raise MemoNotFoundError(f"Memo memos/{block_id} not found")
-
-    for comment_id in plan.comment_ids:
-      try:
-        async with graph_uow() as uow:
-          await uow.blocks.delete(comment_id)
-      except Exception:
-        logger.exception(
-          "Best-effort memo comment cleanup failed",
-          extra={"memo_id": block_id, "comment_id": comment_id},
-        )
-
-    await AttachmentApplicationService.cleanup_detached(plan.attachment_ids, block_id)
+    # A reply concurrent with deletion must not become a new top-level memo.
+    async with graph_uow(repeatable_read=True) as uow:
+      detached = await graph.delete_tree(block_id, uow)
+    await AttachmentApplicationService.cleanup_detached(detached, block_id)

@@ -6,11 +6,11 @@ authors = [{ name = "Lan_zhijiang", email = "lanzhijiang@foxmail.com" }]
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "pydantic (>=2.11.7,<3.0.0)",
+    "typing-extensions>=4.16,<5",
+    "pydantic (>=2.12.0,<3.0.0)",
     "pydantic-settings (>=2.14.2,<3.0.0)",
     "sqlalchemy[asyncio]<3.0.0,>=2.0.41",
     "aiohttp (>=3.14.4,<4.0.0)",
-    "tencentcloud-sdk-python-lke (>=3.0.1427,<4.0.0)",
     "psycopg[binary] (>=3.2.0,<4.0.0)",
     "openai (>=1.97.1,<2.0.0)",
     "numpy (>=2.3.2,<3.0.0)",
@@ -20,7 +20,6 @@ dependencies = [
     "certifi>=2026.10.19",
     "urllib3>=2.8,<3",
     "sqlmodel (>=0.0.24,<0.0.25)",
-    "datadot (>=1.0.0,<2.0.0)",
     "html2text>=2025.4.15",
     "PyJWT>=2.10.1",
     "beautifulsoup4>=4.12.0,<5.0.0",
@@ -48,6 +47,7 @@ app = [
     "inkcre-extension-runtime-core-py @ https://github.com/InKCre/ext-reg/releases/download/runtime-core-py-v0.2.0/inkcre_extension_runtime_core_py-0.2.0-py3-none-any.whl",
     "authlib>=1.7.2,<2.0.0",
     "fastapi (>=0.139.2,<0.140.0)",
+    "asgi-lifespan>=2.1.0,<3",
     "pyzipper>=0.4,<0.5",
     "packaging (>=25.0,<26.0)",
     "pip (>=25.2,<26.0)",
@@ -60,8 +60,8 @@ app = [
     "alembic-postgresql-enum>=1.8.0",
     "feedparser>=6.0.12,<7.0.0",
     "trafilatura>=2.1.0,<3.0.0",
-    "PyGithub>=2.8.1,<3.0.0",
-    "twikit>=2.3.3,<3.0.0",
+    # Twitter 0.8/0.9 need this source-only dependency before wheel-only cold restore.
+    "pyjsparser==2.7.1",
     "imapclient<4,>=3.1",
     "mcp>=2.1.1,<2.2.0",
     "Radicale==3.8.3",
@@ -71,25 +71,29 @@ app = [
 ]
 
 [dependency-groups]
-extension-preview = [
+extension-build = [
     "build>=1.4.0,<2.0.0",
-    "inkcre-extension-toolkit[cli] @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
+    "inkcre-extension-toolkit @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
     "setuptools>=80.0.0,<81.0.0",
+    "wheel>=0.46,<0.48",
+]
+extension-preview = [
+    {include-group = "extension-build"},
+    "inkcre-extension-toolkit[cli]",
 ]
 extension-publisher = [
-    "build>=1.3.0,<2.0.0",
-    "inkcre-extension-toolkit[cli] @ https://github.com/InKCre/ext-reg/releases/download/toolkit-v0.5.0/inkcre_extension_toolkit-0.5.0-py3-none-any.whl",
-    "setuptools>=80.0.0,<81.0.0",
+    {include-group = "extension-preview"},
     "uv>=0.8.0,<1.0.0",
 ]
 dev = [
-    "build>=1.3.0,<2.0.0",
+    {include-group = "extension-build"},
+    "filelock>=3.24.2,<4",
     "pytest>=9.0.2",
-    "python-dotenv>=1.2.2",
+    "pytest-random-order>=1.2,<2",
+    "python-dotenv>=1.2.4,<2",
     "pre-commit>=4.4.0",
     "ruff>=0.14.10",
     "pyrefly==1.1.1",
-    "setuptools>=80.0.0,<81.0.0",
     "towncrier==25.8.0",
 ]
 
@@ -97,68 +101,78 @@ dev = [
 distribution = true
 
 [tool.pdm.scripts]
-"core:candidate" = "bash scripts/automation/runtime_artifact.sh build-local"
-dev = "bash scripts/automation/repository_check.sh dev {args}"
-doctor = "python scripts/doctor.py"
-lint = { composite = ["lint:python", "check:retrieval-stub"] }
-"lint:python" = "ruff check --no-cache ."
-"check:retrieval-stub" = "python scripts/generate-retrieval-stub.py --check"
-format = "ruff format ."
-"format:check" = "ruff format --check ."
-typecheck = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no"
-test = "python -m pytest -q {args}"
-"test:offline" = "python -m pytest -q -m 'not database and not acceptance'"
-"test:s3" = { shell = """
+"core:candidate" = { cmd = "bash scripts/automation/runtime_artifact.sh build-local", help = "在当前 Docker 构建候选镜像" }
+dev = { cmd = "bash scripts/automation/repository_check.sh dev {args}", help = "启动开发服务器" }
+doctor = { cmd = "python scripts/doctor.py", help = "核对 Python、PDM 和工具链" }
+lint = { help = "核对代码、数据库边界和检索类型声明", composite = ["lint:python", "lint:database-boundaries", "check:retrieval-stub"] }
+"lint:python" = { cmd = "ruff check --no-cache .", help = "用 Ruff 检查 Python" }
+"check:retrieval-stub" = { cmd = "python scripts/generate-retrieval-stub.py --check", help = "检查检索脚本类型声明是否过期" }
+format = { cmd = "ruff format .", help = "用 Ruff 格式化 Python 文件" }
+"format:check" = { cmd = "ruff format --check .", help = "只检查 Python 格式" }
+typecheck = { cmd = "pyrefly check --min-severity=warn --output-format=min-text --progress-bar=no", help = "用 Pyrefly 检查静态类型" }
+test = { cmd = "python -m pytest -q {args}", help = "向 pytest 传入路径或筛选条件" }
+"test:offline" = { cmd = "python -m scripts.database_tests --offline {args}", help = "跳过数据库和显式验收" }
+"test:s3" = { help = "用本机 gofakes3 验证存储", shell = """
 set -eu
 version=v1.3.0
 directory="$PWD/.runtime/gofakes3/$version"
-if [ ! -x "$directory/gofakes3" ]; then
+binary="${INKCRE_TEST_GOFAKES3:-$directory/gofakes3}"
+if [ -z "${INKCRE_TEST_GOFAKES3:-}" ] && [ ! -x "$binary" ]; then
   command -v go >/dev/null || { printf '%s\\n' 'Go 1.24+ is required to build gofakes3 on the first run.' >&2; exit 1; }
   GOBIN="$directory" go install "github.com/johannesboyne/gofakes3/cmd/gofakes3@$version"
 fi
-INKCRE_TEST_GOFAKES3="$directory/gofakes3" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
+INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/test_s3_storage.py {args}
 """ }
-"test:database" = "bash scripts/automation/repository_check.sh database-tests {args}"
-"test:acceptance" = "python -m pytest -q -rs -m acceptance tests/semantic_retrieval/acceptance"
-"test:organization-acceptance" = "python -m pytest -q -rs -s tests/organization/acceptance/test_black_box.py"
-"check:lock" = "python scripts/check_lock.py"
-"lint:migrations" = "ruff check --no-cache migrations/env.py migrations/metadata.py migrations/settings.py scripts/_tooling.py scripts/doctor.py scripts/check_lock.py scripts/check_migration_history.py scripts/database_manifest.py scripts/sanitize_preview_base.py tests/migrations"
-"test:migrations" = "python -m pytest -q tests/migrations"
-"check:migrations" = { composite = ["lint:migrations", "check:migration-history"] }
-"check:automation" = { shell = 'for script in scripts/automation/*.sh; do bash -n "$script" || exit; done' }
-"check:migration-history" = "python scripts/check_migration_history.py {args}"
-"check:releases" = "python scripts/release.py check {args}"
-"build:extension-preview" = "python scripts/build_extension_preview.py {args}"
-"release:prepare" = "python scripts/release.py prepare {args}"
-"check:core-package" = "python scripts/check_core_package.py"
-"check:extension-wheels" = "bash scripts/automation/repository_check.sh extension-wheels"
-"check:cli" = "bash scripts/automation/cli_publication.sh check-build"
-"check:scope" = "bash scripts/automation/repository_check.sh check-scope"
-"check:foundation" = { composite = ["doctor", "check:lock", "check:migrations", "check:automation"] }
-"lint:database-imports" = "ruff check --config ruff.database.toml ."
-"lint:database-ownership" = "python scripts/check_database_boundaries.py"
-"lint:database-boundaries" = { composite = ["lint:database-imports", "lint:database-ownership"] }
-"check" = { composite = ["check:scope", "check:foundation", "format:check", "lint", "lint:database-boundaries", "typecheck", "check:core-package", "test:offline"] }
-"db:revision" = "alembic revision -m {args}"
-"db:generate" = "alembic revision --autogenerate -m {args}"
-"db:record" = "python scripts/check_migration_history.py --record-new"
-"db:migrate" = "alembic upgrade head"
-"db:init" = "python scripts/database.py init {args}"
-"db:provision-roles" = "python scripts/database.py provision-roles"
-"db:reconcile-builtins" = "python scripts/database.py reconcile-builtins"
-"db:seed-dev" = "python scripts/database.py seed-dev"
-"db:ready" = "python scripts/database.py ready {args}"
-"db:reset-dev" = "python scripts/database.py reset-dev {args}"
-"db:contract" = "python scripts/database.py contract --json"
-"db:schema" = "python scripts/database.py schema --json"
-"db:manifest" = "python scripts/database_manifest.py"
-"db:verify-postgrest" = "python scripts/verify_postgrest_contract.py {args}"
-"db:sanitize-preview-base" = "python scripts/sanitize_preview_base.py"
-"db:downgrade" = "alembic downgrade {args}"
-"container:web" = "python scripts/container.py web"
-"container:migrate" = "python scripts/container.py db migrate"
-"container:ready" = "python scripts/container.py ready"
-"dev:database" = "bash scripts/automation/repository_check.sh dev-database {args}"
+"bench:aggregate" = { cmd = "python scripts/accounting/benchmark_graph.py --isolated {args}", help = "在临时库测量图聚合并保存 SQL 执行计划" }
+"bench:graph" = { cmd = "python scripts/benchmark_database.py --isolated {args}", help = "在临时库测量图写入和批量读取" }
+"test:database" = { cmd = "python -m scripts.database_tests {args}", help = "传 --isolated 启动临时库" }
+"test:mail" = { cmd = "python -m scripts.database_tests --mail {args}", help = "用临时库和 Dovecot 验收邮件" }
+"test:accounting" = { help = "核对会计全年账例、年结和报表导出", composite = ["test:database --isolated tests/extensions/accounting/test_annual.py {args}"] }
+"test:bill-scale" = { help = "用临时库测量 3500 行账单", env = { INKCRE_MEASURE_BILLS = "1" }, composite = ["test:database --isolated -s tests/extensions/accounting/test_bills.py::test_bill_scale_measurement {args}"] }
+"test:acceptance" = { cmd = "python -m scripts.database_tests --live tests/semantic_retrieval/acceptance {args}", help = "语义检索验收，会调用真实模型，可加 --isolated" }
+"test:organization-acceptance" = { cmd = "python -m scripts.database_tests --live tests/organization/acceptance/test_black_box.py -s {args}", help = "自动整理验收，会调用真实模型，可加 --isolated" }
+"test:multimodal-acceptance" = { cmd = "python -m scripts.database_tests --live tests/lexical_retrieval/acceptance/test_multimodal_live.py {args}", help = "多模态词法检索验收，会调用真实模型，可加 --isolated" }
+"test:video-acceptance" = { cmd = "python -m scripts.database_tests --live tests/organization/acceptance/test_media_interpretation_video_live.py -s {args}", help = "视频解读验收，会调用真实模型，可加 --isolated" }
+"check:lock" = { cmd = "python scripts/check_lock.py", help = "核对项目依赖和锁文件" }
+"lint:migrations" = { cmd = "ruff check --no-cache migrations/env.py migrations/metadata.py migrations/settings.py scripts/_tooling.py scripts/doctor.py scripts/check_lock.py scripts/check_migration_history.py scripts/database_manifest.py scripts/sanitize_preview_base.py tests/migrations", help = "检查迁移和数据库脚本" }
+"test:migrations" = { cmd = "python -m pytest -q tests/migrations", help = "运行迁移测试，需独占库" }
+"check:migrations" = { help = "核对迁移代码和历史", composite = ["lint:migrations", "check:migration-history"] }
+"check:automation" = { help = "检查自动化脚本的 Bash 语法", shell = 'for script in scripts/automation/*.sh; do bash -n "$script" || exit; done' }
+"check:migration-history" = { cmd = "python scripts/check_migration_history.py {args}", help = "离线核对迁移历史，可传入 Git 基线" }
+"check:releases" = { cmd = "python scripts/release.py check {args}", help = "核对独立发行范围和变更说明" }
+"build:extension-preview" = { cmd = "python scripts/build_extension_preview.py {args}", help = "构建扩展预览 wheel" }
+"release:prepare" = { cmd = "python scripts/release.py prepare {args}", help = "写入待发布版本和变更日志" }
+"check:core-package" = { cmd = "python scripts/check_core_package.py", help = "构建并验证独立 Core wheel" }
+"check:extension-sdk" = { cmd = "python scripts/extension_distribution.py check-sdk {args}", help = "给定宿主提交，检查声明兼容的扩展（如 origin/main）" }
+"check:extension-wheels" = { cmd = "bash scripts/automation/repository_check.sh extension-wheels", help = "构建并验证第一方扩展 wheel" }
+"check:cli" = { cmd = "bash scripts/automation/cli_publication.sh check-build", help = "检查并打包独立 CLI" }
+"check:scope" = { cmd = "bash scripts/automation/repository_check.sh check-scope", help = "显示默认检查范围与验收入口" }
+"check:foundation" = { help = "核对工具、锁文件、迁移和脚本", composite = ["doctor", "check:lock", "check:migrations", "check:automation"] }
+"lint:database-imports" = { cmd = "ruff check --config ruff.database.toml --ignore-noqa .", help = "检查数据库依赖导入" }
+"lint:database-ownership" = { cmd = "python scripts/check_database_boundaries.py", help = "检查数据库操作归属" }
+"lint:database-boundaries" = { help = "检查数据库访问边界", composite = ["lint:database-imports", "lint:database-ownership"] }
+"check" = { help = "运行 Core 离线检查和打包验证", composite = ["check:scope", "check:foundation", "format:check", "lint", "typecheck", "check:core-package", "test:offline"] }
+"db" = { cmd = "python scripts/database.py {args}", help = "运行数据库命令，加 --help 查看各项用途" }
+"db:revision" = { cmd = "alembic revision -m {args}", help = "创建空迁移，传入说明" }
+"db:generate" = { cmd = "alembic revision --autogenerate -m {args}", help = "从表结构差异生成迁移草稿" }
+"db:record" = { cmd = "python scripts/check_migration_history.py --record-new", help = "检查迁移链后登记新迁移，保留历史校验值" }
+"db:migrate" = { cmd = "alembic upgrade head", help = "把目标库迁移到最新版本" }
+"db:init" = { cmd = "python scripts/database.py init {args}", help = "按 --profile 迁移并初始化角色、权限和内置目录" }
+"db:provision-roles" = { cmd = "python scripts/database.py provision-roles", help = "配置数据库角色及口令" }
+"db:reconcile-builtins" = { cmd = "python scripts/database.py reconcile-builtins", help = "同步内置记录" }
+"db:seed-dev" = { cmd = "python scripts/database.py seed-dev", help = "写入开发库的初始 Peer 数据" }
+"db:ready" = { cmd = "python scripts/database.py ready {args}", help = "只读核对数据库版本、权限和内置目录" }
+"db:reset-dev" = { cmd = "python scripts/database.py reset-dev {args}", help = "清空并重建开发数据，须确认" }
+"db:contract" = { cmd = "python scripts/database.py contract --json", help = "输出数据库合同 JSON，不连接数据库" }
+"db:schema" = { cmd = "python scripts/database.py schema --json", help = "校验并读取镜像内的表结构清单" }
+"db:manifest" = { cmd = "python scripts/database_manifest.py", help = "读取目标库的实际表清单" }
+"db:verify-postgrest" = { cmd = "python scripts/verify_postgrest_contract.py {args}", help = "验收 PostgREST 访问合同" }
+"db:sanitize-preview-base" = { cmd = "python scripts/sanitize_preview_base.py", help = "清空预览基线的应用数据" }
+"db:downgrade" = { cmd = "alembic downgrade {args}", help = "将目标库回退到指定迁移" }
+"container:web" = { cmd = "python scripts/container.py web", help = "按容器配置启动 Web 服务" }
+"container:migrate" = { cmd = "python scripts/container.py db migrate", help = "在容器中执行数据库迁移" }
+"container:ready" = { cmd = "python scripts/container.py ready", help = "检查容器就绪状态" }
+"dev:database" = { cmd = "bash scripts/automation/repository_check.sh dev-database {args}", help = "管理当前工作树的联调服务" }
 
 [tool.pyrefly]
 project-includes = [
@@ -177,14 +191,12 @@ search-path = [".", "scripts"]
 python-version = "3.12"
 
 [tool.pytest.ini_options]
+anyio_mode = "auto"
 testpaths = ["tests", "deploy/integrations/chatgpt/tests"]
 addopts = "--strict-markers"
 pythonpath = ["."]
-filterwarnings = [
-    "ignore:co_lnotab is deprecated, use co_lines instead\\.:DeprecationWarning:js2py_\\.utils\\.injector",
-]
 markers = [
-    "acceptance: explicit credentialed Human-reviewed acceptance",
+    "acceptance(*provider_env): opt-in acceptance. Provider cases require an empty test database",
     "database: runs on the explicitly selected disposable PostgreSQL cluster",
 ]
 

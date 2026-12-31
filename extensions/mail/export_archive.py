@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -105,16 +104,6 @@ async def export_archive(output: Path, blocks: list[int]) -> int:
   return 0
 
 
-async def _main(args: argparse.Namespace) -> int:
-  from app.core import CORE
-
-  try:
-    with CORE.bind():
-      return await export_archive(args.output, args.block)
-  finally:
-    await CORE.engine.dispose()
-
-
 def main() -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("output", type=Path, help="New Maildir directory (must not exist)")
@@ -124,7 +113,9 @@ def main() -> int:
   args = parser.parse_args()
   if any(block <= 0 for block in args.block):
     parser.error("--block must be a positive Block ID")
-  return asyncio.run(_main(args))
+  from app.core import run_command
+
+  return run_command(export_archive(args.output, args.block))
 
 
 if __name__ == "__main__":

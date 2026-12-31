@@ -13,8 +13,8 @@ from .inspection import (
   ByteContentFacts,
   decode_unicode_bytes,
   detect_media_type,
-  format_lexical_facts,
   inspect_bytes,
+  format_lexical_facts,
   unicode_bytes_encoding,
 )
 from .main import Resolver
@@ -22,7 +22,7 @@ from .main import Resolver
 
 @dataclass(frozen=True, slots=True)
 class FileSolvedContent(ByteContentFacts):
-  pass
+  """The original file as explicitly inspected by the reader."""
 
 
 def _inspect_file(content: bytes) -> FileSolvedContent:
@@ -64,7 +64,7 @@ class FileResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     if context == "default":
       text, _ = await self._read_plain_text(refresh=refresh)

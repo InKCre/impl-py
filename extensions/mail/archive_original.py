@@ -9,6 +9,7 @@ import pydantic
 from app.business.info_base.storage import StorageManager, WritableStorage
 from app.business.source.config import resolve_writable_storage_async
 from app.persistence.source.uow import SourceUnitOfWork
+from app.schemas.info_base import row_id
 from app.schemas.info_base.block import BlockForm, BlockModel, FileMetadata
 from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
@@ -16,7 +17,7 @@ from inkcre_core.business.info_base.files import FILE_RESOLVER
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
 
 from .archive import ParsedArchiveMessage
-from .reconcile import EMAIL_RESOLVER, MAILBOX_RESOLVER, _json, _persisted_id
+from .reconcile import EMAIL_RESOLVER, MAILBOX_RESOLVER, _json
 from .schema import ArchiveContainsRelation
 
 
@@ -77,7 +78,7 @@ async def ensure_archive_original(
   digest = parsed.fact.archive_sha256
   if sha256(parsed.raw).hexdigest() != digest:
     raise ArchiveOriginalError("Supplied message bytes do not match the archive digest")
-  email_id = _persisted_id(email)
+  email_id = row_id(email)
   links = await _original_links(uow.graph, email_id)
   if links:
     if len(links) != 1:
@@ -111,7 +112,7 @@ async def ensure_archive_original(
       )
     )
   await uow.graph.relations.fetchsert(
-    RelationModel(from_=email_id, to_=_persisted_id(original), content="content")
+    RelationModel(from_block_id=email_id, to_block_id=row_id(original), content="content")
   )
   return original
 
@@ -136,7 +137,7 @@ async def read_archive_original(email_id: int) -> ArchiveOriginal:
       value = _json(edge.content)
       if not value or value.get("type") != "contains" or "archive_sha256" not in value:
         continue
-      box = await graph.blocks.get(edge.from_)
+      box = await graph.blocks.get(edge.from_block_id)
       if box is None or box.resolver != MAILBOX_RESOLVER:
         raise ArchiveOriginalError("Archive membership has no valid Mailbox")
       try:
@@ -159,4 +160,4 @@ async def read_archive_original(email_id: int) -> ArchiveOriginal:
       raise ArchiveOriginalError("Archive Email links to multiple original EML Blocks")
     original = links[0]
     data = await _verified_bytes(graph, original, digest)
-    return ArchiveOriginal(digest, data, _persisted_id(original), tuple(memberships))
+    return ArchiveOriginal(digest, data, row_id(original), tuple(memberships))

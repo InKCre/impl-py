@@ -6,23 +6,23 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime
-import logging
 import math
 import typing
 
-
+from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+from inkcre_core.business.ai import AIManager, requirements
+from inkcre_core.business.deployment_config import DeploymentConfig
 from .segments import maintain_segments
 from inkcre_core.business.ai.segmentation import passages
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.ai import AIExecutionRequirement, AIManager
-from inkcre_core.business.deployment_config import DeploymentConfigManager
-from inkcre_core.business.info_base.read_failure import report_read_failure
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
+from inkcre_core.business.retrieval import ProjectionIssues, ProjectionUnavailable
 from inkcre_core.persistence.semantic_retrieval.uow import (
   semantic_read_uow,
   semantic_retrieval_uow,
@@ -30,10 +30,8 @@ from inkcre_core.persistence.semantic_retrieval.uow import (
 from inkcre_core.schemas.ai import (
   AIModelModel,
   AIProviderModel,
-  BlockEmbeddingModel,
   EmbeddingProfileID,
   EmbeddingProfileModel,
-  RelationEmbeddingModel,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
@@ -54,7 +52,7 @@ from inkcre_core.schemas.semantic_retrieval import (
 )
 
 
-logger = logging.getLogger(__name__)
+logger = DiagnosticLogger(__name__)
 
 SEMANTIC_RETRIEVAL_CONFIG_KEY = "semantic_retrieval"
 SEMANTIC_RETRIEVAL_CONFIG_SCHEMA = "core.semantic_retrieval.config.v1"
@@ -80,73 +78,21 @@ class InvalidSemanticVectorError(SemanticRetrievalError):
   pass
 
 
-class _ProjectionUnavailable(Exception):
-  pass
-
-
 @dataclass(frozen=True)
 class _Candidate:
   entity_type: SemanticEntityType
   entity_id: int
-  entity: BlockModel | RelationModel
   text: str
 
 
 @dataclass(frozen=True)
-class _CandidatePage:
-  entities: tuple[BlockModel | RelationModel, ...]
-  next_cursor: int
-  exhausted: bool
+class _ApprovedBatch:
+  records: tuple[AIModelModel | None, AIProviderModel | None]
+  versions: dict[int, datetime.datetime]
 
 
-@dataclass
-class _ReportBuilder:
-  profile: EmbeddingProfileID
-  diagnostic_limit: int
-  embedded: int = 0
-  unavailable: int = 0
-  failed: int = 0
-  diagnostics: list[EmbeddingMaintenanceDiagnostic] | None = None
-
-  def __post_init__(self) -> None:
-    self.diagnostics = []
-
-  def record(
-    self,
-    entity_type: SemanticEntityType,
-    entity: int,
-    outcome: typing.Literal["unavailable", "failed"],
-    reason: str,
-  ) -> None:
-    if outcome == "unavailable":
-      self.unavailable += 1
-    else:
-      self.failed += 1
-    diagnostics = typing.cast(list[EmbeddingMaintenanceDiagnostic], self.diagnostics)
-    if len(diagnostics) < self.diagnostic_limit:
-      diagnostics.append(
-        EmbeddingMaintenanceDiagnostic(
-          entity_type=entity_type,
-          entity=entity,
-          outcome=outcome,
-          reason=reason,
-        )
-      )
-
-  def build(self) -> EmbeddingMaintenanceReport:
-    return EmbeddingMaintenanceReport(
-      profile=self.profile,
-      embedded=self.embedded,
-      unavailable=self.unavailable,
-      failed=self.failed,
-      diagnostics=tuple(self.diagnostics or ()),
-    )
-
-
-DeploymentConfigManager.register_schema(
-  SEMANTIC_RETRIEVAL_CONFIG_SCHEMA,
-  SemanticRetrievalConfig,
-  keys=(SEMANTIC_RETRIEVAL_CONFIG_KEY,),
+_CONFIG = DeploymentConfig(
+  SEMANTIC_RETRIEVAL_CONFIG_KEY, SEMANTIC_RETRIEVAL_CONFIG_SCHEMA, SemanticRetrievalConfig
 )
 
 
@@ -200,12 +146,8 @@ class SemanticRetrievalManager:
     implicit = profile is None
     if profile is None:
       async with semantic_read_uow() as repository:
-        record, records = await repository.configured_profile(SEMANTIC_RETRIEVAL_CONFIG_KEY)
-      config = (
-        DeploymentConfigManager.restore_record(record) if record is not None else None
-      )
-      if config is not None and not isinstance(config, SemanticRetrievalConfig):
-        raise TypeError("Semantic retrieval config registry returned the wrong model")
+        record, records = await repository.configured_profile(_CONFIG.key)
+      config = _CONFIG.restore(record)
       if config is None or config.default_profile is None:
         raise SemanticRetrievalNotConfiguredError(
           "Semantic retrieval default Profile is not configured"
@@ -233,14 +175,8 @@ class SemanticRetrievalManager:
       selected = await cls._maintenance_profile(profile)
     except (SemanticRetrievalNotConfiguredError, EmbeddingProfileNotFoundError):
       return False
-    return await AIManager.can_execute(
-      selected.ai_model,
-      AIExecutionRequirement(
-        capability="embedding",
-        input_modalities=frozenset({"text", "image"} if selected.media else {"text"}),
-        output_modalities=frozenset({"vector"}),
-      ),
-    )
+    requirement = requirements.MEDIA_EMBEDDING if selected.media else requirements.EMBEDDING
+    return await AIManager.can_execute(selected.ai_model, requirement)
 
   @classmethod
   async def retrieve(
@@ -357,8 +293,6 @@ class SemanticRetrievalManager:
     vectors = await AIManager.embed(
       profile.ai_model, inputs, profile.dimensions, purpose="query", records=records
     )
-    for vector in vectors:
-      cls._require_non_zero_vector(vector)
     return QueryEmbedding(vectors[0], vectors[1:])
 
   @classmethod
@@ -392,23 +326,25 @@ class SemanticRetrievalManager:
     if selected.segmented or selected.media:
       raise SemanticRetrievalError("Use automatic maintenance for this profile")
     async with semantic_read_uow(ResolverManager.vector_excluded_resolvers()) as repository:
-      rows = await repository.candidate_blocks(
-        profile, 0, len(approved), selected=tuple(approved)
-      )
+      rows = await repository.selected_blocks(selected, tuple(approved))
     if len(rows) != len(approved) or any(not eligible(block) for block, _ in rows):
       raise SemanticRetrievalError("Selected blocks no longer eligible")
     candidates = []
-    for block, record in rows:
+    versions = {}
+    for block, current in rows:
+      if current:
+        continue
       if block.id is None:
         raise SemanticRetrievalError("Missing selected block identity")
-      if not cls._block_requires_embedding(selected, block, record, None):
-        continue
-      text = await cls._project("block", block)
+      text = await cls._project(block)
       if text != approved[block.id]:
         raise SemanticRetrievalError("Approved projection changed")
-      candidates.append(_Candidate("block", block.id, block, text))
+      versions[block.id] = block.updated_at
+      candidates.append(_Candidate("block", block.id, text))
     if candidates:
-      await cls._embed_and_upsert(selected, tuple(candidates), records=(model, provider))
+      await cls._embed_and_upsert(
+        selected, tuple(candidates), approved=_ApprovedBatch((model, provider), versions)
+      )
     return len(candidates)
 
   @classmethod
@@ -425,9 +361,13 @@ class SemanticRetrievalManager:
     cls,
     profile: EmbeddingProfileID | None = None,
     options: EmbeddingMaintenanceOptions | None = None,
+    *,
+    automatic: bool = False,
   ) -> EmbeddingMaintenanceReport:
     """Embed only missing/stale records and resume through durable successes."""
     selected = await cls._maintenance_profile(profile)
+    if automatic and not (selected.segmented or selected.media):
+      raise SemanticRetrievalNotConfiguredError("Automatic indexing is disabled")
     return await cls._maintain(
       selected,
       options or EmbeddingMaintenanceOptions(),
@@ -451,17 +391,6 @@ class SemanticRetrievalManager:
     )
 
   @classmethod
-  async def maintain_default(
-    cls,
-    options: EmbeddingMaintenanceOptions,
-  ) -> EmbeddingMaintenanceReport | None:
-    """Scheduled no-op when this deployment has no selected default Profile."""
-    try:
-      return await cls.maintain(options=options)
-    except SemanticRetrievalNotConfiguredError:
-      return None
-
-  @classmethod
   async def _maintain(
     cls,
     profile: EmbeddingProfileModel,
@@ -470,117 +399,116 @@ class SemanticRetrievalManager:
     rebuild_cutoff: datetime.datetime | None,
   ) -> EmbeddingMaintenanceReport:
     profile_id = cls._profile_id(profile)
-    report = _ReportBuilder(profile_id, options.diagnostic_limit)
+    issues = ProjectionIssues[tuple[SemanticEntityType, int]](options.diagnostic_limit)
     if profile.media:
       from inkcre_core.business.media_retrieval.maintenance import maintain_media
 
-      return await maintain_media(
-        profile, options, report, rebuild=rebuild_cutoff is not None
+      embedded = await maintain_media(
+        profile, options, issues, rebuild=rebuild_cutoff is not None
       )
-    if profile.segmented:
-      return await maintain_segments(
-        profile, options, report, rebuild=rebuild_cutoff is not None
+    elif profile.segmented:
+      embedded = await maintain_segments(
+        profile, options, issues, rebuild=rebuild_cutoff is not None
       )
-    batch: list[_Candidate] = []
-
-    async def offer(entity_type: SemanticEntityType, entity) -> bool:
-      entity_id = typing.cast(int | None, entity.id)
-      if entity_id is None:
-        raise RuntimeError("Persisted semantic candidate is missing its ID")
-      try:
-        text = await cls._project(entity_type, entity)
-      except _ProjectionUnavailable as error:
-        report.record(entity_type, entity_id, "unavailable", str(error))
-        return True
-      except Exception as error:
-        reason = report_read_failure(
-          "semantic.project",
-          error,
-          profile=profile_id,
-          entity=(entity_type, entity_id),
-        )
-        report.record(entity_type, entity_id, "failed", reason or type(error).__name__)
-        return True
-      batch.append(_Candidate(entity_type, entity_id, entity, text))
-      if (
-        len(batch) >= options.batch_size
-        or report.embedded + len(batch) >= options.max_embeddings
-      ):
-        return await flush()
-      return True
-
-    async def flush() -> bool:
-      if not batch:
-        return True
-      current = tuple(batch)
-      batch.clear()
-      try:
-        await cls._embed_and_upsert(profile, current)
-      except Exception as error:
-        logger.exception(
-          "Semantic embedding batch failed",
-          extra={"profile": profile_id, "batch_size": len(current)},
-        )
-        for candidate in current:
-          report.record(
-            candidate.entity_type,
-            candidate.entity_id,
-            "failed",
-            type(error).__name__,
+    else:
+      embedded = 0
+      async for batch in cls._batches(profile, options, issues, rebuild_cutoff):
+        try:
+          await cls._embed_and_upsert(profile, batch)
+        except Exception as error:
+          logger.exception(
+            "Semantic embedding batch failed",
+            extra={"profile": profile_id, "batch_size": len(batch)},
           )
-        return False
-      report.embedded += len(current)
-      return report.embedded < options.max_embeddings
-
-    for entity_type in typing.cast(tuple[SemanticEntityType, ...], ("block", "relation")):
-      cursor = 0
-      while report.embedded + len(batch) < options.max_embeddings:
-        page = await cls._candidate_page(
-          profile,
-          entity_type,
-          cursor,
-          options.scan_page_size,
-          rebuild_cutoff,
-        )
-        cursor = page.next_cursor
-        for entity in page.entities:
-          if not await offer(entity_type, entity):
-            return report.build()
-          if report.embedded >= options.max_embeddings:
-            return report.build()
-        if page.exhausted:
+          for candidate in batch:
+            issues.record(
+              (candidate.entity_type, candidate.entity_id), "failed", type(error).__name__
+            )
           break
-    await flush()
-    return report.build()
+        embedded += len(batch)
+    return EmbeddingMaintenanceReport(
+      profile=profile_id,
+      embedded=embedded,
+      unavailable=issues.unavailable,
+      failed=issues.failed,
+      diagnostics=tuple(
+        EmbeddingMaintenanceDiagnostic(
+          entity_type=kind, entity=entity, outcome=outcome, reason=reason
+        )
+        for (kind, entity), outcome, reason in issues.samples
+      ),
+    )
 
   @classmethod
-  async def _project(
+  async def _batches(
     cls,
-    entity_type: SemanticEntityType,
-    entity: BlockModel | RelationModel,
-  ) -> str:
+    profile: EmbeddingProfileModel,
+    options: EmbeddingMaintenanceOptions,
+    issues: ProjectionIssues[tuple[SemanticEntityType, int]],
+    cutoff: datetime.datetime | None,
+  ) -> typing.AsyncIterator[tuple[_Candidate, ...]]:
+    """Read one page at a time. Never hold a transaction over projection or inference."""
+    remaining = options.max_embeddings
+    batch: list[_Candidate] = []
+    for kind in ("block", "relation"):
+      cursor = 0
+      while True:
+        async with semantic_retrieval_uow(
+          ResolverManager.vector_excluded_resolvers()
+        ) as repository:
+          page = await repository.pending(
+            profile, kind, cursor, options.scan_page_size, cutoff
+          )
+        for entity in page:
+          if entity.id is None:
+            raise RuntimeError("Persisted semantic candidate is missing its ID")
+          cursor = entity.id
+          try:
+            text = await cls._project(entity)
+          except ProjectionUnavailable as error:
+            issues.record((kind, cursor), "unavailable", str(error))
+            continue
+          except Exception as error:
+            reason = report_read_failure(
+              "semantic.project", error, entity=(kind, cursor), profile=profile.id
+            )
+            issues.record((kind, cursor), "failed", reason or type(error).__name__)
+            continue
+          batch.append(_Candidate(kind, cursor, text))
+          remaining -= 1
+          if not remaining:
+            yield tuple(batch)
+            return
+          if len(batch) == options.batch_size:
+            yield tuple(batch)
+            batch.clear()
+        if len(page) < options.scan_page_size:
+          break
+    if batch:
+      yield tuple(batch)
+
+  @staticmethod
+  async def _project(entity: BlockModel | RelationModel) -> str:
     try:
-      if entity_type == "block":
-        resolver_block = typing.cast(BlockModel, entity)
-        resolver = ResolverManager.get(resolver_block)
+      if isinstance(entity, BlockModel):
+        resolver = ResolverManager.get(entity)
         if not resolver.vector_index:
-          raise _ProjectionUnavailable("vector_index_disabled")
+          raise ProjectionUnavailable("vector_index_disabled")
         try:
-          text = await resolver.get_text()
+          text = await resolver.get_text(materialize_missing=False)
         finally:
-          # The candidate and its page outlive this projection.
-          resolver_block.release_hydrated_content()
+          entity.release_hydrated_content()
       else:
         text = await RelationService.get_text(
-          typing.cast(RelationModel, entity),
+          entity,
           excluded_resolvers=ResolverManager.vector_excluded_resolvers(),
         )
     except UnknownResolverError as error:
-      raise _ProjectionUnavailable("unknown_resolver") from error
+      raise ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:
-      raise _ProjectionUnavailable("unsupported_text") from error
+      raise ProjectionUnavailable("unsupported_text") from error
     if text is None or not text.strip():
-      raise _ProjectionUnavailable("empty_projection")
+      raise ProjectionUnavailable("empty_projection")
     return text
 
   @classmethod
@@ -589,16 +517,14 @@ class SemanticRetrievalManager:
     profile: EmbeddingProfileModel,
     candidates: tuple[_Candidate, ...],
     *,
-    records: tuple[AIModelModel | None, AIProviderModel | None] | None = None,
+    approved: _ApprovedBatch | None = None,
   ) -> None:
     vectors = await AIManager.embed(
       profile.ai_model,
       tuple(candidate.text for candidate in candidates),
       profile.dimensions,
-      records=records,
+      records=approved.records if approved else None,
     )
-    for vector in vectors:
-      cls._require_non_zero_vector(vector)
 
     profile_id = cls._profile_id(profile)
     blocks = []
@@ -611,91 +537,15 @@ class SemanticRetrievalManager:
       }
       (blocks if candidate.entity_type == "block" else relations).append(row)
     async with semantic_retrieval_uow() as repository:
-      if records is not None and not await repository.lock_selected(
-        profile, [typing.cast(BlockModel, candidate.entity) for candidate in candidates]
-      ):
+      if approved and not await repository.lock_selected(profile, approved.versions):
         raise SemanticRetrievalError("Selected blocks changed during embedding")
       await repository.upsert(blocks, relations)
-
-  @classmethod
-  async def _candidate_page(
-    cls,
-    profile: EmbeddingProfileModel,
-    entity_type: SemanticEntityType,
-    cursor: int,
-    page_size: int,
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> _CandidatePage:
-    profile_id = cls._profile_id(profile)
-    async with semantic_retrieval_uow(
-      ResolverManager.vector_excluded_resolvers()
-    ) as repository:
-      if entity_type == "block":
-        rows = await repository.candidate_blocks(profile_id, cursor, page_size)
-        entities = tuple(
-          block
-          for block, record in rows
-          if cls._block_requires_embedding(profile, block, record, rebuild_cutoff)
-        )
-      else:
-        rows = await repository.candidate_relations(profile_id, cursor, page_size)
-        entities = tuple(
-          relation
-          for relation, record, from_updated, to_updated in rows
-          if cls._relation_requires_embedding(
-            profile, relation, record, (from_updated, to_updated), rebuild_cutoff
-          )
-        )
-    next_cursor = typing.cast(int, rows[-1][0].id) if rows else cursor
-    return _CandidatePage(entities, next_cursor, len(rows) < page_size)
-
-  @staticmethod
-  def _block_requires_embedding(
-    profile: EmbeddingProfileModel,
-    block: BlockModel,
-    record: BlockEmbeddingModel | None,
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> bool:
-    if record is None:
-      return True
-    if rebuild_cutoff is not None:
-      return record.updated_at < rebuild_cutoff
-    return (
-      len(record.embedding) != profile.dimensions
-      or record.updated_at < profile.updated_at
-      or record.updated_at < block.updated_at
-    )
-
-  @staticmethod
-  def _relation_requires_embedding(
-    profile: EmbeddingProfileModel,
-    relation: RelationModel,
-    record: RelationEmbeddingModel | None,
-    endpoint_updated_at: tuple[datetime.datetime, datetime.datetime],
-    rebuild_cutoff: datetime.datetime | None,
-  ) -> bool:
-    if record is None:
-      return True
-    if rebuild_cutoff is not None:
-      return record.updated_at < rebuild_cutoff
-    return (
-      len(record.embedding) != profile.dimensions
-      or record.updated_at < profile.updated_at
-      or record.updated_at < relation.updated_at
-      or record.updated_at < endpoint_updated_at[0]
-      or record.updated_at < endpoint_updated_at[1]
-    )
 
   @staticmethod
   def _profile_id(profile: EmbeddingProfileModel) -> EmbeddingProfileID:
     if profile.id is None:
       raise RuntimeError("Persisted Embedding Profile is missing its ID")
     return profile.id
-
-  @staticmethod
-  def _require_non_zero_vector(vector) -> None:
-    if not any(value != 0 for value in vector):
-      raise InvalidSemanticVectorError("Semantic vectors must be non-zero")
 
   @staticmethod
   def score(distance: float) -> float:

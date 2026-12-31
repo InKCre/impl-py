@@ -12,11 +12,7 @@ from inkcre_core.persistence.info_base.uow import graph_uow
 
 
 @pytest.mark.database
-def test_voucher_pages(async_runner):
-  async_runner.run(exercise_pages())
-
-
-async def exercise_pages():
+async def test_voucher_pages(empty_graph):
   async with graph_uow() as uow:
     graph = Graph(uow)
     book = await create_book(

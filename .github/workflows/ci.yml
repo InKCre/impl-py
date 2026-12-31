@@ -33,22 +33,9 @@ jobs:
 
   repository:
     name: impl-py checks
+    env:
+      BASE_REVISION: ${{ github.event.pull_request.base.sha }}
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: >-
-          pgvector/pgvector:pg17@sha256:d2ef61f42ef767baa5a1475393303cc235bcd92febd9d7014eddb48b41f3bad0
-        env:
-          POSTGRES_DB: inkcre
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d inkcre"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -65,10 +52,12 @@ jobs:
       - name: Install locked dependencies
         run: bash scripts/automation/repository_check.sh prepare core
 
+      - name: Enforce append-only migration history
+        if: github.event_name == 'pull_request'
+        run: pdm run check:migration-history "$BASE_REVISION"
+
       - name: Enforce release intent
         env:
-          BASE_REVISION: >-
-            ${{ github.event.pull_request.base.sha }}
           RELEASE_PR: >-
             ${{ github.event.pull_request.head.repo.full_name == github.repository &&
                 (github.event.pull_request.head.ref == 'release/next' ||
@@ -78,28 +67,14 @@ jobs:
       - name: Run repository contract
         run: pdm run check
 
-      - name: Initialize disposable business-test database
-        env:
-          INKCRE_ENV_FILE: ""
-          MIGRATION_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/inkcre
-          CORE_DATABASE_PASSWORD: ci-core-test-password-at-least-32-bytes
-          POSTGREST_DATABASE_PASSWORD: ci-postgrest-test-password-at-least-32-bytes
-        run: pdm run db:init --profile development
-
-      - name: Run required PostgreSQL business scenarios
-        env:
-          INKCRE_TEST_DATABASE_URL: postgresql+psycopg://inkcre_core:ci-core-test-password-at-least-32-bytes@127.0.0.1:5432/inkcre
-          MIGRATION_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/inkcre
-        run: pdm run test:database
+      - name: Run PostgreSQL business scenarios in an isolated database
+        timeout-minutes: 15
+        run: pdm run test:database --isolated -vv -o faulthandler_timeout=60 --durations=5
 
       - name: Build and verify all first-party wheels
         env:
           SOURCE_DATE_EPOCH: "315532800"
         run: pdm run check:extension-wheels
-
-      - name: Enforce append-only migration history
-        if: github.event_name == 'pull_request'
-        run: pdm run check:migration-history "origin/${{ github.base_ref }}"
 
       - name: Validate GitHub Actions definitions
         run: pdm run pre-commit run actionlint --all-files
@@ -135,10 +110,7 @@ jobs:
           revision="$(cat release/browser-consumer.ref)"
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
           printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
-          {
-            printf 'Core source: `%s`\n\n' "$(git rev-parse HEAD)"
-            printf 'TypeScript consumer: `%s`\n' "$revision"
-          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'Core 提交 %s\n\nTypeScript 消费者提交 %s\n' "$(git rev-parse HEAD)" "$revision" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout exact browser consumer
         if: steps.consumer.outputs.revision != ''
@@ -201,7 +173,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d inkcre"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d inkcre"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12

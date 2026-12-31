@@ -1,39 +1,37 @@
-from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Annotated
+
+from pydantic import AfterValidator
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.pool import NullPool
+
+from inkcre_core.environment import EnvironmentSettings
 
 
-class MigrationSettings(BaseSettings):
-  """Configuration required to inspect or apply database migrations."""
+def use_psycopg_driver(url: str) -> str:
+  """Normalize only the driver name. Leave encoded components and query strings intact."""
+  scheme, separator, rest = url.partition("://")
+  if separator and scheme in {"postgres", "postgresql", "postgresql+psycopg2"}:
+    return "postgresql+psycopg://" + rest
+  return url
 
-  model_config = SettingsConfigDict(
-    env_file=".env",
-    env_file_encoding="utf-8",
-    case_sensitive=False,
-    extra="ignore",
-  )
 
-  database_url: str | None = None
-  migration_database_url: str | None = None
+DatabaseURL = Annotated[str, AfterValidator(use_psycopg_driver)]
 
-  @field_validator("database_url", "migration_database_url")
-  @classmethod
-  def use_psycopg_driver(cls, value: str | None) -> str | None:
-    """Normalize generic PostgreSQL URLs to the installed psycopg driver."""
-    if value is None:
-      return None
-    if value.startswith("postgres://"):
-      return value.replace("postgres://", "postgresql+psycopg://", 1)
-    if value.startswith("postgresql+psycopg2://"):
-      return value.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
-    if value.startswith("postgresql://"):
-      return value.replace("postgresql://", "postgresql+psycopg://", 1)
-    return value
+
+class MigrationSettings(EnvironmentSettings):
+  """Resolve Alembic's owner connection without requiring application credentials."""
+
+  database_url: DatabaseURL | None = None
+  migration_database_url: DatabaseURL | None = None
 
 
 def get_migration_database_url() -> str:
-  """Load the database URL without constructing application settings."""
-  settings = MigrationSettings()
+  settings = MigrationSettings.from_environment()
   selected = settings.migration_database_url or settings.database_url
-  if selected is None:
+  if not selected or not selected.strip():
     raise ValueError("DATABASE_URL or MIGRATION_DATABASE_URL is required")
   return selected
+
+
+def migration_engine() -> Engine:
+  return create_engine(get_migration_database_url(), poolclass=NullPool)

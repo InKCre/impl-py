@@ -10,8 +10,7 @@ from .wire import MemosState
 CREATOR_FILTER: Final = 'creator == "users/inkcre"'
 
 
-class _Token(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+class _Token(pydantic.BaseModel, extra="forbid", frozen=True):
   version: Literal[1] = 1
 
   def encode(self) -> str:
@@ -41,15 +40,19 @@ class CommentPageToken(_Token):
   after_block_id: int = pydantic.Field(gt=0)
 
 
+def _page_size(query: dict[str, str], default: int) -> int:
+  try:
+    size = int(query.get("pageSize", str(default)))
+  except ValueError as error:
+    raise ValueError("pageSize must be an integer") from error
+  return default if size <= 0 else min(size, 1000)
+
+
 def parse_list_query(query: dict[str, str]) -> tuple[int, MemosState, MemoCursor | None]:
   unknown = set(query) - {"pageSize", "pageToken", "state", "filter"}
   if unknown:
     raise ValueError(f"Unsupported list query: {min(unknown)}")
-  try:
-    size = int(query.get("pageSize", "50"))
-  except ValueError as error:
-    raise ValueError("pageSize must be an integer") from error
-  limit = 50 if size <= 0 else min(size, 1000)
+  limit = _page_size(query, 50)
   state = query.get("state", "NORMAL")
   if state not in ("NORMAL", "ARCHIVED"):
     raise ValueError("state must be NORMAL or ARCHIVED")
@@ -71,11 +74,7 @@ def parse_comment_list_query(
     raise ValueError(f"Unsupported comment list query: {min(unknown)}")
   if query.get("orderBy"):
     raise ValueError("Custom comment orderBy is not supported")
-  try:
-    size = int(query.get("pageSize", "10"))
-  except ValueError as error:
-    raise ValueError("pageSize must be an integer") from error
-  limit = 10 if size <= 0 else min(size, 1000)
+  limit = _page_size(query, 10)
   if not (value := query.get("pageToken")):
     return limit, None
   token = CommentPageToken.decode(value, "Invalid comment page token")

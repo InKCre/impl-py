@@ -1,22 +1,18 @@
 """Run one extension behind a real MCP Sink on loopback TCP."""
 
-import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib import import_module
 from importlib.metadata import EntryPoint
 from pathlib import Path
-import socket
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from fastapi import FastAPI
 import httpx
-import httpx2
 from mcp.client import Client
-from mcp.client.streamable_http import streamable_http_client
 import uvicorn
 
 from app.access_log import access_log_config
@@ -29,9 +25,16 @@ from inkcre_core.business.peer import PeerManager
 from inkcre_core.business.retrieval_program import close_retrieval_pool
 from inkcre_core.schemas.peer import CorePeerConfig
 from inkcre_core.schemas.sink import SinkModel
+from tests.loopback import serve
+from tests.mcp_support import call_tool, connect_mcp
 
 QUERY = "query_extensions"
 ACTION = "run_extension_action"
+
+
+def _script(code: str, fields: dict[str, object]) -> str:
+  """Pass through scripts, or call one exported function with a Python dictionary."""
+  return f"{code}({fields!r})" if fields else code
 
 
 @dataclass
@@ -55,17 +58,24 @@ class ProgramClient:
   async def tools(self) -> dict[str, Any]:
     return {tool.name: tool for tool in (await self.client.list_tools()).tools}
 
+  async def tool(self, tool: str, *, error: bool = False, **arguments: object):
+    return await call_tool(self.client, tool, error=error, **arguments)
+
+  async def read(self, block: int):
+    (row,) = (await self.tool("read_blocks", blocks=[block]))["results"]
+    return row["content"]
+
   async def _call(self, tool: str, arguments: dict, error: bool) -> Any:
-    result = await self.client.call_tool(tool, arguments)
-    assert result.is_error == error, result
-    assert result.structured_content is not None
-    return result.structured_content if error else result.structured_content["value"]
+    response = await self.tool(tool, error=error, **arguments)
+    return response if error else response["value"]
 
-  async def query(self, script: str, *, error: bool = False) -> Any:
-    return await self._call(QUERY, {"script": script}, error)
+  async def query(self, script: str, *, error: bool = False, **fields: object) -> Any:
+    return await self._call(QUERY, {"script": _script(script, fields)}, error)
 
-  async def action(self, script: str, *, error: bool = False) -> Any:
-    return await self._call(ACTION, {"script": script, "summary": "验收。"}, error)
+  async def action(self, script: str, *, error: bool = False, **fields: object) -> Any:
+    return await self._call(
+      ACTION, {"script": _script(script, fields), "summary": "验收。"}, error
+    )
 
 
 @asynccontextmanager
@@ -102,7 +112,6 @@ async def serve_extension(
     )
   else:
     sink = MCPSink(SinkModel(id=sink_id, type="core.mcp.v1", config={"pat": pat}))
-  ready = asyncio.Event()
 
   @asynccontextmanager
   async def lifespan(app):
@@ -123,35 +132,16 @@ async def serve_extension(
         await EXTENSION_HOST.close_running()
         await close_retrieval_pool()
 
-  class Server(uvicorn.Server):
-    async def startup(self, sockets=None):
-      await super().startup(sockets)
-      ready.set()
-
   app = FastAPI(lifespan=lifespan)
   app.include_router(download_router)
   app.add_middleware(CoreMiddleware, core=CORE)
-  server = Server(uvicorn.Config(app, log_config=access_log_config()))
-  with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
+  async with serve(uvicorn.Config(app, log_config=access_log_config())) as origin:
     # A different host name shows that links use the Peer config, not the request.
-    public = f"http://localhost:{port}"
+    public = origin.replace("127.0.0.1", "localhost")
     peer_config = AsyncMock(return_value=CorePeerConfig(http_public_base_url=public))
     monkeypatch.setattr(PeerManager, "get_current_config_async", peer_config)
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-      await asyncio.wait_for(ready.wait(), timeout=10)
-      async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {pat}"}) as wire:
-        async with (
-          Client(
-            streamable_http_client(f"{origin}/sinks/{sink_id}/mcp", http_client=wire),
-            mode="legacy",
-          ) as client,
-          httpx.AsyncClient() as browser,
-        ):
-          yield ProgramClient(client, browser, sink, name, origin, public, peer_config)
-    finally:
-      server.should_exit = True
-      await task
+    async with (
+      connect_mcp(f"{origin}/sinks/{sink_id}/mcp", pat) as client,
+      httpx.AsyncClient(trust_env=False) as browser,
+    ):
+      yield ProgramClient(client, browser, sink, name, origin, public, peer_config)

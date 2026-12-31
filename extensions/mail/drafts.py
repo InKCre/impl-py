@@ -26,10 +26,11 @@ from .adapter import (
   MailDraftTargetError,
   create_mail_adapter,
 )
-from .reconcile import EMAIL_RESOLVER, MAILBOX_RESOLVER, _json
+from .reconcile import EMAIL_RESOLVER, MAILBOX_RESOLVER, _membership
 from .schema import (
   CanonicalEmail,
   CanonicalMailbox,
+  MailboxFact,
   ContainsRelation,
   MailSourceConfig,
   MailSourceState,
@@ -138,9 +139,8 @@ class SavedDraft(pydantic.BaseModel):
 
 
 class ReplyOccurrence(pydantic.BaseModel):
-  mailbox: str
+  mailbox: MailboxFact
   uid: int
-  uid_validity: int
   message_id: str | None
 
 
@@ -161,20 +161,26 @@ async def _source_and_occurrence(
     managed = await uow.graph.relations.get(
       source.block, include_in=False, content="manages"
     )
-    mailbox_ids = {relation.to_ for relation in managed}
+    mailbox_ids = {relation.to_block_id for relation in managed}
     occurrences = await uow.graph.relations.get(email_id, include_out=False)
-    for relation in sorted(occurrences, key=lambda item: item.from_):
-      value = _json(relation.content)
-      if relation.from_ not in mailbox_ids or not value or value.get("type") != "contains":
+    for relation in sorted(occurrences, key=lambda item: item.from_block_id):
+      value = _membership(relation)
+      if (
+        relation.from_block_id not in mailbox_ids
+        or not value
+        or "uid_validity" not in value
+      ):
         continue
-      mailbox = await uow.graph.blocks.get(relation.from_)
+      mailbox = await uow.graph.blocks.get(relation.from_block_id)
       if mailbox is None or mailbox.resolver != MAILBOX_RESOLVER:
         continue
       locator = ContainsRelation.model_validate(value)
       return source, ReplyOccurrence(
-        mailbox=CanonicalMailbox.model_validate_json(mailbox.content).name,
+        mailbox=MailboxFact(
+          mailbox=CanonicalMailbox.model_validate_json(mailbox.content),
+          uid_validity=locator.uid_validity,
+        ),
         uid=locator.uid,
-        uid_validity=locator.uid_validity,
         message_id=root.message_id,
       )
   raise DraftError("Email is not available from this Mail Source")
@@ -242,9 +248,7 @@ async def prepare_draft(parameters: PrepareDraft) -> DraftPreview:
   fields = parameters.model_dump(exclude={"reply_to"})
   if occurrence is not None:
     async with adapter:
-      headers = await adapter.fetch_reply_headers(
-        occurrence.mailbox, occurrence.uid_validity, occurrence.uid
-      )
+      headers = await adapter.fetch_part(occurrence.mailbox, occurrence.uid, "HEADER")
     try:
       fields.update(_reply_fields(headers, occurrence))
     except DraftError:

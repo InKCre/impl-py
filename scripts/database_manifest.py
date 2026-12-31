@@ -10,7 +10,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
-from migrations.settings import MigrationSettings
+from migrations.settings import use_psycopg_driver
 from inkcre_core.database_contract.constants import PROTOCOL_SCHEMA
 from scripts.sanitize_preview_base import LINEAGE_TABLE
 
@@ -51,10 +51,7 @@ def _resolve_application_schema(connection) -> tuple[str, set[str]]:
 
 def build_database_manifest(database_url: str) -> dict[str, object]:
   """Return migration lineage and row counts without reading row values."""
-  normalized_url = MigrationSettings(database_url=database_url).database_url
-  if normalized_url is None:
-    raise ValueError("DATABASE_URL is required")
-  engine = create_engine(normalized_url, poolclass=NullPool)
+  engine = create_engine(use_psycopg_driver(database_url), poolclass=NullPool)
 
   try:
     with engine.connect() as connection:

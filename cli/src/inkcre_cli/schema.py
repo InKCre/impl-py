@@ -1,48 +1,60 @@
+from collections.abc import Iterator
 from copy import deepcopy
 from typing import Any
+from urllib.parse import unquote
 
 import click
+from jsonpointer import JsonPointer, JsonPointerException, escape
 
 from .http import CoreRESTClient
+
+
+def _references(value: object) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        if isinstance(value.get("$ref"), str):
+            yield value
+        for child in value.values():
+            yield from _references(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _references(child)
 
 
 def request_schema(
     client: CoreRESTClient, path: str, method: str, *, omit: tuple[str, ...] = ()
 ) -> dict:
     document = client.request("GET", "/openapi.json", authenticated=False)
+    definitions: dict[str, Any] = {}
+
+    def collect(value: object) -> None:
+        for item in _references(value):
+            ref = item["$ref"]
+            if ref.startswith("#/components/schemas/"):
+                name = JsonPointer(unquote(ref[1:])).parts[2]
+                if name not in definitions:
+                    definitions[name] = document["components"]["schemas"][name]
+                    collect(definitions[name])
+
     try:
-        schema = deepcopy(
-            document["paths"][path][method.lower()]["requestBody"]["content"]["application/json"][
-                "schema"
-            ]
-        )
-    except KeyError as error:
+        operation = document["paths"][path][method.lower()]
+        schema = operation["requestBody"]["content"]["application/json"]["schema"]
+        if isinstance(schema, dict) and "$ref" in schema:
+            ref = schema["$ref"]
+            if not ref.startswith("#/components/schemas/"):
+                raise TypeError
+            schema = JsonPointer(unquote(ref[1:])).resolve(document)
+        if not isinstance(schema, dict):
+            raise TypeError
+        schema = deepcopy(schema)
+        for name in omit:
+            schema.get("properties", {}).pop(name, None)
+        if "required" in schema:
+            schema["required"] = [name for name in schema["required"] if name not in omit]
+        collect(schema)
+    except (KeyError, TypeError, AttributeError, RecursionError, JsonPointerException) as error:
         raise click.ClickException(
             f"当前 Core 未发布 {method.upper()} {path} 的 JSON 输入 schema；确认能力或实例已启用"
         ) from error
-    if "$ref" in schema:
-        schema = deepcopy(document["components"]["schemas"][schema["$ref"].rsplit("/", 1)[1]])
-    for name in omit:
-        schema.get("properties", {}).pop(name, None)
-    if "required" in schema:
-        schema["required"] = [name for name in schema["required"] if name not in omit]
-    definitions: dict[str, Any] = {}
-
-    def collect(value: Any) -> None:
-        if isinstance(value, dict):
-            ref = value.get("$ref", "")
-            if ref.startswith("#/components/schemas/"):
-                name = ref.rsplit("/", 1)[1]
-                if name not in definitions:
-                    definitions[name] = deepcopy(document["components"]["schemas"][name])
-                    collect(definitions[name])
-            for child in value.values():
-                collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
-
-    collect(schema)
     if definitions:
         schema["components"] = {"schemas": definitions}
     return schema
@@ -50,22 +62,14 @@ def request_schema(
 
 def nested(schema: dict, field: str, child: dict) -> dict:
     """Rebase local references when putting an owner schema at its actual input position."""
-    prefix = "#/properties/" + field.replace("~", "~0").replace("/", "~1")
-
-    def rebase(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {
-                key: prefix + item[1:]
-                if key == "$ref" and isinstance(item, str) and item.startswith("#")
-                else rebase(item)
-                for key, item in value.items()
-            }
-        if isinstance(value, list):
-            return [rebase(item) for item in value]
-        return value
-
     result = deepcopy(schema)
-    result.setdefault("properties", {})[field] = rebase(child)
+    content = deepcopy(child)
+    result.setdefault("properties", {})[field] = content
+    prefix = "#/properties/" + escape(field)
+    for item in _references(content):
+        ref = item["$ref"]
+        if ref == "#" or ref.startswith("#/"):
+            item["$ref"] = prefix + ref[1:]
     return result
 
 

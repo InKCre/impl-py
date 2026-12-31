@@ -10,7 +10,8 @@ from sqlalchemy.pool import NullPool
 def test_pending_file_names_survive_upgrade_and_rollback(historical_database):
   config, url = historical_database
   engine = sa.create_engine(url, poolclass=NullPool)
-  command.upgrade(config, "d9234cb0e825")
+  # An installation with the binding fix can still lack the new file column.
+  command.upgrade(config, "a2972297d020")
   with engine.begin() as db:
     db.execute(
       sa.text("""
@@ -36,8 +37,19 @@ def test_pending_file_names_survive_upgrade_and_rollback(historical_database):
       SELECT id,'label','facts',updated_at,to_tsvector('simple','facts') FROM inkcre.blocks
     """)
     )
-  command.upgrade(config, "31284f85c9aa")
+  command.upgrade(config, "head")
+  with engine.begin() as db:
+    db.execute(
+      sa.text("""
+      INSERT INTO inkcre_internal.lexical_retries (block,version,due_at)
+      SELECT id,updated_at,now()+interval '6 hours' FROM inkcre.blocks WHERE id=10
+    """)
+    )
+  command.downgrade(config, "04647025001d")
   with engine.connect() as db:
+    assert (
+      db.scalar(sa.text("SELECT to_regclass('inkcre_internal.lexical_retries')")) is None
+    )
     assert db.execute(
       sa.text("""
       SELECT block FROM inkcre.block_lexical_records WHERE content_pending_at = updated_at

@@ -1,4 +1,4 @@
-"""Extension 管理请求的重载等待。"""
+"""有截止时间的 HTTP 操作和扩展管理请求的重载等待。"""
 
 import asyncio
 import socket
@@ -44,7 +44,7 @@ class _ControlLoop(asyncio.SelectorEventLoop):
         return await asyncio.wrap_future(lookup)
 
 
-def extension_http[**P, R](
+def async_http[**P, R](
     command: Callable[Concatenate[Invocation, AsyncCoreRESTClient, P], Awaitable[R]],
 ) -> Callable[Concatenate[Invocation, P], R]:
     @wraps(command)

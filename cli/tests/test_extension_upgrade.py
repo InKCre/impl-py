@@ -5,14 +5,10 @@ import time
 import unittest
 from contextlib import ExitStack
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
-from click.testing import CliRunner
-
-from inkcre_cli.command import Invocation
-from inkcre_cli.connection import Connection
-from inkcre_cli.main import cli
+from cli_harness import invoke
 
 NOT_READY = {"detail": "Peer runtime is not ready"}
 ABSENT = "inkcre/accounting@0.2.1 is selected but absent from this Peer’s Python environment"
@@ -56,27 +52,22 @@ class FakePeer:
         self.requests.append(request)
         body = json.loads(request.content) if request.content else None
         action = request.url.path.rsplit("/", 1)[-1]
-        if action == "v2":
-            action = "status"
         if self.unready:
             self.unready -= 1
             return httpx.Response(503, json=NOT_READY, headers={"Retry-After": "3"})
-        if action != "status":
+        if action not in ("v2", "status"):
             self.calls.append(action)
             self.bodies.append(body)
-        if self.failures.get(action):
-            return self.failures[action].pop(0)
+        if action in self.failures:
+            return httpx.Response(409, json={"detail": self.failures.pop(action)})
         row = self.row
         if action == "disable":
             row.update(enabled=False, running=False)
             self.unready = 1
         elif action == "selection":
-            row.update(version=body["version"], loaded_version=None)
-            if "source_repository" in body:
-                if body["source_repository"] is None:
-                    row.pop("source_repository", None)
-                else:
-                    row["source_repository"] = body["source_repository"]
+            row.update(body, loaded_version=None)
+            if row.get("source_repository") is None:
+                row.pop("source_repository", None)
             self.unready = 2
         elif action == "enable":
             row.update(enabled=True, running=True, loaded_version=row["version"])
@@ -85,22 +76,13 @@ class FakePeer:
 
 class ExtensionUpgradeTests(unittest.TestCase):
     def invoke(self, arguments, handler, *, fake_clock=True):
-        invocation = Invocation()
-        connection = Connection(
-            base_url="http://core.test", jwt_secret="test-only-secret-at-least-32-bytes"
-        )
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.clock = clock = Clock()
         with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(invocation, "selected_connection", return_value=connection)
-            )
-            stack.enter_context(patch("inkcre_cli.control.httpx.AsyncClient", return_value=client))
             if fake_clock:
                 stack.enter_context(patch("time.monotonic", clock.monotonic))
                 stack.enter_context(patch("inkcre_cli.control.sleep", clock.sleep))
                 stack.enter_context(patch("inkcre_cli.upgrade.sleep", clock.sleep))
-            return CliRunner().invoke(cli, ["--json", "extension", *arguments], obj=invocation)
+            return invoke(["extension", *arguments], handler)
 
     def test_enabled_extension_is_replaced_and_waits_through_reload(self):
         peer = FakePeer()
@@ -141,19 +123,15 @@ class ExtensionUpgradeTests(unittest.TestCase):
         self.assertIsNone(peer.bodies[0]["source_repository"])
 
     def test_same_version_and_source_changes_nothing(self):
-        peer = FakePeer(version="0.2.1")
-        result = self.invoke(UPGRADE, peer)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(peer.calls, [])
-        self.assertFalse(json.loads(result.output)["changed"])
-
-    def test_registry_selection_without_source_field_is_already_current(self):
-        peer = FakePeer(version="0.2.1")
-        del peer.row["source_repository"]
-        result = self.invoke(UPGRADE, peer)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(peer.calls, [])
-        self.assertFalse(json.loads(result.output)["changed"])
+        for registry in (True, False):
+            with self.subTest(registry=registry):
+                peer = FakePeer(version="0.2.1")
+                if registry:
+                    del peer.row["source_repository"]
+                result = self.invoke(UPGRADE, peer)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(peer.calls, [])
+                self.assertFalse(json.loads(result.output)["changed"])
 
     def test_peer_upgrade_reads_and_writes_only_through_the_connected_core(self):
         peer = FakePeer(version="0.2.1")
@@ -169,11 +147,10 @@ class ExtensionUpgradeTests(unittest.TestCase):
 
     def test_failure_after_disable_reports_state_and_next_command(self):
         peer = FakePeer()
-        peer.failures["selection"] = [httpx.Response(409, json={"detail": "not available"})]
+        peer.failures["selection"] = "not available"
         result = self.invoke(UPGRADE, peer)
-        error = result.exception
         self.assertNotEqual(result.exit_code, 0)
-        detail = error.detail
+        detail = result.exception.detail
         self.assertIn("“选择”步骤停止：not available", detail)
         self.assertIn("已停用但尚未启用", detail)
         self.assertIn(
@@ -187,21 +164,13 @@ class ExtensionUpgradeTests(unittest.TestCase):
     def test_failed_apply_leaves_peer_paused_until_repaired_and_restarted(self):
         peer = FakePeer()
 
+        peer.failures["selection"] = "Applying failed; the Peer remains paused: pip failed"
+
         def handle(request):
-            if peer.row["operation"] == "failed" and not request.url.path.endswith("/v2"):
-                return httpx.Response(
-                    409,
-                    json={
-                        "detail": "The Peer is paused while its Python environment is being applied"
-                    },
-                )
+            if peer.row["operation"] == "failed":
+                self.assertTrue(request.url.path.endswith("/v2"))
             if request.url.path.endswith("/selection"):
                 peer.row.update(operation="failed", restart_required=True, error="pip failed")
-                peer.failures["selection"] = [
-                    httpx.Response(
-                        409, json={"detail": "Applying failed; the Peer remains paused: pip failed"}
-                    )
-                ]
             return peer(request)
 
         result = self.invoke(UPGRADE, handle)
@@ -223,12 +192,11 @@ class ExtensionUpgradeTests(unittest.TestCase):
     def test_enable_waits_for_the_installation_to_appear(self):
         peer = FakePeer(enabled=False, version="0.2.1")
 
+        peer.row.update(enabled=True, operation="applying")
+        peer.failures["enable"] = ABSENT
+
         def handle(request):
-            if len(peer.requests) == 0:
-                peer.row["enabled"] = True
-                peer.row["operation"] = "applying"
-                peer.failures["enable"] = [httpx.Response(409, json={"detail": ABSENT})]
-            elif len(peer.requests) == 2:
+            if len(peer.requests) == 2:
                 self.assertTrue(request.url.path.endswith("/v2"))
                 peer.row["operation"] = None
             return peer(request)
@@ -240,7 +208,7 @@ class ExtensionUpgradeTests(unittest.TestCase):
 
     def test_absent_without_installation_fails_without_retrying(self):
         peer = FakePeer()
-        peer.failures["enable"] = [httpx.Response(409, json={"detail": ABSENT})]
+        peer.failures["enable"] = ABSENT
         result = self.invoke(["enable", "inkcre/accounting"], peer)
         self.assertEqual(result.exception.detail, ABSENT)
         self.assertEqual(peer.calls, ["enable"])
@@ -276,22 +244,17 @@ class ExtensionUpgradeTests(unittest.TestCase):
         self.assertTrue(peer.requests[disable + 1].url.path.endswith("/v2"))
 
     def test_config_write_with_gateway_503_is_never_replayed(self):
-        updates = []
-
-        def handle(request):
-            self.assertEqual(request.method, "PATCH")
-            updates.append(json.loads(request.content))
-            if len(updates) == 1:
-                return httpx.Response(503, headers={"Retry-After": "1"}, text="Bad gateway")
-            return httpx.Response(200, json={})
-
+        failure = httpx.Response(503, headers={"Retry-After": "1"}, text="Bad gateway")
+        handle = Mock(return_value=failure)
         result = self.invoke(
             ["config", "update", "inkcre/accounting", "--input-json", '{"currency":"HKD"}'],
             handle,
         )
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("写入结果未确认，请先查询当前状态", result.exception.detail)
-        self.assertEqual(updates, [{"currency": "HKD"}])
+        handle.assert_called_once()
+        self.assertEqual(failure.request.method, "PATCH")
+        self.assertEqual(json.loads(failure.request.content), {"currency": "HKD"})
 
     def test_control_command_retries_unready_runtime(self):
         peer = FakePeer()

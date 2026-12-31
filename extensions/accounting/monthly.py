@@ -4,7 +4,7 @@ from collections import defaultdict
 from fractions import Fraction
 
 from .domain import exact, is_transfer, period_bounds, period_for, signed
-from .graph import Data, Graph, view
+from .graph import Data, Graph
 
 SUMMARY = "monthly_summary_v1"
 AMOUNTS = (
@@ -121,7 +121,7 @@ class Monthly:
 
 
 async def period_documents(graph: Graph, book: int) -> dict[str, Data]:
-  return {row["key"]: row for row in map(view, await graph.children(book, "period"))}
+  return {row["key"]: row for row in await graph.views(book, "period")}
 
 
 def accepts_postings(periods: dict[str, Data], key: str) -> bool:

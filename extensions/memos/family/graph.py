@@ -1,14 +1,12 @@
 import datetime
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from heapq import nlargest
-from itertools import batched
 
 import sqlalchemy as sa
 import sqlmodel
 
-from app.business.info_base.resolver import Resolver, ResolverManager
 from app.persistence.info_base.uow import GraphUnitOfWork
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
@@ -31,14 +29,6 @@ class MemoLinks:
   reference_ids: tuple[int, ...]
 
 
-@dataclass(frozen=True)
-class OwnedDeletionPlan:
-  """Exclusively-owned descendants eligible for best-effort cleanup."""
-
-  comment_ids: tuple[int, ...]
-  attachment_ids: tuple[int, ...]
-
-
 def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[RelationModel, ...]:
   positions: dict[int, RelationModel] = {}
   for edge in relations:
@@ -57,16 +47,16 @@ def attachment_positions(relations: tuple[RelationModel, ...]) -> tuple[Relation
 
 
 def solve_memo_links(block_id: int, relations: tuple[RelationModel, ...]) -> MemoLinks:
-  outgoing = tuple(edge for edge in relations if edge.from_ == block_id)
+  outgoing = tuple(edge for edge in relations if edge.from_block_id == block_id)
   positions = attachment_positions(outgoing)
-  parents = [edge.to_ for edge in outgoing if edge.content == PARENT_RELATION]
+  parents = [edge.to_block_id for edge in outgoing if edge.content == PARENT_RELATION]
   if len(parents) > 1:
     raise ValueError("Memo has more than one parent relation")
   return MemoLinks(
-    attachment_ids=tuple(edge.to_ for edge in positions),
+    attachment_ids=tuple(edge.to_block_id for edge in positions),
     parent_id=parents[0] if parents else None,
     reference_ids=tuple(
-      edge.to_ for edge in outgoing if edge.content == REFERENCE_RELATION
+      edge.to_block_id for edge in outgoing if edge.content == REFERENCE_RELATION
     ),
   )
 
@@ -78,88 +68,18 @@ def is_attachment(block: BlockModel) -> bool:
   return block.resolver == ATTACHMENT_RESOLVER
 
 
-async def attachment_blocks(
-  uow: GraphUnitOfWork, ids: set[int], *, lock: bool = False
-) -> dict[int, BlockModel]:
-  # Lock in identity order across batches, independently of display order.
-  return {
-    block.id: block
-    for page in batched(sorted(ids), 1000)
-    for block in await uow.blocks.get_many(page, lock=lock)
-    if block.id is not None
-  }
-
-
 async def attachment_owners(
   uow: GraphUnitOfWork, ids: set[int]
 ) -> defaultdict[int, list[RelationModel]]:
   """Include owners outside the selected page to detect conflicting claims."""
   owners: defaultdict[int, list[RelationModel]] = defaultdict(list)
-  for page in batched(ids, 1000):
-    cursor = None
-    while True:
-      rows = await uow.relations.get_endpoint_page(
-        page, endpoint="to", cursor=cursor, limit=1000
-      )
-      for edge in rows:
-        if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
-          owners[edge.to_].append(edge)
-      if len(rows) < 1000:
-        break
-      cursor = rows[-1].id
+
+  def collect(edge: RelationModel) -> None:
+    if edge.content.startswith(ATTACHMENT_RELATION_PREFIX):
+      owners[edge.to_block_id].append(edge)
+
+  await uow.relations.scan_for_endpoints(ids, endpoint="to", visit=collect)
   return owners
-
-
-class MemoRead:
-  """Rows for one read, shared only by the resolvers created for that page."""
-
-  def __init__(self) -> None:
-    self.links: dict[int, MemoLinks] = {}
-    self.blocks: dict[int, BlockModel] = {}
-    self.relations: defaultdict[int, list[RelationModel]] = defaultdict(list)
-
-  def resolver(self, block: BlockModel) -> Resolver:
-    resolver = ResolverManager.get(block)
-    # These imports register classes. Look up the live decoder before loading them.
-    from .attachment_resolver import AttachmentResolver
-    from .resolver import MemoResolver
-
-    if isinstance(resolver, AttachmentResolver) or (
-      isinstance(resolver, MemoResolver) and block.id in self.links
-    ):
-      resolver._page = self
-    return resolver
-
-  @classmethod
-  async def memos(cls, uow: GraphUnitOfWork, roots: tuple[BlockModel, ...]) -> "MemoRead":
-    rows = cls()
-    ids = tuple(block.id for block in roots if block.id is not None)
-    outgoing: defaultdict[int, list[RelationModel]] = defaultdict(list)
-    for edge in await uow.relations.get_outgoing_many(ids):
-      outgoing[edge.from_].append(edge)
-    rows.links = {key: solve_memo_links(key, tuple(outgoing[key])) for key in ids}
-    await rows.load_attachments(
-      uow, {key for links in rows.links.values() for key in links.attachment_ids}
-    )
-    return rows
-
-  async def load_attachments(self, uow: GraphUnitOfWork, ids: set[int]) -> None:
-    await self.load_attachment_blocks(uow, (await attachment_blocks(uow, ids)).values())
-
-  async def load_attachment_blocks(
-    self, uow: GraphUnitOfWork, blocks: Iterable[BlockModel]
-  ) -> None:
-    self.blocks = {block.id: block for block in blocks if block.id is not None}
-    self.relations = await attachment_owners(uow, set(self.blocks))
-    legacy_ids = tuple(
-      key
-      for key, block in self.blocks.items()
-      if block.file_metadata is None and block.resolver == ATTACHMENT_RESOLVER
-    )
-    for page in batched(legacy_ids, 1000):
-      for edge, target in await uow.relations.get_outgoing_blocks(page, CONTENT_RELATION):
-        self.relations[edge.from_].append(edge)
-        self.blocks[edge.to_] = target
 
 
 class MemoNotFoundError(LookupError):
@@ -204,59 +124,15 @@ async def list_comment_roots(
   return selected, selected[-1].id if len(roots) > limit else None, total
 
 
-async def owned_deletion_plan(root_id: int, uow: GraphUnitOfWork) -> OwnedDeletionPlan:
-  """Traverse only exclusive parent/attachment ownership, never references."""
-  await require_root(root_id, uow, lock=True)
-
-  visited: set[int] = set()
-  comment_ids: list[int] = []
-  attachment_ids: list[int] = []
-
-  stack: list[tuple[int, bool]] = [(root_id, False)]
-  while stack:
-    memo_id, expanded = stack.pop()
-    if expanded:
-      if memo_id != root_id:
-        comment_ids.append(memo_id)
-      continue
-    if memo_id in visited:
-      continue
-    visited.add(memo_id)
-    relations = await uow.relations.get(memo_id)
-    candidates = [
-      edge.to_
-      for edge in relations
-      if edge.from_ == memo_id and edge.content.startswith(ATTACHMENT_RELATION_PREFIX)
-    ]
-    blocks = await attachment_blocks(uow, set(candidates))
-    owners = await attachment_owners(uow, set(blocks))
-    for key in candidates:
-      if key not in blocks or not is_attachment(blocks[key]):
-        continue
-      if len(owners[key]) == 1 and owners[key][0].from_ == memo_id:
-        attachment_ids.append(key)
-
-    stack.append((memo_id, True))
-    for relation in relations:
-      if relation.to_ != memo_id or relation.content != PARENT_RELATION:
-        continue
-      child_id = relation.from_
-      parents = await uow.relations.get(
-        child_id, include_in=False, include_out=True, content=PARENT_RELATION
-      )
-      if (
-        len(parents) != 1
-        or parents[0].to_ != memo_id
-        or await find_root(child_id, uow) is None
-      ):
-        continue
-      if child_id not in visited:
-        stack.append((child_id, False))
-
-  return OwnedDeletionPlan(
-    comment_ids=tuple(comment_ids),
-    attachment_ids=tuple(dict.fromkeys(attachment_ids)),
+async def delete_tree(root_id: int, uow: GraphUnitOfWork) -> tuple[int, ...]:
+  """Delete the memo and its owned comments. Check files again after commit."""
+  if await uow.blocks.lock_resolver(root_id) != MEMO_RESOLVER:
+    raise MemoNotFoundError(f"Memo memos/{root_id} not found")
+  tree, candidates = await uow.relations.exclusive_tree(
+    root_id, MEMO_RESOLVER, PARENT_RELATION, ATTACHMENT_RELATION_PREFIX
   )
+  await uow.blocks.delete_many(tree)
+  return tuple(sorted(candidates))
 
 
 _MINIMUM = datetime.datetime.min.replace(tzinfo=datetime.UTC)

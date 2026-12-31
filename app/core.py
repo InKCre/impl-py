@@ -1,3 +1,6 @@
+import asyncio
+from collections.abc import Coroutine
+
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from inkcre_core import Core, CoreOptions
@@ -24,6 +27,16 @@ def create_core() -> Core:
 
 
 CORE = create_core()
+
+
+def run_command[T](command: Coroutine[None, None, T]) -> T:
+  """Own the service Core and event loop for one standalone command."""
+  # Runner copies the active context when it opens its loop.
+  with CORE.bind(), asyncio.Runner() as runner:
+    try:
+      return runner.run(command)
+    finally:
+      runner.run(CORE.aclose())
 
 
 class CoreMiddleware:

@@ -13,7 +13,7 @@ from .output import compact
 
 @click.group(cls=Group, context_settings={"help_option_names": ["-h", "--help"]})
 @common
-def cli():
+def cli(_invocation: Invocation):
     """通过 REST 管理 InKCre 部署，配置扩展和来源、运行任务、检查信息库。
 
     connection 管本机接入，config 管远端配置。CLI 通过 Peer 访问资料和提交任务。
@@ -59,7 +59,10 @@ def main() -> None:
     except click.ClickException as error:
         failure, code = {"detail": error.format_message()}, 2
     except ValidationError as error:
-        failure, code = {"detail": json.loads(error.json(include_url=False))}, 2
+        failure, code = (
+            {"detail": json.loads(error.json(include_url=False, include_input=False))},
+            2,
+        )
     except (OSError, httpx.RequestError) as error:
         failure, code = {"detail": str(error)}, 1
     except (KeyboardInterrupt, click.Abort):

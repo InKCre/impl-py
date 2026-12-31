@@ -1,127 +1,98 @@
 from __future__ import annotations
 
 import argparse
-import json
+import ast
 import os
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree, ignore_patterns
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
-from release import PROJECT_ROOT, discover_projects  # pyrefly: ignore[missing-module-attribute]
+from inkcre_extension_toolkit.preview import PreviewInventory, PythonPreviewDistribution
+from inkcre_extension_toolkit.python_distribution import finalize_wheel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.version import REVIEWED_READERS
+from scripts.extension_distribution import read_project, verify_wheel
+from scripts.release import discover_projects
 
 
 class PreviewBuildError(RuntimeError):
   """The checked source cannot produce one unambiguous preview input set."""
 
 
-def _build_wheel(project_directory: Path, output_directory: Path) -> Path:
-  output_directory.mkdir(parents=True)
-  environment = os.environ.copy()
-  environment.setdefault("SOURCE_DATE_EPOCH", "315532800")
-  result = subprocess.run(  # noqa: S603 -- arguments are structured and never use a shell
-    [
-      sys.executable,
-      "-m",
-      "build",
-      "--wheel",
-      "--no-isolation",
-      "--outdir",
-      str(output_directory),
-      str(project_directory),
-    ],
-    cwd=PROJECT_ROOT,
-    env=environment,
-    check=False,
-    capture_output=True,
-    text=True,
+def _build_distribution(source: Path, bundle: Path) -> PythonPreviewDistribution:
+  key = source.name
+  manifest = source / "pyproject.toml"
+  project = read_project(source)
+  raw = bundle / "raw" / key
+  try:
+    subprocess.run(  # noqa: S603 -- build the selected local project, without a shell
+      [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", raw, source],
+      capture_output=True,
+      text=True,
+      check=True,
+    )
+    wheels = list(raw.glob("*.whl"))
+    if len(wheels) != 1:
+      raise PreviewBuildError(f"{key} produced {len(wheels)} wheels instead of one")
+    wheel = finalize_wheel(manifest, wheels[0], bundle / "wheels" / key)
+    entry = verify_wheel(project, wheel)
+    if project.version not in REVIEWED_READERS.get(project.coordinate, ()) and any(
+      isinstance(node, ast.FunctionDef) and node.name == "_init_resolvers"
+      for node in entry.body
+    ):
+      print(
+        f"{project.coordinate}@{project.version} 尚未审查停用后的历史读取。"
+        "核对解码器及旧内容样本后更新 app/version.py，详见 "
+        "docs/40-deployment/first-party-extension-distribution.md。",
+        file=sys.stderr,
+      )
+  except subprocess.CalledProcessError as error:
+    raise PreviewBuildError(
+      f"{key}: {error.stdout or ''}{error.stderr or error}"
+    ) from error
+  except ValueError as error:
+    raise PreviewBuildError(f"{key}: {error}") from error
+  producer = copyfile(manifest, wheel.parent / manifest.name)
+  return PythonPreviewDistribution(
+    kind="python",
+    producer=producer.relative_to(bundle).as_posix(),
+    artifact=wheel.relative_to(bundle).as_posix(),
   )
-  if result.returncode != 0:
-    detail = (result.stderr or result.stdout).strip()
-    raise PreviewBuildError(
-      f"could not build {project_directory.name}: {detail or f'exit {result.returncode}'}"
-    )
-  wheels = tuple(sorted(output_directory.glob("*.whl")))
-  if len(wheels) != 1:
-    raise PreviewBuildError(
-      f"{project_directory.name} produced {len(wheels)} wheels instead of exactly one"
-    )
-  return wheels[0]
-
-
-def _finalize_wheel(project_directory: Path, wheel: Path, output_directory: Path) -> Path:
-  result = subprocess.run(  # noqa: S603 -- arguments are structured and never use a shell
-    [
-      "inkcre-ext",
-      "python",
-      "wheel",
-      "finalize",
-      "--project",
-      str(project_directory / "pyproject.toml"),
-      "--wheel",
-      str(wheel),
-      "--output-dir",
-      str(output_directory),
-    ],
-    cwd=PROJECT_ROOT,
-    check=False,
-    capture_output=True,
-    text=True,
-  )
-  if result.returncode != 0:
-    detail = (result.stderr or result.stdout).strip()
-    raise PreviewBuildError(
-      f"could not finalize {project_directory.name}: "
-      f"{detail or f'exit {result.returncode}'}"
-    )
-  wheels = tuple(sorted(output_directory.glob("*.whl")))
-  if len(wheels) != 1:
-    raise PreviewBuildError(
-      f"{project_directory.name} finalized {len(wheels)} wheels instead of exactly one"
-    )
-  return wheels[0]
 
 
 def build_preview_inputs(output_directory: Path, extension: str | None = None) -> Path:
-  """Build all discovered producers or one selected producer into a fresh directory."""
-
+  """Only expose the complete set of verified wheels and their original manifests."""
   projects = discover_projects(extensions_only=True)
   if extension is not None:
     projects = tuple(project for project in projects if project.key == extension)
     if not projects:
       raise PreviewBuildError(f"unknown Extension producer: {extension}")
-  output_directory = output_directory.resolve()
-  if output_directory.exists():
-    raise PreviewBuildError(f"output already exists: {output_directory}")
-  output_directory.mkdir(parents=True)
-  distributions: list[dict[str, str]] = []
-  for project in projects:
-    raw_wheel = _build_wheel(project.directory, output_directory / "raw" / project.key)
-    wheel = _finalize_wheel(
-      project.directory,
-      raw_wheel,
-      output_directory / "wheels" / project.key,
+  output = output_directory.absolute()
+  if output.exists() or output.is_symlink():
+    raise PreviewBuildError(f"output already exists: {output}")
+  output.parent.mkdir(parents=True, exist_ok=True)
+  with TemporaryDirectory(prefix=".inkcre-build-", dir=output.parent) as directory:
+    bundle = Path(directory) / "bundle"
+    distributions = []
+    for project in projects:
+      # setuptools reuses build/lib, even after a source file has been removed.
+      source = copytree(
+        project.directory,
+        Path(directory) / "sources" / project.key,
+        ignore=ignore_patterns(
+          ".*", "build", "dist", "*.egg-info", "__pycache__", "AGENTS.local.md"
+        ),
+      )
+      distributions.append(_build_distribution(source, bundle))
+    inventory = PreviewInventory(schema_version=1, distributions=tuple(distributions))
+    (bundle / "extensions.json").write_text(
+      inventory.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
-    producer = wheel.parent / "pyproject.toml"
-    copyfile(project.directory / producer.name, producer)
-    distributions.append(
-      {
-        "kind": "python",
-        "producer": producer.relative_to(output_directory).as_posix(),
-        "artifact": wheel.relative_to(output_directory).as_posix(),
-      }
-    )
-  inventory = output_directory / "extensions.json"
-  inventory.write_text(
-    json.dumps(
-      {"schema_version": 1, "distributions": distributions},
-      indent=2,
-      sort_keys=True,
-    )
-    + "\n",
-    encoding="utf-8",
-  )
-  return inventory
+    bundle.rename(output)
+  return output / "extensions.json"
 
 
 def main() -> int:
@@ -129,7 +100,11 @@ def main() -> int:
   parser.add_argument("--output", type=Path, required=True)
   parser.add_argument("--extension", help="Build only the named producer, such as rss")
   args = parser.parse_args()
-  print(build_preview_inputs(args.output, args.extension))
+  os.environ.setdefault("SOURCE_DATE_EPOCH", "315532800")
+  try:
+    print(build_preview_inputs(args.output, args.extension))
+  except (PreviewBuildError, ValueError) as error:
+    parser.exit(1, f"{error}\n")
   return 0
 
 

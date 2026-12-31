@@ -1,7 +1,6 @@
 import click
 
-from ..command import Group, Invocation, common, input_options, load_input, paging
-from ..schema import request_schema
+from ..command import Group, Invocation, input_options
 
 
 @click.group(cls=Group)
@@ -11,56 +10,32 @@ def agent():
 
 list_agents = agent.list_command("/agents", "列出 Agent definition。")
 
-
-@agent.command()
-@click.argument("agent_id", type=int)
-@common
-@click.pass_obj
-def get(inv: Invocation, agent_id):
-    """读取一个 Agent definition。"""
-    inv.show(inv.send("GET", f"/agents/{agent_id}"))
+get = agent.item_command("GET", "/agents", "agent_id", "读取一个 Agent definition。")
 
 
 @agent.command()
 @input_options
-@common
-@click.pass_obj
-def create(inv: Invocation, schema, input_file, input_json):
+def create(inv: Invocation) -> None:
     """创建 Agent definition；模型用 ai models、工具用 agent tools 发现。"""
-    if schema:
-        return inv.show(request_schema(inv.client, "/agents", "POST"))
-    inv.show(inv.send("POST", "/agents", body=load_input(input_file, input_json)))
+    inv.submit("POST", "/agents")
 
 
 @agent.command()
 @click.argument("agent_id", type=int)
 @input_options
-@common
-@click.pass_obj
-def update(inv: Invocation, agent_id, schema, input_file, input_json):
+def update(inv: Invocation, agent_id: int) -> None:
     """修改提交的 Agent definition 字段。"""
-    if schema:
-        return inv.show(request_schema(inv.client, "/agents/{agent_id}", "PATCH"))
-    inv.show(inv.send("PATCH", f"/agents/{agent_id}", body=load_input(input_file, input_json)))
+    inv.submit("PATCH", "/agents/{agent_id}", ids={"agent_id": agent_id})
 
 
-@agent.command()
-@click.argument("agent_id", type=int)
-@common
-@click.pass_obj
-def delete(inv: Invocation, agent_id):
-    """删除 Agent definition。"""
-    inv.show(inv.send("DELETE", f"/agents/{agent_id}"), no_content=True)
+delete = agent.item_command("DELETE", "/agents", "agent_id", "删除 Agent definition。")
 
-
-@agent.command()
-@click.argument("tool_id", required=False)
-@paging
-@common
-@click.pass_obj
-def tools(inv: Invocation, tool_id, limit, cursor):
-    """列出本机已注册 Agent Tool；给定 ID 时取得完整合同，不执行工具。"""
-    inv.page("/agent-tools", limit, cursor, tool_id)
+tools = agent.list_command(
+    "/agent-tools",
+    "列出本机已注册 Agent Tool；给定 ID 时取得完整合同，不执行工具。",
+    name="tools",
+    key="tool_id",
+)
 
 
 @click.group(cls=Group)
@@ -68,14 +43,13 @@ def ai():
     """发现 AI 模型，不混入 Agent definition 的管理范围。"""
 
 
-@ai.command()
-@click.argument("model_id", type=int, required=False)
-@paging
-@common
-@click.pass_obj
-def models(inv: Invocation, model_id, limit, cursor):
-    """列出 AIModel，或读取指定 ID；不返回 Provider 的 secret config。"""
-    inv.page("/ai/models", limit, cursor, model_id)
+models = ai.list_command(
+    "/ai/models",
+    "列出 AIModel，或读取指定 ID；不返回 Provider 的 secret config。",
+    name="models",
+    key="model_id",
+    key_type=int,
+)
 
 
 @click.group("embedding-profile", cls=Group)
@@ -85,11 +59,6 @@ def embedding_profile():
 
 list_profiles = embedding_profile.list_command("/embedding-profiles", "列出 EmbeddingProfile。")
 
-
-@embedding_profile.command("get")
-@click.argument("profile_id", type=int)
-@common
-@click.pass_obj
-def get_profile(inv: Invocation, profile_id):
-    """读取 EmbeddingProfile。"""
-    inv.show(inv.send("GET", f"/embedding-profiles/{profile_id}"))
+get_profile = embedding_profile.item_command(
+    "GET", "/embedding-profiles", "profile_id", "读取 EmbeddingProfile。"
+)

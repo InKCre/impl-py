@@ -96,70 +96,62 @@ async def _serve_oss(
     yield storage, oss
 
 
-def test_aliyun_oss_round_trip(monkeypatch, async_runner):
-  async def run():
-    async with _serve_oss(monkeypatch) as (storage, oss), AsyncSession() as session:
-      repository = StorageRepository(session)
-      content = b"\x00original\xff"
-      pointer = await storage.create_content(content, repository)
-      assert await storage.read_content(pointer, repository) == content
-      with pytest.raises(NotImplementedError):
-        await storage.update_content(pointer, b"replacement", repository)
-      with pytest.raises(ValueError):
-        await storage.get_raw_content("../outside")
-      assert await storage.delete_content(pointer, repository)
-      assert await storage.delete_content(pointer, repository)
-      with pytest.raises(LookupError):
-        await storage.get_raw_content(pointer)
-      assert oss.requests == ["PUT", "GET", "DELETE", "DELETE", "GET"]
+async def test_aliyun_oss_round_trip(monkeypatch):
 
-  async_runner.run(run())
+  async with _serve_oss(monkeypatch) as (storage, oss), AsyncSession() as session:
+    repository = StorageRepository(session)
+    content = b"\x00original\xff"
+    pointer = await storage.create_content(content, repository)
+    assert await storage.read_content(pointer, repository) == content
+    with pytest.raises(NotImplementedError):
+      await storage.update_content(pointer, b"replacement", repository)
+    with pytest.raises(ValueError):
+      await storage.get_raw_content("../outside")
+    assert await storage.delete_content(pointer, repository)
+    assert await storage.delete_content(pointer, repository)
+    with pytest.raises(LookupError):
+      await storage.get_raw_content(pointer)
+    assert oss.requests == ["PUT", "GET", "DELETE", "DELETE", "GET"]
 
 
-def test_aliyun_oss_rejects_duplicate_creation(monkeypatch, async_runner):
-  async def run():
-    async with _serve_oss(monkeypatch) as (storage, oss):
-      pointer = await storage.write_content(b"original", None)
-      monkeypatch.setattr(aliyun_oss, "uuid4", lambda: UUID(pointer))
-      with pytest.raises(StorageRequestError, match="HTTP 409"):
-        await storage.write_content(b"collision", None)
-      assert await storage.get_raw_content(pointer) == b"original"
-      assert oss.requests == ["PUT", "PUT", "GET"]
+async def test_aliyun_oss_rejects_duplicate_creation(monkeypatch):
 
-  async_runner.run(run())
+  async with _serve_oss(monkeypatch) as (storage, oss):
+    pointer = await storage.write_content(b"original", None)
+    monkeypatch.setattr(aliyun_oss, "uuid4", lambda: UUID(pointer))
+    with pytest.raises(StorageRequestError, match="HTTP 409"):
+      await storage.write_content(b"collision", None)
+    assert await storage.get_raw_content(pointer) == b"original"
+    assert oss.requests == ["PUT", "PUT", "GET"]
 
 
-def test_aliyun_oss_discards_only_unadopted_objects(monkeypatch, async_runner):
-  async def run():
-    async with _serve_oss(monkeypatch) as (storage, oss), AsyncSession() as session:
-      async with storage.prepare_write(b"discard"):
-        assert list(oss.objects.values()) == [b"discard"]
-      assert not oss.objects
+async def test_aliyun_oss_discards_only_unadopted_objects(monkeypatch):
 
-      with pytest.raises(RuntimeError, match="commit response lost"):
-        async with storage.prepare_write(b"") as pointer_for:
-          pointer = await pointer_for(StorageRepository(session))
-          raise RuntimeError("commit response lost")
-      assert await storage.get_raw_content(pointer) == b""
-      assert oss.requests == ["PUT", "DELETE", "PUT", "GET"]
+  async with _serve_oss(monkeypatch) as (storage, oss), AsyncSession() as session:
+    async with storage.prepare_write(b"discard"):
+      assert list(oss.objects.values()) == [b"discard"]
+    assert not oss.objects
 
-  async_runner.run(run())
+    with pytest.raises(RuntimeError, match="commit response lost"):
+      async with storage.prepare_write(b"") as pointer_for:
+        pointer = await pointer_for(StorageRepository(session))
+        raise RuntimeError("commit response lost")
+    assert await storage.get_raw_content(pointer) == b""
+    assert oss.requests == ["PUT", "DELETE", "PUT", "GET"]
 
 
-def test_aliyun_oss_bounds_uploads_and_downloads(monkeypatch, async_runner):
-  async def run():
-    async with _serve_oss(monkeypatch, max_bytes=4) as (storage, oss):
-      with pytest.raises(StorageContentTooLargeError):
-        await storage.write_content(b"12345", None)
-      assert not oss.requests
+async def test_aliyun_oss_bounds_uploads_and_downloads(monkeypatch):
 
-      pointer = await storage.write_content(b"1234", None)
-      assert await storage.get_raw_content(pointer) == b"1234"
-      oss.objects[pointer] = b"12345"
-      with pytest.raises(StorageContentTooLargeError):
-        await storage.get_raw_content(pointer)
-      oss.chunked_get = True
-      with pytest.raises(StorageContentTooLargeError):
-        await storage.get_raw_content(pointer)
+  async with _serve_oss(monkeypatch, max_bytes=4) as (storage, oss):
+    with pytest.raises(StorageContentTooLargeError):
+      await storage.write_content(b"12345", None)
+    assert not oss.requests
 
-  async_runner.run(run())
+    pointer = await storage.write_content(b"1234", None)
+    assert await storage.get_raw_content(pointer) == b"1234"
+    oss.objects[pointer] = b"12345"
+    with pytest.raises(StorageContentTooLargeError):
+      await storage.get_raw_content(pointer)
+    oss.chunked_get = True
+    with pytest.raises(StorageContentTooLargeError):
+      await storage.get_raw_content(pointer)

@@ -4,7 +4,9 @@ import typing
 import sqlalchemy
 import sqlmodel
 
+from inkcre_core.database_contract.jobs import SOURCE_BACKFILL, SOURCE_COLLECT
 from inkcre_core.persistence.repository import Repository
+from inkcre_core.schemas.source import SourceModel
 from inkcre_core.schemas.job import JobModel, JobStatus, JobTypeModel
 from inkcre_core.utils.pagination import keyset_page
 
@@ -65,6 +67,23 @@ class JobRepository(Repository):
         {"name": name},
       )
     )
+
+  async def latest_and_open(self, type_: str) -> list[JobModel]:
+    """Newest attempt and any earlier live requests, newest first."""
+    latest = (
+      sqlalchemy.select(_JOBS.c.id)
+      .where(_JOBS.c.type == type_)
+      .order_by(_JOBS.c.id.desc())
+      .limit(1)
+      .scalar_subquery()
+    )
+    live = _JOBS.c.status.in_((JobStatus.PENDING, JobStatus.RUNNING))
+    statement = (
+      sqlmodel.select(JobModel)
+      .where(_JOBS.c.type == type_, live | (_JOBS.c.id == latest))
+      .order_by(_JOBS.c.id.desc())
+    )
+    return list(await self._session.scalars(statement))
 
   async def create(self, job: JobModel) -> JobModel:
     await self._save_and_refresh(job)
@@ -127,15 +146,20 @@ class JobRepository(Repository):
       )
     )
 
-  async def claim(self, job_id: int) -> JobModel | None:
-    result = await self._session.scalars(
-      sqlalchemy.update(JobModel)
-      .where(
-        sqlmodel.col(JobModel.id) == job_id,
-        sqlmodel.col(JobModel.status) == JobStatus.PENDING,
+  async def claim(
+    self, job_id: int, *, invalid_for: dict[str, typing.Any] | None = None
+  ) -> JobModel | None:
+    claim = sqlalchemy.update(JobModel).where(
+      _JOBS.c.id == job_id, _JOBS.c.status == JobStatus.PENDING
+    )
+    if invalid_for is not None:
+      # A previous Peer must not fail a request accepted by a newer catalog.
+      claim = claim.where(
+        _JOBS.c.type == JobTypeModel.id,
+        sqlmodel.col(JobTypeModel.parameters_schema) == invalid_for,
       )
-      .values(status=JobStatus.RUNNING)
-      .returning(JobModel)
+    result = await self._session.scalars(
+      claim.values(status=JobStatus.RUNNING).returning(JobModel)
     )
     return result.one_or_none()
 
@@ -175,9 +199,23 @@ class JobRepository(Repository):
     )
     return max(0.0, float(seconds)) if seconds is not None else None
 
-  async def pending(self):
-    return tuple(
-      await self._session.scalars(
-        sqlmodel.select(JobModel).where(JobModel.status == JobStatus.PENDING)
-      )
+  async def pending(
+    self, types: Sequence[str], sources: Sequence[str], job_id: int | None = None
+  ):
+    query = sqlmodel.select(JobModel.id, JobModel.type, JobModel.parameters).where(
+      JobModel.status == JobStatus.PENDING, _JOBS.c.type.in_(types)
     )
+    if job_id is not None:
+      query = query.where(JobModel.id == job_id)
+    # New submissions store numeric source IDs. Other shapes still go to the
+    # handler for decoding. Never cast untrusted JSON to an integer in a poll.
+    source = _JOBS.c.parameters["source"]
+    local = sqlmodel.select(sqlalchemy.func.to_jsonb(SourceModel.id)).where(
+      sqlmodel.col(SourceModel.type).in_(sources)
+    )
+    query = query.where(
+      _JOBS.c.type.not_in((SOURCE_COLLECT.id, SOURCE_BACKFILL.id))
+      | sqlalchemy.func.jsonb_typeof(source).is_distinct_from("number")
+      | source.in_(local)
+    )
+    return (await self._session.execute(query)).tuples().all()

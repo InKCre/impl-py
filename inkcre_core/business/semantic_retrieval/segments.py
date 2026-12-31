@@ -1,8 +1,6 @@
 """Maintain segmented profiles from already materialized Resolver projections."""
 
-import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 from itertools import islice
 from hashlib import sha256
 
@@ -13,16 +11,15 @@ from inkcre_core.business.ai.segmentation import Passage, passages
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.semantic_retrieval.segments import Segment, Target, segment_uow
 from inkcre_core.schemas.ai import EmbeddingProfileModel
+from inkcre_core.business.retrieval import ProjectionIssues
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.schemas.semantic_retrieval import (
   EmbeddingMaintenanceOptions,
-  EmbeddingMaintenanceReport,
+  SemanticEntityType,
 )
 from inkcre_core.persistence.semantic_retrieval.uow import semantic_read_uow
 
-logger = logging.getLogger(__name__)
-
-if TYPE_CHECKING:
-  from .main import _ReportBuilder
+logger = DiagnosticLogger(__name__)
 
 
 @dataclass
@@ -80,11 +77,13 @@ def _plan(target: Target, limit: int) -> _Plan:
 async def maintain_segments(
   profile: EmbeddingProfileModel,
   options: EmbeddingMaintenanceOptions,
-  report: "_ReportBuilder",
+  issues: ProjectionIssues[tuple[SemanticEntityType, int]],
   *,
   rebuild: bool,
-) -> EmbeddingMaintenanceReport:
-  profile_id = report.profile
+) -> int:
+  profile_id = profile.id
+  assert profile_id is not None
+  embedded = 0
   if rebuild:
     async with segment_uow() as repo:
       await repo.rebuild(profile_id)
@@ -167,14 +166,13 @@ async def maintain_segments(
       if not await repo.finish(target, plan.cached, plan.reason, plan.retry):
         continue
       if plan.reason is None:
-        report.embedded += 1
+        embedded += 1
       elif plan.reason not in ("partial", "superseded"):
         identity = target.block if target.block is not None else target.relation
         assert identity is not None
-        report.record(
-          "block" if target.block is not None else "relation",
-          identity,
+        issues.record(
+          ("block" if target.block is not None else "relation", identity),
           "failed" if plan.reason == "failed" else "unavailable",
           plan.reason,
         )
-  return report.build()
+  return embedded

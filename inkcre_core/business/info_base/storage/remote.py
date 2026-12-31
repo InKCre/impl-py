@@ -1,46 +1,17 @@
 from abc import abstractmethod
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from typing import ClassVar
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
-import pydantic
-import sqlmodel
 from yarl import URL
 
+from inkcre_core.database_contract.storage import RemoteStorageConfig as RemoteStorageConfig
 from inkcre_core.persistence.info_base.storage import StorageRepository
-from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
+from inkcre_core.utils.base import http_ssl_context
 
 from .external import ExternalWritableStorage, serialize_uuid_pointer
-from .http import (
-  DEFAULT_MAX_RESPONSE_BYTES,
-  StorageContentTooLargeError,
-  read_response_bytes,
-)
-
-
-class RemoteStorageConfig(sqlmodel.SQLModel):
-  model_config = pydantic.ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-  endpoint: str = pydantic.Field(
-    min_length=1, description="HTTP(S) collection URL including any object prefix."
-  )
-  timeout: int = pydantic.Field(default=30, gt=0, strict=True)
-  max_bytes: int = pydantic.Field(default=DEFAULT_MAX_RESPONSE_BYTES, gt=0, strict=True)
-
-  @pydantic.field_validator("endpoint")
-  @classmethod
-  def validate_endpoint(cls, value: str) -> str:
-    if value != value.strip() or any(char in value for char in "?#\\\r\n\t"):
-      raise ValueError(
-        "Storage endpoint must be an HTTP(S) URL without a query or fragment"
-      )
-    url = URL(value)
-    if url.scheme not in ("http", "https") or not url.host or "@" in urlsplit(value).netloc:
-      raise ValueError("Storage endpoint must be an absolute HTTP(S) URL without userinfo")
-    return str(url).rstrip("/")
+from .http import check_storage_size, read_response_bytes
 
 
 class RemoteObjectNotFound(LookupError):
@@ -72,6 +43,7 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
       return await read_response_bytes(response, self._config.max_bytes)
 
   async def write_content(self, content: bytes, storage: StorageRepository | None) -> str:
+    check_storage_size(len(content), self._config.max_bytes)
     pointer = str(uuid4())
     async with self._request(
       "PUT", pointer, content=content, headers={"If-None-Match": "*"}
@@ -82,7 +54,7 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
   async def update_content(
     self, block_content: str, content: bytes, storage: StorageRepository
   ) -> bool:
-    self._check_size(content)
+    check_storage_size(len(content), self._config.max_bytes)
     async with self._request("HEAD", block_content) as response:
       if response.status == 404:
         return False
@@ -112,36 +84,29 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
     self, method: str, url: URL, headers: dict[str, str], content: bytes | None
   ) -> None: ...
 
-  @asynccontextmanager
-  async def _request(
+  def _request(
     self,
     method: str,
     pointer: str,
     *,
     content: bytes | None = None,
     headers: dict[str, str] | None = None,
-  ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
     url = URL(f"{self._config.endpoint}/{self.serialize_pointer(pointer)}", encoded=True)
     headers = {} if headers is None else headers
     if content is not None:
-      self._check_size(content)
       headers["Content-Type"] = "application/octet-stream"
     self._authorize(method, url, headers, content)
 
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
+    return aiohttp.request(
+      method,
+      url,
+      data=content,
+      headers=headers,
+      allow_redirects=False,
       timeout=aiohttp.ClientTimeout(total=self._config.timeout),
-    ) as session:
-      async with session.request(
-        method, url, data=content, headers=headers, allow_redirects=False
-      ) as response:
-        yield response
-
-  def _check_size(self, content: bytes) -> None:
-    if len(content) > self._config.max_bytes:
-      raise StorageContentTooLargeError(
-        f"Storage content exceeded {self._config.max_bytes} bytes"
-      )
+      ssl=http_ssl_context(),
+    )
 
   @staticmethod
   def _require_success(method: str, status: int) -> None:

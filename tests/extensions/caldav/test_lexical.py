@@ -48,7 +48,7 @@ CALENDAR_TEXT = "\r\n".join(
 
 
 @pytest.mark.parametrize("kind", [LEGACY_CALENDAR, CALENDAR])
-def test_calendar_index_uses_local_values_only(kind, async_runner, monkeypatch):
+async def test_calendar_index_uses_local_values_only(kind, monkeypatch):
   legacy = kind == LEGACY_CALENDAR
   local = (
     ResourceContent(href="fixture.ics", text=CALENDAR_TEXT)
@@ -63,7 +63,7 @@ def test_calendar_index_uses_local_values_only(kind, async_runner, monkeypatch):
   graph = AsyncMock(return_value=solved)
   monkeypatch.setattr(resolver, "solve_resource", graph)
 
-  projection = async_runner.run(LexicalRetrievalManager._project(block))
+  projection = await LexicalRetrievalManager._project(block)
   graph.assert_not_awaited()
   assert projection.label == "VTODO <InKCre, review>"
   assert projection.text == (
@@ -73,6 +73,4 @@ def test_calendar_index_uses_local_values_only(kind, async_runner, monkeypatch):
     "task@example.org\n20261228T020000Z\nexception"
   )
 
-  assert async_runner.run(block.get_context_as_text()) == (
-    CALENDAR_TEXT if legacy else solved.text
-  )
+  assert await block.get_context_as_text() == (CALENDAR_TEXT if legacy else solved.text)

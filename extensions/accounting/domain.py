@@ -15,7 +15,8 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-ID = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
+PathID = Annotated[int, Field(gt=0, le=2147483647)]
+ID = Annotated[PathID, Field(strict=True)]
 Name = Annotated[
   str,
   StringConstraints(
@@ -62,6 +63,40 @@ PERIOD = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])")
 
 class Input(BaseModel):
   model_config = ConfigDict(extra="forbid")
+
+
+class BookKey(Input):
+  book: ID
+
+
+class DateWindow(BookKey):
+  start: date | None = None
+  end: date | None = None
+
+  def window(self) -> tuple[str | None, str | None]:
+    if self.start and self.end and self.end < self.start:
+      fail("end", "end date must not precede the start date")
+    return (
+      self.start.isoformat() if self.start else None,
+      self.end.isoformat() if self.end else None,
+    )
+
+
+PageOffset = Annotated[int, Field(ge=0)]
+PageLimit = Annotated[int, Field(ge=1, le=1000)]
+
+
+class Page(Input):
+  offset: PageOffset = 0
+  limit: PageLimit = 100
+
+
+class VoucherQuery(DateWindow, Page):
+  state: VoucherState | None = None
+
+
+class LedgerQuery(DateWindow, Page):
+  account: ID | None = None
 
 
 class Commodity(Input):
@@ -315,6 +350,19 @@ def issue(field: str, message: str, *, line: int | None = None, **details) -> di
   if line is not None:
     details["line"] = line
   return {"field": field, "message": message, **details}
+
+
+class Issues(list[dict[str, object]]):
+  """Collect all the reasons a posting or import cannot proceed, in reporting order."""
+
+  def add(
+    self, field: str, message: str, *, line: int | None = None, **details: object
+  ) -> None:
+    self.append(issue(field, message, line=line, **details))
+
+  def require_valid(self) -> None:
+    if self:
+      raise Problem(422, *self)
 
 
 def fail(field: str, message: str, status: int = 422, **details) -> Never:

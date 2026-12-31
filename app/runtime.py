@@ -1,11 +1,6 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
-from collections.abc import Callable
-
-
-# Private provisioner protocol. Older provisioners return 0 after any success.
-ENVIRONMENT_UNCHANGED = 20
 
 
 class RuntimePhase(StrEnum):
@@ -26,7 +21,7 @@ class RuntimeStatus:
   reason: str = "runtime_bootstrap_pending"
   step: str | None = None
   extensions_completed: int = 0
-  provisioning_progress_path: Path | None = None
+  provisioning_completed: int = 0
 
   @property
   def ready(self) -> bool:
@@ -37,22 +32,19 @@ class RuntimeStatus:
     self.reason = reason
     self.step = step
 
+  def complete_provision(self) -> None:
+    self.provisioning_completed += 1
+
   def complete_extension(self) -> None:
     self.extensions_completed += 1
 
   def as_dict(self) -> dict[str, str | int | None]:
-    provisioning_completed = 0
-    if self.provisioning_progress_path is not None:
-      try:
-        provisioning_completed = int(self.provisioning_progress_path.read_text())
-      except (OSError, ValueError):
-        pass
     return {
       "phase": self.phase,
       "reason": self.reason,
       "step": self.step,
       "extensions_completed": self.extensions_completed,
-      "provisioning_completed": provisioning_completed,
+      "provisioning_completed": self.provisioning_completed,
     }
 
 

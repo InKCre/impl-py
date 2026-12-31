@@ -14,10 +14,9 @@ def _credential_free_url(value: pydantic.AnyHttpUrl | None):
   return value
 
 
-class TelemetryEndpoints(pydantic.BaseModel):
+class TelemetryEndpoints(pydantic.BaseModel, extra="forbid"):
   """Complete OTLP/HTTP destinations; authentication stays in local runtime config."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
   traces: pydantic.AnyHttpUrl | None = None
   logs: pydantic.AnyHttpUrl | None = None
   metrics: pydantic.AnyHttpUrl | None = None
@@ -25,10 +24,9 @@ class TelemetryEndpoints(pydantic.BaseModel):
   _urls = pydantic.field_validator("traces", "logs", "metrics")(_credential_free_url)
 
 
-class ObservabilityConfig(pydantic.BaseModel):
+class ObservabilityConfig(pydantic.BaseModel, extra="forbid"):
   """Stable deployment identity and optional metadata-only diagnostic destinations."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
   deployment_id: uuid.UUID
   otlp_http_endpoints: TelemetryEndpoints | None = None
   diagnostics_url: pydantic.AnyHttpUrl | None = None
@@ -40,8 +38,7 @@ BACKEND_CONFIG_KEY = "inkcre.observability.backend"
 BACKEND_CONFIG_SCHEMA = "inkcre.observability.backend.v1"
 
 
-class ObservabilityBackendConfig(pydantic.BaseModel):
+class ObservabilityBackendConfig(pydantic.BaseModel, extra="forbid"):
   """Non-secret deployment selection; external credentials remain Peer-local."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
   backend: typing.Literal["postgresql", "loki"] = "postgresql"

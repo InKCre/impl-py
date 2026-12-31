@@ -1,6 +1,3 @@
-import asyncio
-import json
-import logging
 import os
 from pathlib import Path
 import socket
@@ -28,81 +25,23 @@ def _web() -> int:
   return 0
 
 
-def _provision_extensions(failure_report: Path) -> int:
-  from app.business.extension.main import EXTENSION_HOST
-  from app.core import CORE
-  from app.runtime import ENVIRONMENT_UNCHANGED
-  from inkcre_core.libs.obsrv.main import get_logger
-
-  logging.basicConfig()
-  get_logger().setLevel(logging.INFO)
-
-  progress = 0
-  progress_path = failure_report.with_suffix(".progress")
-  checkpoint = progress_path.with_suffix(".tmp")
-
-  def record_progress() -> None:
-    nonlocal progress
-    progress += 1
-    checkpoint.write_text(str(progress), encoding="utf-8")
-    checkpoint.replace(progress_path)
-
-  async def provision() -> bool:
-    with CORE.bind():
-      try:
-        return await EXTENSION_HOST.provision_enabled_distributions(
-          on_progress=record_progress
-        )
-      finally:
-        await CORE.aclose()
-
-  changed = asyncio.run(provision())
-  failure_report.write_text(
-    json.dumps(EXTENSION_HOST.startup_install_failures), encoding="utf-8"
-  )
-  return 0 if changed else ENVIRONMENT_UNCHANGED
-
-
 def _database(args: list[str]) -> int:
   from scripts.database import main as database_main
 
   return database_main(args)
 
 
-def _ready() -> int:
-  from app.database_contract.readiness import check_database_contract
-
-  result = check_database_contract()
-  print(result.reason)
-  return 0 if result.ready else 1
-
-
-COMMANDS = {
-  "web": _web,
-  "ready": _ready,
-}
-
-
-def _resolve_command(args: list[str]) -> str | None:
-  if len(args) >= 2 and args[0] == "db":
-    return "db"
-  if len(args) == 1 and args[0] in COMMANDS:
-    return args[0]
-  return None
-
-
 def main(argv: list[str] | None = None) -> int:
-  args = argv if argv is not None else sys.argv[1:]
-  if len(args) == 2 and args[0] == "_provision_extensions":
-    return _provision_extensions(Path(args[1]))
-  command = _resolve_command(args)
-  if command is None:
-    available = ", ".join([*sorted(COMMANDS), "db <command>"])
-    print(f"usage: container.py <{available}>", file=sys.stderr)
-    return 2
-  if command == "db":
-    return _database(args[1:])
-  return COMMANDS[command]()
+  match argv if argv is not None else sys.argv[1:]:
+    case ["web"]:
+      return _web()
+    case ["ready"]:
+      return _database(["ready"])
+    case ["db", command, *args]:
+      return _database([command, *args])
+    case _:
+      print("usage: container.py <ready, web, db <command>>", file=sys.stderr)
+      return 2
 
 
 if __name__ == "__main__":

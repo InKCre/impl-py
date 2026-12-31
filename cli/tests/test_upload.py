@@ -4,12 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
-from click.testing import CliRunner
-
-from inkcre_cli.command import Invocation
-from inkcre_cli.connection import Connection
-from inkcre_cli.http import CoreRESTClient
-from inkcre_cli.main import cli
+from cli_harness import invoke
 
 
 class UploadTests(unittest.TestCase):
@@ -23,27 +18,13 @@ class UploadTests(unittest.TestCase):
             seen.append((filename, request.read()))
             return httpx.Response(200, json={"id": len(seen), "filename": filename})
 
-        invocation = Invocation()
-        client = CoreRESTClient(
-            Connection(base_url="http://core.test", jwt_secret="test-only-secret-at-least-32-bytes")
-        )
-        client.client.close()
-        client.client = httpx.Client(transport=httpx.MockTransport(handle))
-        invocation._client = client
-        try:
-            with TemporaryDirectory() as temp:
-                directory = Path(temp)
-                first = directory / "示例.csv"
-                last = directory / "after.csv"
-                first.write_bytes(b"sample")
-                last.write_bytes(b"after")
-                result = CliRunner().invoke(
-                    cli,
-                    ["--json", "upload", str(first), str(directory / "missing"), str(last)],
-                    obj=invocation,
-                )
-        finally:
-            invocation.close()
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            first = directory / "示例.csv"
+            last = directory / "after.csv"
+            first.write_bytes(b"sample")
+            last.write_bytes(b"after")
+            result = invoke(["upload", str(first), str(directory / "missing"), str(last)], handle)
 
         self.assertNotEqual(result.exit_code, 0)
         rows = json.loads(result.output)

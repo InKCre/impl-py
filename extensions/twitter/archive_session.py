@@ -26,11 +26,24 @@ from .archive_schema import SessionResponse
 SESSION_USE_CLAIM = "session_use"
 SESSION_USE_TWITTER_ARCHIVE = "twitter_archive"
 SESSION_COOKIE_NAME = "inkcre_twitter_archive"
-SESSION_COOKIE_PATH_SUFFIX = "/twitter/x-monkey/"
+ARCHIVE_PREFIX = "/x-monkey"
+SESSION_COOKIE_PATH_SUFFIX = f"/twitter{ARCHIVE_PREFIX}/"
 SESSION_RENEWAL_REMAINING_FRACTION = 0.5
 CONNECT_PEER_TOKEN_LIFETIME_SECONDS = 60
 
 router = fastapi.APIRouter()
+PROTOCOL_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def archive_url(public_base: str) -> str:
+  return public_base + SESSION_COOKIE_PATH_SUFFIX.rstrip("/")
+
+
+def accepts_json(request: Request) -> bool:
+  return (
+    request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    == "application/json"
+  )
 
 
 async def x_monkey_base_url() -> str | None:
@@ -39,7 +52,7 @@ async def x_monkey_base_url() -> str | None:
     base_url = (await PeerManager.get_current_config_async()).http_public_base_url
   except (RuntimeError, ValueError):
     return None
-  return f"{base_url.rstrip('/')}/twitter/x-monkey" if base_url else None
+  return archive_url(base_url) if base_url else None
 
 
 def _session_cookie_path(base_url: str) -> str:
@@ -57,7 +70,7 @@ def _decode_peer_token(token: str) -> dict | None:
     return None
 
 
-def _decode_session_cookie(request: Request) -> dict | None:
+def session_claims(request: Request) -> dict | None:
   token = request.cookies.get(SESSION_COOKIE_NAME)
   if not token:
     return None
@@ -86,13 +99,8 @@ def _issue_session_token() -> tuple[str, int]:
   return token, expires_at
 
 
-def _set_session_cookie(
-  response: Response,
-  *,
-  token: str,
-  expires_at: int,
-  base_url: str,
-) -> None:
+def start_session(response: Response, base_url: str) -> int:
+  token, expires_at = _issue_session_token()
   response.set_cookie(
     SESSION_COOKIE_NAME,
     token,
@@ -102,6 +110,7 @@ def _set_session_cookie(
     httponly=True,
     samesite="none",
   )
+  return expires_at
 
 
 def _clear_session_cookie(response: Response, base_url: str | None) -> None:
@@ -115,19 +124,32 @@ def _clear_session_cookie(response: Response, base_url: str | None) -> None:
   )
 
 
-def renew_session_if_needed(
-  response: Response,
-  claims: dict,
-  *,
-  base_url: str,
-) -> int:
-  """Renew an eligible session JWT at half of its configured lifetime."""
-  expires_at = int(claims["exp"])
+def renewal_due(claims: dict) -> bool:
   lifetime = settings.twitter_x_monkey_jwt_lifetime_seconds
-  if expires_at - int(time.time()) <= lifetime * SESSION_RENEWAL_REMAINING_FRACTION:
-    token, expires_at = _issue_session_token()
-    _set_session_cookie(response, token=token, expires_at=expires_at, base_url=base_url)
-  return expires_at
+  return (
+    int(claims["exp"]) - int(time.time()) <= lifetime * SESSION_RENEWAL_REMAINING_FRACTION
+  )
+
+
+def renew_session_if_needed(response: Response, claims: dict, *, base_url: str) -> int:
+  """Renew an eligible session JWT at half of its configured lifetime."""
+  if renewal_due(claims):
+    return start_session(response, base_url)
+  return int(claims["exp"])
+
+
+def _session_response(
+  response: Response, base_url: str | None, expires_at: int | None = None
+) -> SessionResponse:
+  response.headers.update(PROTOCOL_HEADERS)
+  connected = expires_at is not None
+  return SessionResponse(
+    authenticated=connected,
+    registered=connected,
+    username=settings.peer_name if connected else None,
+    expires_at=_format_expiry(expires_at) if expires_at is not None else None,
+    account_url=f"{base_url}/account" if base_url else None,
+  )
 
 
 def _html_page(
@@ -181,27 +203,30 @@ def _request_origin(request: Request) -> str | None:
   return f"{parts.scheme}://{parts.netloc}"
 
 
-async def _core_origin() -> str | None:
-  try:
-    base_url = (await PeerManager.get_current_config_async()).http_public_base_url
-  except (RuntimeError, ValueError):
-    return None
+def _core_origin(base_url: str | None) -> str | None:
   if not base_url:
     return None
   parts = urlsplit(base_url)
   return f"{parts.scheme}://{parts.netloc}"
 
 
-async def validate_archive_request_source(request: Request) -> bool:
-  """Apply the protocol's source policy; Origin is a filter, never a credential."""
+async def archive_source(request: Request) -> tuple[bool, str | None]:
+  """Return the source decision and the public URL if needed to verify it."""
   origin = _request_origin(request)
   if origin is None:
-    return "origin" not in request.headers
-  if origin in {"https://x.com"} or origin.startswith(
+    return "origin" not in request.headers, None
+  if origin == "https://x.com" or origin.startswith(
     ("chrome-extension://", "moz-extension://")
   ):
-    return True
-  return origin == await _core_origin()
+    return True, None
+  base_url = await x_monkey_base_url()
+  return origin == _core_origin(base_url), base_url
+
+
+async def validate_archive_request_source(request: Request) -> bool:
+  """Apply the protocol's source policy; Origin is a filter, never a credential."""
+  allowed, _ = await archive_source(request)
+  return allowed
 
 
 def _is_top_level_navigation(request: Request) -> bool:
@@ -217,34 +242,22 @@ async def connect_session(
   response: Response,
   claims: dict = Depends(require_peer_jwt),
 ):
-  if _request_origin(request) != await _core_origin():
+  base_url = await x_monkey_base_url()
+  if _request_origin(request) != _core_origin(base_url):
     return JSONResponse({"error": "same-origin request required"}, status_code=403)
   if SESSION_USE_CLAIM in claims:
     return JSONResponse({"error": "ordinary Peer credential required"}, status_code=401)
-  content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-  if content_type != "application/json":
+  if not accepts_json(request):
     return JSONResponse({"error": "application/json required"}, status_code=415)
-
-  base_url = await x_monkey_base_url()
   if base_url is None:
     return JSONResponse({"error": "public Core URL is not configured"}, status_code=503)
 
-  token, expires_at = _issue_session_token()
-  _set_session_cookie(response, token=token, expires_at=expires_at, base_url=base_url)
-  response.headers["Cache-Control"] = "no-store"
-  response.headers["X-Content-Type-Options"] = "nosniff"
-  return SessionResponse(
-    authenticated=True,
-    registered=True,
-    username=settings.peer_name,
-    expires_at=_format_expiry(expires_at),
-    account_url=f"{base_url}/account",
-  )
+  return _session_response(response, base_url, start_session(response, base_url))
 
 
 @router.get("/account", response_class=HTMLResponse)
 async def account_page(request: Request):
-  claims = _decode_session_cookie(request)
+  claims = session_claims(request)
   base_url = await x_monkey_base_url()
   nonce = secrets.token_urlsafe(18)
   connected_state = (
@@ -375,12 +388,11 @@ async def account_page(request: Request):
 
 @router.post("/disconnect")
 async def disconnect_session(request: Request):
-  if _request_origin(request) != await _core_origin() or not _is_top_level_navigation(
+  base_url = await x_monkey_base_url()
+  if _request_origin(request) != _core_origin(base_url) or not _is_top_level_navigation(
     request
   ):
     return _html_page("<p>断开请求来源无效。</p>", status_code=403)
-
-  base_url = await x_monkey_base_url()
   if base_url is None:
     return _html_page("<p>Core 尚未配置公共 HTTPS 地址。</p>", status_code=503)
   response = RedirectResponse(f"{base_url}/account", status_code=303)
@@ -390,45 +402,21 @@ async def disconnect_session(request: Request):
 
 @router.get("/api/v1/session")
 async def get_session(request: Request, response: Response):
-  from .archive_schema import SessionResponse
-
-  base_url = await x_monkey_base_url()
-  response.headers["Cache-Control"] = "no-store"
-  response.headers["X-Content-Type-Options"] = "nosniff"
-  account_url = f"{base_url}/account" if base_url else None
-  fetch_mode = request.headers.get("sec-fetch-mode")
-  if fetch_mode == "no-cors" or not await validate_archive_request_source(request):
-    return fastapi.responses.JSONResponse(
-      {"error": "request source is not allowed"},
-      status_code=403,
-      headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+  allowed, base_url = await archive_source(request)
+  if request.headers.get("sec-fetch-mode") == "no-cors" or not allowed:
+    return JSONResponse(
+      {"error": "request source is not allowed"}, status_code=403, headers=PROTOCOL_HEADERS
     )
-  claims = _decode_session_cookie(request)
-  if claims is None:
-    if request.cookies.get(SESSION_COOKIE_NAME):
-      _clear_session_cookie(response, base_url)
-    return SessionResponse(
-      authenticated=False,
-      registered=False,
-      username=None,
-      account_url=account_url,
-    )
-
-  if base_url is None:
-    return SessionResponse(
-      authenticated=False,
-      registered=False,
-      username=None,
-      account_url=None,
-    )
-  expires_at = renew_session_if_needed(response, claims, base_url=base_url)
-  return SessionResponse(
-    authenticated=True,
-    registered=True,
-    username=settings.peer_name,
-    expires_at=_format_expiry(expires_at),
-    account_url=account_url,
+  base_url = base_url or await x_monkey_base_url()
+  claims = session_claims(request)
+  if claims is None and request.cookies.get(SESSION_COOKIE_NAME):
+    _clear_session_cookie(response, base_url)
+  expires_at = (
+    renew_session_if_needed(response, claims, base_url=base_url)
+    if claims and base_url
+    else None
   )
+  return _session_response(response, base_url, expires_at)
 
 
 __all__ = [
