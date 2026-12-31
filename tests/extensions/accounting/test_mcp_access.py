@@ -223,6 +223,8 @@ def test_scoped_draft_changes_preserve_incoming_references(async_runner, monkeyp
     async with graph_uow() as uow:
       graph = Graph(uow)
       book, _, referenced_tx, body = await seed(graph, "个人")
+      party = body["lines"][0].pop("dimensions")["party"]
+      await journal.draft(graph, book, Voucher.model_validate(body), referenced_tx)
       other, _, _, foreign = await seed(graph, "公司专属资料")
       line_owner = await journal.draft(graph, book, Voucher.model_validate(body))
       free = await journal.draft(graph, book, Voucher.model_validate(body))
@@ -243,20 +245,47 @@ def test_scoped_draft_changes_preserve_incoming_references(async_runner, monkeyp
         updated = await mcp.action(f"accounting_edit_draft({edit!r})")
         assert updated["memo"] == replacement["memo"]
         assert updated["lines"] == before_edit["lines"]
-        changed = {
+        changed_other = {
           **replacement,
-          "lines": [{**line, "value": "22"} for line in replacement["lines"]],
+          "lines": [
+            replacement["lines"][0],
+            {**replacement["lines"][1], "memo": "补充行摘要"},
+          ],
         }
-        for script in (
-          f"accounting_edit_draft({{**{key!r}, 'voucher': {changed!r}}})",
-          f"accounting_delete_draft({key!r})",
-        ):
+        result = await mcp.action(
+          f"accounting_edit_draft({{**{key!r}, 'voucher': {changed_other!r}}})"
+        )
+        assert result["id"] == tx
+        assert result["lines"][0] == before_edit["lines"][0]
+        assert result["lines"][1]["id"] != before_edit["lines"][1]["id"]
+        assert result["lines"][1]["memo"] == "补充行摘要"
+        changed = {
+          **changed_other,
+          "lines": [
+            {
+              **changed_other["lines"][0],
+              "memo": "已归户",
+              "dimensions": {"party": party},
+            },
+            changed_other["lines"][1],
+          ],
+        }
+        script = f"accounting_edit_draft({{**{key!r}, 'voucher': {changed!r}}})"
+        if tx == referenced_tx:
+          enriched = await mcp.action(script)
+          assert enriched["id"] == tx
+          assert enriched["lines"][0]["dimensions"] == {"party": party}
+          assert enriched["lines"][0]["memo"] == "已归户"
+          assert enriched["lines"][1] == result["lines"][1]
+        else:
           failure = await mcp.action(script, error=True)
-          assert "referenced" in failure["message"]
+          assert "referenced_targets" in failure["message"]
+          assert str(result["lines"][0]["id"]) in failure["message"]
           assert "公司专属资料" not in failure["message"]
-        assert (await mcp.query(f"accounting_voucher({key!r})"))["memo"] == replacement[
-          "memo"
-        ]
+          assert await mcp.query(f"accounting_voucher({key!r})") == result
+        failure = await mcp.action(f"accounting_delete_draft({key!r})", error=True)
+        assert "referenced" in failure["message"]
+        assert "公司专属资料" not in failure["message"]
 
       # Scoped patching and review have the same book boundary and preserve IDs.
       scoped_key = {"book": book, "tx": referenced_tx}

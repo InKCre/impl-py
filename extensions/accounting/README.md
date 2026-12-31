@@ -14,7 +14,7 @@
 
 ## 通过 MCP 使用
 
-个人和公司共用信息库时，按[指定账簿授权](../../docs/40-deployment/mcp-sink.md#只授权指定账簿)创建 `core.mcp-extension.v1` Sink。在 `blocks` 中填写账簿块 ID。用 `accounting_books()` 确认范围，`accounting_accounts` 查看科目，`accounting_vouchers` 和 `accounting_voucher` 查看凭证、分录与凭据引用。受限入口无法打开任意块、创建账簿或导入文件。制单、记账和冲销时，凭据与维度须归属同一账簿，`party` 必须指向本账簿的往来单位。已有的外部引用仍会显示 ID。草稿或其分录被其他块引用时，受限入口会拒绝编辑和删除，避免丢失凭据或维度关系。涉及这些引用的操作可由受信的 Peer 处理。
+个人和公司共用信息库时，按[指定账簿授权](../../docs/40-deployment/mcp-sink.md#只授权指定账簿)创建 `core.mcp-extension.v1` Sink。在 `blocks` 中填写账簿块 ID。用 `accounting_books()` 确认范围，`accounting_accounts` 查看科目，`accounting_vouchers` 和 `accounting_voucher` 查看凭证、分录与凭据引用。受限入口无法打开任意块、创建账簿或导入文件。制单、记账和冲销时，凭据与维度须归属同一账簿，`party` 必须指向本账簿的往来单位。已有的外部引用仍会显示 ID。其他块引用整张凭证时仍可补充分录。若要删除的凭证或替换的分录有外部引用，操作会被拒绝，错误中的 `referenced_targets` 指明被引用的本账簿块 ID。
 
 对于可访问整个信息库的客户端，在 `core.mcp.v1` Sink 的 `extensions` 中授权 `inkcre/accounting`，再用 `query_extensions` 运行 `help("accounting")`。可以查询账簿、科目、往来单位、凭证、余额、明细账、报表、期间和待核销分录，也可以取得 XLSX 或 CSV 下载链接。新建往来单位、草稿、记账、冲销及核销操作需要 Sink 写权限。函数返回的 ID 都是块 ID。按摘要或来源编号查找凭证、查看分录和原始资料，可以直接用 `query`、`read_blocks` 和 `expand_entities`。新凭证要等索引更新后才能搜到。先查科目再建草稿，向用户展示借贷分录后再记账。发现已记账凭证有误时使用冲销。
 
@@ -34,6 +34,8 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 小企业模板中的其他应收款和其他应付款默认启用 `open_items`。可以先保存欠缺对象的草稿，待确认真实往来方后补上 `dimensions.party` 才能过账。旧账簿保留原配置。若科目与模板往来科目同码同名同类别或分录已标明往来方，但科目未启用核销，校验会提示。启用前先区分暂估与已确认的往来，避免为通过校验而虚构个人债权。未发生过账的科目可以通过 `PATCH /accounting/books/{book}/accounts/{account}` 修改 `open_items`。
 
+按往来方核对余额可调用 `accounting_party_balances({"book": book, "account": account, "end": "2026-12-31", "include_drafts": True})`，REST 对应 `GET /books/{book}/ledgers/party-balances`。可用 `party` 指定往来方，省略科目和往来方时返回账簿所有往来科目的分组余额。金额采用本位币借方减贷方，`posted_balance` 为已记账余额，`draft_difference` 为纳入试算的草稿差额，`scope` 显示期末和凭证覆盖范围。未归户余额的 `party_id` 为空，`open_items` 表示科目的核销配置。启用核销的科目可以通过 `accounting_open_items` 查询待核销分录。草稿校验中的同科目核销提示合并显示，`lines` 为涉及的分录行号，`missing_party_lines` 为未归户行号。
+
 ### 月结和报表定稿
 
 通过 `query_extensions` 核对期间、凭证和报表。生成结转草稿、记账、月结和定稿都需要 Sink 写权限，通过 `run_extension_action` 执行。每次写入的 `summary` 应说明账簿、期间和具体操作。
@@ -46,7 +48,15 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 `scope.opening` 和 `scope.period` 分别统计期初之前和期间以内的已过账、普通草稿、暂缓和明确排除凭证。比较列有单独的 `comparison_scope`，例如季报利润表的本年累计金额。若 `opening_status` 为 `no_prior_posted_activity`，说明账中缺少期初之前的过账记录，需要核对实际期初，系统无法据此确认真实期初为零。普通草稿和暂缓未处理时不能签发。明确排除的凭证不会参与计算。完全缺少已过账记录的范围也不能签发，有往期已过账记录的无活动期间可以签发。
 
-年结复核可在 `accounting_report` 或 `accounting_balances` 传 `include_drafts=True`，将基币金额和数量完整的普通草稿纳入试算。`scope.included_draft_ids` 和 `scope.excluded_drafts` 列出纳入及排除的草稿，`draft_difference` 表示相对已过账金额的变化。试算无写入操作，不能签发。REST 的 `reports/{definition}` 和 `ledgers/trial-balance` 也支持 `include_drafts=true`，试算报表使用 JSON 以保留范围说明和差异。
+年结复核可在 `accounting_report` 或 `accounting_balances` 传 `include_drafts=True`，将基币金额和数量完整的普通草稿纳入试算。`scope.included_draft_ids` 和 `scope.excluded_drafts` 列出纳入及排除的草稿，`draft_difference` 表示相对已过账金额的变化。试算无写入操作，不能签发。REST 的 `reports/{definition}` 和 `ledgers/trial-balance` 也支持 `include_drafts=true`。`accounting_export` 和报表 REST 入口可以导出试算，文件名带 `-trial`，金额及比较列的草稿差额、来源口径和核对状态一并列出。XLSX 的“检查”和“口径”工作表提供完整核对信息，MCP 下载结果及 REST 导出响应也提供勾稽状态。
+
+小企业模板的三个主表按财政部附录第 74–75、78、82 页的 25 项勾稽关系逐列核对。例如利润表第 22 行营业外收入应大于等于第 23 行政府补助。`checks` 中的 `line`、`operator`、`terms` 标明涉及的行次及公式，`left_value` 和 `right_value` 为公式两侧金额，包含关系的 `difference` 是不足额（合格为零）。不满足的勾稽关系会阻止签发，预览和导出仍可用于定位及复核。`rows` 中的 `role` 区分正式报表项目（`statement`，包含“其中”明细）、计算中间项（`calculation`）、诊断项目（`diagnostic`）及试算平衡表的科目（`account`），小企业正式行另有 `line_number` 对应附录行次。 [小企业会计准则附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
+
+首年迁移复核时，`scope.first_posted_date` 给出首笔已过账凭证的日期。`scope.fiscal_opening_basis` 为 `recorded_movements_only` 时，本会计年度的报表余额仅由账内变动累计，须自行核实是否缺失年初余额；`recorded_history` 表示年初前有账内活动，仍须核对历史资料完整性。`comparison_basis=missing_recorded_activity` 表示比较期间无已纳入计算的账内活动，JSON 中保留原数值字段，表格比较列留空。
+
+可从已经核对的原始科目余额表或上年报表录入临时试算基数。调用 `accounting_report` 时传入 `opening_trial={"date":"2026-01-01","evidence":[来源Block ID],"balances":[{"account_id":科目ID,"balance":"100.00"},{"account_id":科目ID,"balance":"-100.00"}]}`。填写本会计年度第一天的全部已有余额（借方正数、贷方负数），外币同时填写有符号的 `quantity`，往来科目须按 `party_id` 细分。年初基数适用于该年度的全年、各季度和各月份，年初前已存在凭证或同一来源已绑定凭证时会拒绝试算。`accounting_balances` 也接受 `opening_trial`，须指定 `start`，且基数日期不得晚于 `start`。年度利润表、现金流量表以及资产负债表的年初比较列可另传 `prior_year={"period":"2025","definition_version":1,"evidence":[来源Block ID],"rows":{正式行编号:金额字符串}}`，所有正式行须完整（包含确认为零的行），并通过报表勾稽验证；比较期已有凭证时拒绝重复补入。资产负债表同时传入科目级期初和归档行时，二者数值须一致。单独传入归档行仅填充比较列，不改变本年余额。试算不写账、不产生可签发财务报表。`scope.opening_trial`、`prior_year` 保留输入来源和数据，`opening_trial_difference` 表示相对未补入基数的报表行变化。
+
+小企业利润表行 19 利息费用由财务费用分录的 `financial_expense` 补充分类生成。录入草稿时填写 `interest`（利息净额的借贷分录）或 `other`（手续费等其他费用），已有凭证可在核实原始单据后调用 `accounting_classify_financial_expense({"book":book,"tx":凭证ID,"posting":分录ID,"body":{"financial_expense":"interest","reason":"核对来源"}})`。该操作记录分类历史并同步红字冲销对应分录。原模板定义无需变更；用户已配置行 19 的映射规则时仍按其规则生成。`financial_expense_classification` 检查会列出财务费用下尚未分类的分录，供复核。
 
 ## 账单导入与银行对账
 

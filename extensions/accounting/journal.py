@@ -3,10 +3,11 @@ from fractions import Fraction
 
 from inkcre_core.schemas.info_base.relation import RelationModel
 
-from .catalog import BookContext, list_accounts, load_book, template_open_items
+from .catalog import BookContext, is_counterparty_account, list_accounts, load_book
 from .domain import (
   Action,
   CashClassification,
+  FinancialExpenseClassification,
   DraftPatch,
   DraftReview,
   INACTIVE_DRAFT_STATES,
@@ -243,6 +244,13 @@ def prepare_voucher(
       issues.append(
         issue("account_id", "account does not exist in this book", line=position)
       )
+    elif (
+      entry.get("financial_expense") is not None
+      and accounts[entry["account_id"]]["category"] != "expense"
+    ):
+      issues.append(
+        issue("financial_expense", "requires an expense account", line=position)
+      )
     for role, target in entry["dimensions"].items():
       if target in missing:
         issues.append(
@@ -399,17 +407,29 @@ async def require_draft(graph: Graph, book: int, tx: int):
   return draft_node(await graph.nodes((tx,)), book, tx).block
 
 
-async def remove_draft_postings(graph: Graph, tx: int, lines: list[RelationModel]) -> None:
-  # Replacing postings or deleting the draft cascades to incoming edges.
-  # Lock the targets first so concurrent FK writers cannot slip in between
-  # this check and deletion. Only our own posting edges may refer to them.
-  targets = [tx, *(line.to_ for line in lines)]
+async def remove_draft_postings(
+  graph: Graph, lines: list[RelationModel], *, delete_transaction: int | None = None
+) -> None:
+  # FK cascades affect incoming edges on the blocks actually being deleted.
+  # Lock those blocks before checking references so concurrent writers cannot
+  # add a dependent edge between the check and deletion.
+  targets = [line.to_ for line in lines]
+  if delete_transaction is not None:
+    targets.append(delete_transaction)
   await graph.uow.blocks.get_many(targets, lock=True)
   incoming = await graph.uow.relations.read_incident_edges(
     targets, direction="in", contents=None, disabled_contents=(), limit=len(lines) + 1
   )
-  if {link for _, link, *_ in incoming} != {row_id(line) for line in lines}:
-    fail("transaction", "cannot replace or delete a referenced draft", 409)
+  owned = {row_id(line) for line in lines}
+  if {link for _, link, *_ in incoming} != owned:
+    # Report the affected local targets only. The source of the reference
+    # may be outside the caller's book grant.
+    fail(
+      "transaction",
+      "cannot replace or delete a referenced draft",
+      409,
+      referenced_targets=sorted({node for node, link, *_ in incoming if link not in owned}),
+    )
   for line in lines:
     await graph.uow.blocks.delete(line.to_)
 
@@ -428,7 +448,6 @@ async def replace_draft_postings(graph: Graph, node: Node, doc: Data) -> None:
   if removed:
     await remove_draft_postings(
       graph,
-      tx,
       [
         link
         for link in node.links
@@ -466,7 +485,7 @@ async def replace_voucher_links(graph: Graph, node: Node, doc: Data) -> None:
 
 async def remove_draft_parts(graph: Graph, tx: int) -> None:
   lines = await graph.outgoing((tx,), "posting")
-  await remove_draft_postings(graph, tx, lines)
+  await remove_draft_postings(graph, lines, delete_transaction=tx)
   links = [
     *await graph.outgoing((tx,), "currency"),
     *await graph.outgoing((tx,), "evidence"),
@@ -546,30 +565,39 @@ async def load_drafts(
 
 
 def settlement_warnings(doc: Data, accounts: dict[int, Data]) -> list[Data]:
+  relevant = {
+    line["account_id"]
+    for line in doc["lines"]
+    if (account := accounts.get(line["account_id"]))
+    and not account["open_items"]
+    and is_counterparty_account(account, has_party=bool(line["dimensions"].get("party")))
+  }
   warnings = []
-  for position, line in enumerate(doc["lines"], 1):
-    account = accounts.get(line["account_id"])
-    if (
-      not account
-      or account["open_items"]
-      or account["category"] not in {"asset", "liability"}
-      or account["cash"]
-    ):
-      continue
-    has_party = bool(line["dimensions"].get("party"))
-    if (
-      has_party
-      or (account["code"], account["name"], account["category"]) in template_open_items()
-    ):
-      warnings.append(
-        issue(
-          "open_items",
-          "Settlement is disabled. This line will not appear in open items.",
-          line=position,
-          account_id=line["account_id"],
-          party_missing=not has_party,
-        )
+  for account in sorted(relevant):
+    positions = [
+      position
+      for position, line in enumerate(doc["lines"], 1)
+      if line["account_id"] == account
+    ]
+    missing = [
+      position
+      for position in positions
+      if not doc["lines"][position - 1]["dimensions"].get("party")
+    ]
+    warnings.append(
+      issue(
+        "open_items",
+        "Settlement is disabled for this account. Party balances group these lines by "
+        "their assigned party, and the lines do not appear in open items.",
+        line=(missing or positions)[0],
+        lines=positions,
+        account_id=account,
+        account_code=accounts[account]["code"],
+        account_name=accounts[account]["name"],
+        party_missing=bool(missing),
+        missing_party_lines=missing,
       )
+    )
   return warnings
 
 
@@ -695,7 +723,7 @@ async def reverse(graph: Graph, book: int, tx: int, body: Reverse) -> Data:
     for row in settlement_views(context.nodes, book)
   ):
     fail("transaction", "revoke active settlements before reversing the voucher", 409)
-  fields = ("account_id", "side", "memo", "dimensions", "cash_flow")
+  fields = ("account_id", "side", "memo", "dimensions", "cash_flow", "financial_expense")
   lines = [
     {
       **{key: line.get(key) for key in fields},
@@ -771,15 +799,22 @@ async def reconcile(
   return {"posting_id": posting, "state": record.state, "date": when, "history": history}
 
 
-async def classify_cash(
-  graph: Graph, book: int, tx: int, posting: int, record: CashClassification
-) -> Data:
+async def classification_target(
+  graph: Graph, book: int, tx: int, posting: int
+) -> tuple[Data, Data]:
   doc = await transaction(graph, book, tx)
   if doc["state"] != "posted":
     fail("transaction", "only posted vouchers can be reclassified", 409)
   line = next((line for line in doc["lines"] if line["id"] == posting), None)
   if line is None:
     fail("posting", "not found in this voucher", 404, id=posting)
+  return doc, line
+
+
+async def classify_cash(
+  graph: Graph, book: int, tx: int, posting: int, record: CashClassification
+) -> Data:
+  doc, line = await classification_target(graph, book, tx, posting)
   previous = line.get("cash_flow")
   history = line.get("cash_flow_history", [])
   if previous != record.cash_flow:
@@ -807,6 +842,48 @@ async def classify_cash(
       period[SUMMARY] = summary.dump()
       await save_period(graph, book, period)
   return {"posting_id": posting, "cash_flow": record.cash_flow, "history": history}
+
+
+async def classify_financial_expense(
+  graph: Graph, book: int, tx: int, posting: int, record: FinancialExpenseClassification
+) -> Data:
+  doc, line = await classification_target(graph, book, tx, posting)
+  account = view(await graph.block(line["account_id"], "account", book))
+  if account["category"] != "expense":
+    fail("financial_expense", "requires an expense account")
+  # An original and its red-letter reversal must retain the same classification.
+  counterpart = doc["reverses_id"]
+  if counterpart is None:
+    reversals = await graph.nodes((), members=[((tx,), "reverses", ("transaction",))])
+    counterpart = next(iter(reversals), None)
+  lines = [line]
+  if counterpart is not None:
+    other = await transaction(graph, book, counterpart)
+    position = doc["lines"].index(line)
+    lines.append(other["lines"][position])
+  for item in lines:
+    previous = item.get("financial_expense")
+    history = item.get("financial_expense_history", [])
+    if previous != record.financial_expense:
+      row = await graph.block(item["id"], "posting")
+      history = [
+        *history,
+        {**record.model_dump(), "previous": previous, "at": datetime.now(UTC).isoformat()},
+      ]
+      await graph.write(
+        row,
+        {
+          **content(row),
+          "financial_expense": record.financial_expense,
+          "financial_expense_history": history,
+        },
+      )
+    item["financial_expense_history"] = history
+  return {
+    "posting_id": posting,
+    "financial_expense": record.financial_expense,
+    "history": line["financial_expense_history"],
+  }
 
 
 async def attach_evidence(

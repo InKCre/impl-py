@@ -11,9 +11,16 @@ from inkcre_core.schemas.info_base.aggregation import (
   RelationAggregateQuery,
 )
 
-from .catalog import list_accounts, load_book
+from .catalog import is_counterparty_account, list_accounts, list_parties, load_book
 from .domain import exact, fail, is_transfer, period_for, signed
 from .graph import Data, Graph, batches, edge, resolver, view
+from .migration import (
+  OpeningTrial,
+  fiscal_start_for,
+  opening_amounts,
+  opening_metadata,
+  validate_opening,
+)
 from .monthly import SUMMARY, DateRange, accepts_postings, period_coverage, period_documents
 
 
@@ -190,14 +197,24 @@ async def trial_balance(  # noqa: PLR0913
   *,
   quantity: bool = True,
   include_drafts: bool = False,
+  opening_trial: OpeningTrial | None = None,
 ) -> Data:
   context = await load_book(graph, book)
+  activity = await voucher_activity(graph, book, end)
+  if opening_trial is not None:
+    await validate_opening(graph, context, opening_trial, activity, start)
   values = await balances(graph, book, start, end, periods=context.periods)
   quantities = (
     await balances(graph, book, start, end, amount="quantity", periods=context.periods)
     if quantity
     else None
   )
+  if opening_trial is not None:
+    for identity, amount in opening_amounts(opening_trial).items():
+      values[identity].opening += amount
+    if quantities is not None:
+      for identity, amount in opening_amounts(opening_trial, quantity=True).items():
+        quantities[identity].opening += amount
   selection = await select_drafts(graph, book, end) if include_drafts else None
   additions = draft_balances(selection.included, start, end) if selection else None
   quantity_additions = (
@@ -224,9 +241,20 @@ async def trial_balance(  # noqa: PLR0913
     }
     for account in context.accounts.values()
   ]
-  scope = voucher_scope(
-    await voucher_activity(graph, book, end), context.periods, start, end, selection
-  )
+  scope = voucher_scope(activity, context.periods, start, end, selection)
+  fiscal_start = None
+  if day := start or end:
+    fiscal_start = fiscal_start_for(day, context.settings["fiscal_start_month"]).isoformat()
+    scope["fiscal_opening_basis"] = (
+      "recorded_history"
+      if any(on < fiscal_start and state == "posted" for on, state, _ in activity)
+      else "recorded_movements_only"
+    )
+  if opening_trial is not None:
+    scope["opening_trial"] = opening_metadata(opening_trial)
+    scope["balance_basis"] = "sourced_opening_trial"
+    if fiscal_start is not None and opening_trial.date.isoformat() <= fiscal_start:
+      scope["fiscal_opening_basis"] = "sourced_opening_trial"
   return {
     "rows": rows,
     "total": balance_preview(
@@ -384,6 +412,15 @@ def voucher_scope(
     "end": end,
     "opening": {state: opening[state] for state in ("posted", "draft", "held", "excluded")},
     "period": {state: current[state] for state in ("posted", "draft", "held", "excluded")},
+    "first_posted_date": min(
+      (
+        day
+        for day, state, _ in activity
+        if state == "posted" and (end is None or day <= end)
+      ),
+      default=None,
+    ),
+    "balance_basis": "recorded_history" if opening["posted"] else "recorded_movements_only",
     "opening_status": (
       "unbounded"
       if start is None
@@ -534,6 +571,73 @@ async def party_totals(graph: Graph, book: int, account_ids: set[int], end: str 
   async for _, lines, _ in entries(graph, docs):
     add_party_totals(result, lines, account_ids)
   return result
+
+
+async def party_balances(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  end: str | None,
+  *,
+  account: int | None = None,
+  party: int | None = None,
+  include_drafts: bool = False,
+) -> Data:
+  accounts = {row["id"]: row for row in await list_accounts(graph, book)}
+  if account is not None and account not in accounts:
+    fail("account_id", "not found in this book", 404)
+  parties = {row["id"]: row["name"] for row in await list_parties(graph, book)}
+  if party is not None and party not in parties:
+    fail("party_id", "not found in this book", 404)
+
+  candidates = {account} if account is not None else set(accounts)
+  posted = await party_totals(graph, book, candidates, end)
+  selection = await select_drafts(graph, book, end) if include_drafts else None
+  draft = defaultdict(lambda: defaultdict(Fraction))
+  if selection is not None:
+    for _, lines, _ in selection.included:
+      add_party_totals(draft, lines, candidates)
+
+  rows = []
+  for identity in sorted(
+    posted.keys() | draft.keys(), key=lambda key: accounts[key]["code"]
+  ):
+    account_row = accounts[identity]
+    posted_parties = posted.get(identity, {})
+    draft_parties = draft.get(identity, {})
+    party_ids = posted_parties.keys() | draft_parties.keys()
+    if account is None and not is_counterparty_account(
+      account_row, has_party=any(party_id is not None for party_id in party_ids)
+    ):
+      continue
+    for party_id in sorted(party_ids, key=lambda key: (key is None, key or 0)):
+      if party is not None and party_id != party:
+        continue
+      posted_value = posted_parties.get(party_id, Fraction())
+      difference = draft_parties.get(party_id, Fraction())
+      rows.append(
+        {
+          "account_id": identity,
+          "account_code": account_row["code"],
+          "account_name": account_row["name"],
+          "party_id": party_id,
+          "party_name": parties.get(party_id),
+          "party_missing": party_id is None,
+          "open_items": account_row["open_items"],
+          "balance": exact(posted_value + difference),
+          "posted_balance": exact(posted_value),
+          "draft_difference": exact(difference) if selection is not None else None,
+        }
+      )
+  return {
+    "rows": rows,
+    "scope": voucher_scope(
+      await voucher_activity(graph, book, end),
+      await period_documents(graph, book),
+      None,
+      end,
+      selection,
+    ),
+  }
 
 
 async def receivables(graph: Graph, book: int, end: str | None) -> Data:

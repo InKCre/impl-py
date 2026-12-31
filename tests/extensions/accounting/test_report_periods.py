@@ -164,6 +164,17 @@ def test_quarterly_issues_in_scoped_mcp(async_runner, monkeypatch):
       preview = await mcp.query(f"accounting_report({args | {'include_drafts': True}!r})")
       assert preview["scope"]["basis"] == "posted_with_drafts"
       assert preview["issue_blockers"] == ["draft_preview"]
+      [net_profit] = [row for row in preview["rows"] if row["key"] == "32"]
+      assert net_profit["role"] == "statement" and net_profit["line_number"] == 32
+      balance = args | {"definition": definitions["balance-sheet"]}
+      sheet = await mcp.query(f"accounting_report({balance!r})")
+      [earnings] = [row for row in sheet["rows"] if row["key"] == "earnings"]
+      assert earnings["role"] == "calculation" and earnings.get("line_number") is None
+      trial_export = args | {"include_drafts": True, "format": "csv"}
+      download = await mcp.query(f"accounting_export({trial_export!r})")
+      assert download["reconciliation_ok"] and not download["can_issue"]
+      assert download["scope"]["basis"] == "posted_with_drafts"
+      assert download["failed_checks"] == []
       balances = await mcp.query(
         f"accounting_balances({book_key | {'include_drafts': True}!r})"
       )
@@ -328,9 +339,15 @@ def test_report_scope_and_non_posting_trial(async_runner):
       assert ready["can_issue"] and not ready["scope"]["period_closed"]
       draft_query = params | {"include_drafts": True}
       assert (await client.post(f"{path}/issue", params=draft_query)).status_code == 422
-      assert (
-        await client.get(path, params=draft_query | {"format": "csv"})
-      ).status_code == 422
+      exported = await client.get(path, params=draft_query | {"format": "csv"})
+      assert exported.status_code == 200
+      assert exported.headers["x-accounting-basis"] == "posted_with_drafts"
+      [profit] = [
+        row
+        for row in csv.DictReader(StringIO(exported.content.decode("utf-8-sig")))
+        if row["line"] == "32"
+      ]
+      assert profit["draft_difference"] == "0" and profit["basis"] == "posted_with_drafts"
       transfer = (
         await client.post(
           "periods/2026-06/profit-transfer", json={"account_id": chart["3103"]}
