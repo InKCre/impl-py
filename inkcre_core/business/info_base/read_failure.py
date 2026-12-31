@@ -1,6 +1,5 @@
 """Classify source failures without copying exception messages, paths or signed URLs."""
 
-import logging
 import socket
 import ssl
 from typing import Literal
@@ -8,6 +7,7 @@ from typing import Literal
 import aiohttp
 import asyncssh
 
+from inkcre_core.libs.obsrv.telemetry import emit_event
 from inkcre_core.schemas.info_base.read_failure import ReadFailure, is_read_failure
 from .resolver.contracts import ResolverContentError
 from .storage.http import StorageContentTooLargeError
@@ -56,7 +56,6 @@ def read_failure_reason(error: Exception) -> str:
 
 
 def report_read_failure(
-  logger: logging.Logger,
   operation: str,
   error: Exception,
   *,
@@ -64,19 +63,16 @@ def report_read_failure(
   profile: int | None = None,
 ) -> str | None:
   reason = read_failure_reason(error)
-  details = {
+  details: dict[str, str | int] = {
+    "outcome": "error",
     "operation": operation,
     "reason": reason,
     "error.type": type(error).__name__,
     f"inkcre.{entity[0]}.id": entity[1],
-    "inkcre.retrieval.profile": profile,
   }
+  if profile is not None:
+    details["inkcre.retrieval.profile"] = profile
   if reason.startswith("http_"):
     details["http.response.status_code"] = int(reason[5:])
-  logger.warning(
-    "%s failed: %s",
-    operation,
-    reason,
-    extra={key: value for key, value in details.items() if value is not None},
-  )
+  emit_event("source.read_failed", details)
   return None if reason == ReadFailure.UNKNOWN else reason
