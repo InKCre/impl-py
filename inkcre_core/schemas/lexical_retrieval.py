@@ -84,6 +84,7 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
   updated_at: datetime.datetime = fields.current_timestamp()
   projected_block_updated_at: datetime.datetime | None = fields.optional_timestamp()
   shallow_projection_at: datetime.datetime | None = fields.optional_timestamp()
+  content_pending_at: datetime.datetime | None = fields.optional_timestamp()
 
 
 class LexicalRetrievalRequest(RankedRequest):
@@ -174,6 +175,7 @@ class LexicalProjectionCoverage(pydantic.BaseModel):
   total: int
   missing_count: int
   stale_count: int
+  content_pending_count: int = pydantic.Field(default=0, exclude_if=lambda n: not n)
 
   @pydantic.computed_field
   @property

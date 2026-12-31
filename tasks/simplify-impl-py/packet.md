@@ -57,7 +57,7 @@
 | [读一封邮件](../../docs/30-unit-tdd/mail-extension.md) | 正文只带直接引用，按 `block.id` 继续。部件目录无需逐件确认是否落地，附件另开。刊物往期改调 `read_issues`。 |
 | [管理清单](../../.changes/admin-inventory.changed.md) | 扩展、来源、Sink、Peer、部署配置的列表和配置操作回执省略值，需按名称、ID 或键取得详情。先升级 Core，单独升级 CLI 无法防止旧版返回凭据。单项详情仍需保密。 |
 | [启用插件与处理待办](../../docs/40-deployment/first-party-extension-distribution.md#谁发布扩展目录) | 停止全局回写目录。自制插件在启动挂钩同步自定义任务。参数解码失败且本机模型与目录不一致时保留待办，需要兼容执行器在线。 |
-| [找媒体文字](../../.changes/lexical-extraction.removed.md) | 词法维护与重建不再下载普通文件、图片、音频或视频，也不再自动提取文字。历史文字子块仍可搜。新原件需按条调用 `get_faithful_text(materialize_missing=True)`。重建后不能按解码得到的尺寸、时长和编码查找。升级所有执行维护的 Peer，旧执行者仍可能调用模型。文档、语义分段和媒体解读各自仍可能联网或计费。 |
+| [找媒体文字](../../.changes/lexical-extraction.removed.md) | 词法维护与重建不下载专用图片、音频或视频解析器的原件，也不自动提取其中的文字。通用文件仍读原件检查正文。历史文字子块仍可搜。新原件需按条调用 `get_faithful_text(materialize_missing=True)`。重建后不能按解码得到的尺寸、时长和编码查找。升级所有执行维护的 Peer，旧执行者仍可能调用模型。文档、语义分段和媒体解读各自仍可能联网或计费。 |
 | [同步邮件](../../extensions/mail/docs/user/README.md#为什么会看到两份邮件) | 同一来源跨文件夹只凭唯一、无冲突的 EMAILID 复用邮件。Message-ID 可补齐空白引用。真副本可能分开展示。重放不修订已保存的信头、正文或附件信息，旧合并不会自动拆开。 |
 | [读订阅全文](../../extensions/rss/.changes/full-text-replay.changed.md) | 换址或撤址保留旧原件，当前地址尚未补齐时显示摘要。超时后等新快照再次包含同一条目，或在来源启用时主动补抓。304 和普通阅读不会重试。请一起升级执行采集和补抓的 Peer。 |
 | [执行 Agent 任务](../../docs/30-unit-tdd/business-pipeline-and-authority.md#agent-的任务与历史) | 问答、整理、媒体解读不再自动调用模型生成摘要。轮次上限只计线程直接发起的对话请求。小窗口可能拒绝长任务，可缩小输入、拆分任务或改用更大窗口。工具按字符分页，按 `next_offset` 顺序拼接后再解析。 |
@@ -78,7 +78,7 @@
 - 私有扩展需核对[配置保存](../../.changes/extension-config.changed.md)、[来源状态](../../.changes/source-instance.fixed.md)、[Agent 接口迁移](../../.changes/agent-tasks.removed.md)。`ExtensionHost` 去掉三个只找到测试调用的构造参数 `release_client`、`distribution_consumer`、`registry_origin_resolver`。未验收仓外私有扩展。
 - [邮件](../../docs/30-unit-tdd/mail-extension.md)在同一来源下判断身份，保留歧义记录、原文和附件。账单预览与生成复用付款匹配。受限 MCP 只允许指定账簿，排除导入账单和新建个人账簿。
 - [数据库与目录](../../docs/40-deployment/database-contract.md)。先核对备份和外部存储，升级仍会回写目录的旧 Peer。迁移后按部署配置初始化角色权限及内置记录，核对 `db:ready`。单纯内置目录不符用 `db:reconcile-builtins`。旧 Peer 仍能改写定义或认领新版任务，已经失败的任务不会自动重提。
-- 同步主线带入 AI 费用预占 `1ba642a7980c`，分段检索费用、开关、目标和分段表及索引触发器 `c51f8d9a7a02`。`e843bc076d12` 增加币种、视觉用量、媒体索引开关与特征失效维护。非美元数据会阻止降级。`f22c147a6702` 增加特征绑定、关系回填和同步，`d9234cb0e825` 更新 JSON 校验。
+- 同步主线带入 AI 费用预占 `1ba642a7980c`，分段检索费用、开关、目标和分段表及索引触发器 `c51f8d9a7a02`。`e843bc076d12` 增加币种、视觉用量、媒体索引开关与特征失效维护。非美元数据会阻止降级。`f22c147a6702` 增加特征绑定、关系回填和同步，`d9234cb0e825` 更新 JSON 校验。主线 `31284f85c9aa` 增加可空列 `block_lexical_records.content_pending_at` 并标记现有通用文件等待补检。合并修订 `04647025001d` 同时接纳文件索引和关系修复，自身没有 SQL。
 - 相对 `cbf022b8` 只追加 [`a2972297d020`](../../migrations/versions/a2972297d020_skip_incomplete_feature_bindings.py)，替换投影同步函数，不改表列和历史关系。缺一端的关系不产生绑定，补齐后恢复。旧库请用本版本在线 Alembic 入口，它也修正 `f22c147a6702` 的历史回填条件，直接重放旧 SQL 仍会卡住。已发布修订未改。退回 `d9234cb0e825` 后写入这类关系会再次失败。未操作生产。
 
 ## 验证范围

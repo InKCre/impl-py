@@ -14,7 +14,7 @@ from .inspection import (
   decode_unicode_bytes,
   detect_media_type,
   inspect_bytes,
-  file_text,
+  format_lexical_facts,
   unicode_bytes_encoding,
 )
 from .main import Resolver
@@ -64,14 +64,23 @@ class FileResolver(
     *,
     context: TextProjectionContext = "default",
     refresh: bool = False,
-    materialize_missing: bool = True,
+    materialize_missing: bool = False,
   ) -> str:
     if context == "default":
       text, _ = await self._read_plain_text(refresh=refresh)
       return text
-    return await file_text(
-      self, context=context, refresh=refresh, materialize_missing=materialize_missing
+    del materialize_missing
+    solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+    facts = format_lexical_facts(
+      "file",
+      (("media type", solved.detected_media_type), ("bytes", solved.byte_size)),
     )
+
+    try:
+      body = self._decode_text(solved.content)
+    except UnsupportedResolverCapability:
+      return facts
+    return f"{facts}\n{body}" if body else facts
 
   async def _read_plain_text(self, *, refresh: bool = False) -> tuple[str, str]:
     from inkcre_core.business.info_base.files import read_file
@@ -81,13 +90,16 @@ class FileResolver(
       raise UnsupportedResolverCapability(self.__rsotype__, "text")
     async with graph_uow() as graph:
       raw = await read_file(graph, self._block, refresh=refresh)
+    return self._decode_text(raw), unicode_bytes_encoding(raw)
+
+  def _decode_text(self, raw: bytes) -> str:
     try:
       text = decode_unicode_bytes(raw, self.__rsotype__)
     except ResolverContentError:
       raise UnsupportedResolverCapability(self.__rsotype__, "text") from None
     if _NON_TEXT.search(text):
       raise UnsupportedResolverCapability(self.__rsotype__, "text")
-    return text, unicode_bytes_encoding(raw)
+    return text
 
   async def get_text_page(
     self, *, offset: Annotated[int, pydantic.Field(ge=0)] = 0
@@ -114,5 +126,4 @@ class FileResolver(
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh
-    metadata = self._block.file_metadata
-    return (metadata.filename if metadata else None) or "file"
+    return self._block.filename or "file"

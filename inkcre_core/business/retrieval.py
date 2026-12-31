@@ -1,6 +1,8 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
+from inkcre_core.business.info_base.labels import read_labels
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.retrieval import (
   EntityType,
   ProjectionOutcome,
@@ -36,6 +38,30 @@ class ProjectionIssues[Key]:
 def split_ref(ref: str) -> tuple[EntityType, int]:
   kind, _, identity = ref.partition(":")
   return ("block" if kind == "block" else "relation"), int(identity)
+
+
+async def fill_labels(
+  items: list[RetrievalItem],
+  blocks: dict[int, BlockModel],
+  cache: dict[int, str] | None = None,
+) -> None:
+  """Preserve supplied evidence and look up missing local titles once per page."""
+  if cache is None:
+    cache = {}
+  pending: dict[int, BlockModel] = {}
+  unlabeled: list[tuple[RetrievalItem, int]] = []
+  for item in items:
+    if item.label is not None:
+      continue
+    kind, identity = split_ref(item.entity)
+    if kind == "block" and identity in blocks:
+      unlabeled.append((item, identity))
+      if identity not in cache:
+        pending[identity] = blocks[identity]
+  if pending:
+    cache.update(await read_labels(pending.values()))
+  for item, identity in unlabeled:
+    item.label = cache.setdefault(identity, item.entity) or item.entity
 
 
 def ranked(items: Iterable[RetrievalItem]) -> list[RetrievalItem]:

@@ -27,6 +27,12 @@ pdm run test:database --isolated tests/migrations
 
 `a2972297d020` 更新投影触发器。端点失效会撤下投影，补齐后再建立。原始关系保留，源扩展仍能报告缺失的内容。回退到 `d9234cb0e825` 后，对缺端点关系写入可索引内容仍会失败。
 
+### 合并两条升级路径
+
+`04647025001d` 接入主线的 `31284f85c9aa` 和 `a2972297d020`，自身没有 SQL 操作。从任一侧运行 `upgrade head` 只补缺少的一侧。前者增加 `inkcre.block_lexical_records.content_pending_at`，给版本仍然匹配的存储型 `core.file.v1` 记录标记待补正文。原文件名、原文和已有投影保留。启用了词法维护的 Peer 随后会读取这些文件的内容，可能产生存储流量。
+
+回退到共同上游 `d9234cb0e825` 会撤销两侧的变化，去掉补检标记并恢复旧触发器。原文件和已有投影仍在。
+
 ## 选择数据库连接
 
 Core 和 Alembic 都默认读取当前目录的 `.env`。指定 `INKCRE_ENV_FILE` 可切换文件，设为空字符串可禁用文件。进程变量优先于文件中的**同名变量**。Core 使用 `DATABASE_URL`。迁移、初始化和数据库维护命令优先使用 `MIGRATION_DATABASE_URL`，未提供时才使用 `DATABASE_URL`。

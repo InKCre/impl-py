@@ -124,7 +124,12 @@ async def _automatic_batch() -> JobModel | datetime.timedelta | None:
         after_block == 0 or previous.status != JobStatus.FINISHED
       ):
         elapsed = await uow.jobs.database_now() - previous.closed_at
-        if elapsed < _SWEEP_RETRY_DELAY:
+        # Retry delays protect unchanged failures. Do not hide a new or edited
+        # Block for another sweep just because the previous sweep finished.
+        fresh = previous.status == JobStatus.FINISHED and any(
+          updated >= previous.created_at for updated in pending.values()
+        )
+        if not fresh and elapsed < _SWEEP_RETRY_DELAY:
           return _SWEEP_RETRY_DELAY - elapsed
         if elapsed < _EXTERNAL_RETRY_DELAY and _only_unchanged_http_failures(
           previous, pending

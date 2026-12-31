@@ -24,7 +24,13 @@ from inkcre_core.business.lexical_retrieval import (
   LexicalRetrievalManager,
 )
 from inkcre_core.business.lexical_retrieval import job as lexical_job
-from tests.database import TestSession, seed_block_id, seed_block_ids, seed_relation
+from tests.database import (
+  TestSession,
+  seed_blocks,
+  seed_block_id,
+  seed_block_ids,
+  seed_relation,
+)
 from inkcre_core.schemas.info_base.block import BlockForm, FileMetadata
 from inkcre_core.schemas.cron import CronForm
 from inkcre_core.schemas.job import JobModel, JobStatus
@@ -181,9 +187,7 @@ async def _finish_automatic_batch(job_id: int) -> JobModel:
 
 async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   job_execution,
-  monkeypatch,
 ):
-  monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
   unavailable = seed_block_ids(
     [BlockForm(resolver="unknown.lexical.v1", content="not indexable")] * 101
   )
@@ -212,6 +216,7 @@ async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
   finished = await _finish_automatic_batch(followup.id)
   assert finished.state["next_after_block"] is None
   assert finished.state["indexed"] == finished.state["unavailable"] == 1
+  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
   indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
   assert [match.block.id for match in indexed.matches] == [block.id]
 
@@ -545,3 +550,107 @@ async def test_feature_evidence_has_references_without_copying_block_content():
       f"block:{target}",
       f"block:{original}",
     }
+
+
+async def test_lexical_terms_can_be_substrings_of_separate_chinese_words():
+  phrase, scattered, _, _, escaped, _ = seed_block_ids(
+    [
+      "检索 向量",
+      "图书检索实验\n相似度也是用向量计算的",
+      "只包含图书检索",
+      "仅有向量表示",
+      r"时间分配 50%_\详细表",
+      "时间分配 5099详细表",
+    ]
+  )
+  await LexicalRetrievalManager.maintain()
+
+  async def hits(query):
+    return (await LexicalRetrievalManager.retrieve_local(query)).matches
+
+  assert [m.block.id for m in await hits("检索 向量")] == [phrase, scattered]
+  assert [m.block.id for m in await hits("向量  检索\t也是")] == [scattered]
+  assert [m.block.id for m in await hits(r"时间 50%_\详")] == [escaped]
+  assert not await hits("检索 不存在的特征")
+  assert (await hits("检索 向量"))[1].evidence == "terms"
+  result = await LexicalRetrievalManager.retrieve_targets("向量 检索")
+  assert {g.block.id for g in result.groups} == {phrase, scattered}
+
+
+async def test_filename_survives_a_failed_read_and_content_recovers_automatically(
+  monkeypatch,
+):
+  from unittest.mock import AsyncMock
+  from inkcre_core.business.info_base.labels import read_labels
+  from inkcre_core.business.info_base.services import RelationService
+  from types import SimpleNamespace
+
+  (file,) = seed_blocks(
+    [
+      BlockForm(
+        storage=-4,
+        resolver="core.file.v1",
+        content=FileMetadata(filename="观测报表.csv", origin="private-origin").wrap(
+          "private-pointer"
+        ),
+      )
+    ]
+  )
+  assert file.id is not None
+  companion = seed_block_id("相关记录")
+  edge = seed_relation(companion, file.id, "凭据")
+  content = AsyncMock(side_effect=TimeoutError)
+  storage = SimpleNamespace(get_raw_content=content)
+  monkeypatch.setattr(StorageManager, "get_storage_async", AsyncMock(return_value=storage))
+
+  async def automatic():
+    return await LexicalRetrievalManager.maintain(materialize_missing=False)
+
+  async def ids(query):
+    return [
+      m.block.id for m in (await LexicalRetrievalManager.retrieve_local(query)).matches
+    ]
+
+  async def coverage():
+    return await LexicalRetrievalManager.projection_coverage()
+
+  report = await automatic()
+  assert report.failed == report.indexed == 1
+  assert (await coverage()).content_pending_count == 1
+  assert await ids("观测报表") == [file.id]
+  assert not await ids("private")
+  assert not await ids("星间链路")
+  related = await RelationService.get_text(edge)
+  assert related and "观测报表.csv" in related
+  content.assert_awaited_once()
+  content.side_effect = None
+  content.return_value = "主题,描述\n星间链路,中文正文".encode()
+  assert (await automatic()).indexed == 1
+  assert content.await_count == 2
+  assert (await coverage()).content_pending_count == 0
+  assert await ids("报表 中文") == [file.id]
+  assert await ids("星间链路") == [file.id]
+  assert (await automatic()).indexed == 0
+  assert content.await_count == 2
+  content.side_effect = TimeoutError
+  assert (await LexicalRetrievalManager.rebuild()).failed == 1
+  assert await ids("星间链路") == [file.id]
+  assert (await coverage()).content_pending_count == 0
+
+  # Without file metadata, projected labels must still be version-safe.
+  snapshot = file.model_copy(update={"content": "private-pointer"})
+  assert await read_labels([snapshot]) == {file.id: "观测报表.csv"}
+  snapshot.updated_at += datetime.timedelta(seconds=1)
+  assert await read_labels([snapshot]) == {}
+
+
+async def test_large_vocabulary_keeps_tail_and_adjacent_records_searchable():
+  # A PostgreSQL tsvector has a 1 MiB limit even for a document smaller than 1 MiB.
+  large = seed_block_id(" ".join(f"word{i}" for i in range(80_000)) + " 档案最后一行")
+  small = seed_block_id("另一份短笔记")
+
+  report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+  assert (report.indexed, report.failed) == (2, 0)
+  for query, expected in (("word1 最后一行", large), ("短笔记", small)):
+    result = await LexicalRetrievalManager.retrieve_local(query)
+    assert [hit.block.id for hit in result.matches] == [expected]

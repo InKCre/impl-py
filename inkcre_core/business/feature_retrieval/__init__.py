@@ -8,6 +8,7 @@ from inkcre_core.business.ai.contracts import (
   AIRequestDeclined,
 )
 from inkcre_core.business.info_base.resolver import ResolverManager
+from inkcre_core.business.retrieval import fill_labels
 from inkcre_core.business.media_retrieval.search import (
   MediaSearchError,
   prepare_media,
@@ -46,14 +47,6 @@ from inkcre_core.schemas.retrieval import (
 logger = DiagnosticLogger(__name__)
 
 
-async def read_label(block: BlockModel) -> str | None:
-  try:
-    return await ResolverManager.get(block).get_label()
-  except Exception:
-    logger.debug("Retrieval label unavailable for Block %s", block.id, exc_info=True)
-    return None
-
-
 def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
   return RetrievalItem(
     entity=f"block:{group.block.id}",
@@ -80,12 +73,12 @@ def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
   )
 
 
-async def _vector_item(
+def _vector_item(
   entity: BlockModel | RelationModel, reason: FeatureReason
 ) -> RetrievalItem:
   if isinstance(entity, BlockModel):
     ref = f"block:{entity.id}"
-    label = await read_label(entity) or ref
+    label = None
   else:
     ref = f"relation:{entity.id}"
     label = (
@@ -96,9 +89,7 @@ async def _vector_item(
   )
 
 
-async def _lexical(
-  request: FeatureQuery, blocks: dict[int, BlockModel] | None
-) -> FeatureResult:
+async def _lexical(request: FeatureQuery, blocks: dict[int, BlockModel]) -> FeatureResult:
   window = request.window
   result = await LexicalRetrievalManager.retrieve_targets(
     request.text,
@@ -111,10 +102,9 @@ async def _lexical(
     evidence_for=request.evidence_for,
     window=window,
   )
-  if blocks is not None:
-    for group in result.groups:
-      if group.block.id is not None:
-        blocks[group.block.id] = group.block
+  for group in result.groups:
+    if group.block.id is not None:
+      blocks[group.block.id] = group.block
   items = [
     _text_item(group, rank) for rank, group in enumerate(result.groups, window.offset + 1)
   ]
@@ -131,7 +121,7 @@ def _locate(reason: FeatureReason, entity, source: int, start: int, end: int) ->
 
 async def _semantic(
   request: FeatureQuery,
-  blocks: dict[int, BlockModel] | None,
+  blocks: dict[int, BlockModel],
   prepared: tuple[EmbeddingProfileModel, QueryEmbedding] | None = None,
 ) -> FeatureResult:
   window = request.window
@@ -146,7 +136,7 @@ async def _semantic(
   )
   items = []
   for rank, match in enumerate(result.matches, window.offset + 1):
-    if blocks is not None and match.type == "block" and match.entity.id is not None:
+    if match.type == "block" and match.entity.id is not None:
       blocks[match.entity.id] = match.entity
     reason = FeatureReason(
       feature="semantic", rank=rank, score=match.score, profile=result.profile
@@ -155,13 +145,13 @@ async def _semantic(
       _locate(
         reason, match.entity, match.passage.source, match.passage.start, match.passage.end
       )
-    items.append(await _vector_item(match.entity, reason))
+    items.append(_vector_item(match.entity, reason))
   return FeatureResult.page(items, result.next_cursor, selected_profile=result.profile)
 
 
 async def _combined(
   request: FeatureQuery,
-  blocks: dict[int, BlockModel] | None,
+  blocks: dict[int, BlockModel],
   prepared: tuple[EmbeddingProfileModel, QueryEmbedding],
 ) -> FeatureResult:
   window = request.window
@@ -181,7 +171,7 @@ async def _combined(
   for matches in groups:
     first = matches[0]
     entity = first.owner or first.RelationModel
-    if blocks is not None and isinstance(entity, BlockModel) and entity.id is not None:
+    if isinstance(entity, BlockModel) and entity.id is not None:
       blocks[entity.id] = entity
     item = None
     if first.text_rank is not None:
@@ -197,7 +187,7 @@ async def _combined(
       if profile.segmented:
         _locate(reason, entity, first.source_id, first.start_offset, first.end_offset)
       if item is None:
-        item = await _vector_item(entity, reason)
+        item = _vector_item(entity, reason)
       elif request.features[0] == "semantic":
         item.reasons.insert(0, reason)
       else:
@@ -249,7 +239,7 @@ def _error(feature: FeatureName, error: Exception) -> FeatureError:
 
 async def _media(
   request: FeatureQuery,
-  blocks: dict[int, BlockModel] | None,
+  blocks: dict[int, BlockModel],
 ) -> FeatureResult:
   if request.entity_types and "block" not in request.entity_types:
     raise MediaSearchError("Media matches require block entities")
@@ -275,8 +265,7 @@ async def _media(
   for group in groups:
     first = group[0]
     block = first.owner if lexical else first.BlockModel
-    if blocks is not None:
-      blocks[block.id] = block
+    blocks[block.id] = block
     if lexical and first.text_rank is not None:
       item = _text_item(
         LexicalRetrievalManager.target(request.text, group, compact=True), first.text_rank
@@ -284,7 +273,7 @@ async def _media(
     else:
       item = RetrievalItem(
         entity=f"block:{block.id}",
-        label=await read_label(block),
+        label=None,
         score=first.score,
         reasons=[],
       )
@@ -318,6 +307,16 @@ async def retrieve_features(
     delegated = await delegate_features(request, route_to_peer)
     if delegated is not None:
       return delegated
+  if blocks is None:
+    blocks = {}
+  page = await _retrieve_local(request, blocks)
+  await fill_labels(page.items, blocks)
+  return page
+
+
+async def _retrieve_local(
+  request: FeatureQuery, blocks: dict[int, BlockModel]
+) -> FeatureResult:
   if request.cursor:
     _ = request.window
   if request.uses_media or (

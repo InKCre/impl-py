@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable
 import json
 from typing import Literal
 
-from inkcre_core.business.info_base.resolver import ResolverManager
+from inkcre_core.business.info_base.labels import read_labels
 from inkcre_core.business.info_base.services import get_entity_records
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
@@ -21,10 +21,8 @@ async def _judge_edges(
 ) -> dict[int, float]:
   ids = {node, *(edge.neighbor for edge in edges)}
   blocks, _ = await get_entity_records(ids, ())
-  labels = {
-    key: f"block:{key} {await ResolverManager.get(blocks[key]).get_label() or ''}".strip()
-    for key in ids
-  }
+  titles = await read_labels((blocks[key] for key in ids), required=True)
+  labels = {key: f"block:{key} {titles.get(key) or ''}".strip() for key in ids}
   question = (
     "How helpful is following each edge from this node for the query? "
     "Choose skip for all edges to stop. "

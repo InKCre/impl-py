@@ -22,7 +22,8 @@ def test_backfill_and_edit_mixed_relation_content(historical_database):
 
     db.execute(insert, (None, b[0], "ocr"))
     db.execute(insert, (a[0], None, "transcript"))
-    command.upgrade(config, "d9234cb0e825")
+    # The released file indexing revision did not require the trigger fix.
+    command.upgrade(config, "31284f85c9aa")
     bindings = "SELECT role,fields FROM inkcre_internal.feature_bindings ORDER BY relation"
     assert db.execute(bindings).fetchall() == [
       ("subtitle", None),

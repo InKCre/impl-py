@@ -2,7 +2,7 @@ import datetime
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.orm import aliased
 import sqlmodel
 from sqlmodel import col
@@ -20,6 +20,12 @@ from inkcre_core.schemas.lexical_retrieval import (
 )
 
 
+def _content_pending():
+  # Older Peers replace updated_at but cannot clear a marker they predate.
+  record = BlockLexicalRecordModel
+  return col(record.content_pending_at) == col(record.updated_at)
+
+
 class LexicalRepository(Repository):
   def _matching(self, normalized: str, filters: BlockQueryFilters | None):
     literal_pattern = f"%{self._escape_like(normalized)}%"
@@ -32,6 +38,8 @@ class LexicalRepository(Repository):
     label_substring = col(BlockLexicalRecordModel.label).ilike(literal_pattern, escape="\\")
     text_substring = col(BlockLexicalRecordModel.text).ilike(literal_pattern, escape="\\")
     term_match = vector.op("@@")(query_terms)
+    if len(normalized.split(maxsplit=1)) > 1:
+      term_match = sqlalchemy.or_(term_match, self._word_substrings(normalized))
     evidence = sqlalchemy.case(
       (label_exact, "label_exact"),
       (label_substring, "label_substring"),
@@ -304,13 +312,26 @@ class LexicalRepository(Repository):
         sqlalchemy.func.count().filter(
           record.is_not(None), version.is_distinct_from(updated)
         ),
+        sqlalchemy.func.count().filter(version == updated, _content_pending()),
       )
       .select_from(BlockModel)
       .outerjoin(BlockLexicalRecordModel, record == block)
       .where(*block_predicates(filters))
     )
-    total, missing, stale = (await self._session.execute(counts)).one()
-    return LexicalProjectionCoverage(total=total, missing_count=missing, stale_count=stale)
+    total, missing, stale, pending = (await self._session.execute(counts)).one()
+    return LexicalProjectionCoverage(
+      total=total, missing_count=missing, stale_count=stale, content_pending_count=pending
+    )
+
+  async def current_labels(self, versions: dict[int, datetime.datetime]) -> dict[int, str]:
+    """Only return labels for the exact Block versions the caller has seen."""
+    record = BlockLexicalRecordModel
+    statement = sqlalchemy.select(col(record.block), col(record.label)).where(
+      sqlalchemy.tuple_(col(record.block), col(record.projected_block_updated_at)).in_(
+        list(versions.items())
+      )
+    )
+    return {identity: label for identity, label in await self._session.execute(statement)}
 
   async def label_page(
     self, filters: BlockQueryFilters, *, limit: int, after: int | None
@@ -337,6 +358,7 @@ class LexicalRepository(Repository):
     statement = (
       self._candidates(None)
       .with_only_columns(col(BlockModel.id), col(BlockModel.updated_at))
+      .order_by(col(BlockModel.updated_at).desc())
       .limit(limit)
     )
     return {
@@ -355,7 +377,7 @@ class LexicalRepository(Repository):
     version = col(record.projected_block_updated_at)
     updated = col(BlockModel.updated_at)
     needs_projection = sqlalchemy.or_(
-      col(record.block).is_(None), version.is_distinct_from(updated)
+      col(record.block).is_(None), version.is_distinct_from(updated), _content_pending()
     )
     if rebuild_cutoff is not None:
       needs_projection = sqlalchemy.and_(
@@ -373,6 +395,8 @@ class LexicalRepository(Repository):
     projections: list[LexicalProjection],
     *,
     rebuild_cutoff: datetime.datetime | None,
+    content_pending: bool = False,
+    include_vector: bool = True,
   ) -> int:
     block_id = col(BlockModel.id)
     updated_at = col(BlockModel.updated_at)
@@ -403,7 +427,10 @@ class LexicalRepository(Repository):
           "label": projection.label,
           "text": projection.text,
           "shallow_projection_at": now if projection.shallow else None,
-          "search_vector": label_vector.op("||")(text_vector),
+          "content_pending_at": now if content_pending else None,
+          "search_vector": label_vector.op("||")(text_vector)
+          if include_vector
+          else sqlalchemy.func.to_tsvector("simple", ""),
         }
       )
     if not rows:
@@ -413,7 +440,11 @@ class LexicalRepository(Repository):
     can_replace = recorded_version.is_distinct_from(
       statement.excluded.projected_block_updated_at
     )
-    if rebuild_cutoff is not None:
+    # Never replace a successful result with a failed read of the same
+    # version, even during a rebuild or when another Peer wins the race.
+    if not content_pending:
+      can_replace = sqlalchemy.or_(can_replace, _content_pending())
+    if rebuild_cutoff is not None and not content_pending:
       can_replace = sqlalchemy.or_(
         can_replace, col(BlockLexicalRecordModel.updated_at) < rebuild_cutoff
       )
@@ -426,6 +457,7 @@ class LexicalRepository(Repository):
         "projected_block_updated_at": statement.excluded.projected_block_updated_at,
         "updated_at": now,
         "shallow_projection_at": statement.excluded.shallow_projection_at,
+        "content_pending_at": statement.excluded.content_pending_at,
       },
       where=can_replace,
     )
@@ -433,6 +465,25 @@ class LexicalRepository(Repository):
       write.returning(col(BlockLexicalRecordModel.block))
     )
     return len(written.all())
+
+  @classmethod
+  def _word_substrings(cls, normalized: str):
+    """Match all literal words, including parts of unspaced Chinese lexemes."""
+    # Keep one indexed substring probe. Bind the rest as one array so a
+    # pasted query cannot expand into an unbounded SQL expression.
+    words = list(dict.fromkeys(normalized.split()))
+    longest = max(words, key=len)
+    words.remove(longest)
+    anchor = f"%{cls._escape_like(longest)}%"
+    patterns = sqlalchemy.literal(
+      [f"%{cls._escape_like(word)}%" for word in words], type_=ARRAY(sqlalchemy.Text)
+    )
+    label, body = col(BlockLexicalRecordModel.label), col(BlockLexicalRecordModel.text)
+    anywhere = sqlalchemy.func.concat_ws("\n", label, body)
+    return sqlalchemy.and_(
+      sqlalchemy.or_(label.ilike(anchor), body.ilike(anchor)),
+      anywhere.ilike(sqlalchemy.all_(patterns)),
+    )
 
   @staticmethod
   def _escape_like(value: str) -> str:

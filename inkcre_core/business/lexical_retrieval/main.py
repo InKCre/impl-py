@@ -13,7 +13,11 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.retrieval import ProjectionIssues, ProjectionUnavailable
-from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
+from inkcre_core.persistence.lexical_retrieval.uow import (
+  lexical_read_uow,
+  lexical_uow,
+  store_projections,
+)
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -241,12 +245,14 @@ class LexicalRetrievalManager:
         )
       cursor = next_cursor
       projections: list[LexicalProjection] = []
+      filenames: list[LexicalProjection] = []
       for block in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
         try:
           async with asyncio.timeout(projection_timeout):
             projections.append(await cls._project(block))
+          continue
         except ProjectionUnavailable as error:
           issues.record(block_id, "unavailable", str(error))
         except ClientResponseError as error:
@@ -255,13 +261,26 @@ class LexicalRetrievalManager:
         except Exception as error:
           logger.exception("Lexical projection failed", extra={"block": block_id})
           issues.record(block_id, "failed", type(error).__name__)
+        finally:
+          # A candidate page holds every Block until it is fully consumed.
+          block.release_hydrated_content()
+        if filename := block.filename:
+          filenames.append(
+            LexicalProjection(block_id, block.updated_at, filename, None, False)
+          )
+      if filenames:
+        try:
+          await store_projections(filenames, rebuild_cutoff=None, content_pending=True)
+        except Exception:
+          logger.exception(
+            "File name indexing failed", extra={"batch_size": len(filenames)}
+          )
       if projections:
         try:
-          async with lexical_uow() as repository:
-            written = await repository.upsert(
-              projections,
-              rebuild_cutoff=rebuild_cutoff,
-            )
+          written = await store_projections(
+            projections,
+            rebuild_cutoff=rebuild_cutoff,
+          )
         except Exception as error:
           logger.exception(
             "Lexical projection batch upsert failed",
@@ -295,10 +314,8 @@ class LexicalRetrievalManager:
       raise RuntimeError("Persisted lexical candidate is missing its ID")
     try:
       resolver = ResolverManager.get(block)
-      metadata = block.file_metadata
-      filename = metadata.filename if metadata else None
+      label = block.filename or await resolver.get_label()
       text = await resolver.get_text(context="lexical", materialize_missing=False)
-      label = (filename or "").strip() or await resolver.get_label()
     except UnknownResolverError as error:
       raise ProjectionUnavailable("unknown_resolver") from error
     except UnsupportedResolverCapability as error:

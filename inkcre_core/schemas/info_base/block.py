@@ -104,6 +104,14 @@ class BlockForm(sqlmodel.SQLModel):
       return None
 
   @property
+  def filename(self) -> str | None:
+    """A display name is public metadata. Never use a storage pointer as one."""
+    metadata = self.file_metadata
+    if metadata and metadata.filename:
+      return metadata.filename.strip() or None
+    return None
+
+  @property
   def storage_pointer(self) -> str:
     file = self._file_content()
     return file.pointer if file is not None else self.content
@@ -173,6 +181,13 @@ class BlockModel(BlockForm, table=True):
 
     self._hydrated = source, hydrated_content
     return hydrated_content
+
+  def release_hydrated_content(self) -> None:
+    """End this instance's read cache without touching the stored object."""
+    private = self.__pydantic_private__
+    if private is not None:
+      private.pop("_hydrated_content", None)
+      private.pop("_hydrated_content_source", None)
 
   async def get_context_as_text(self) -> str | None:
     from inkcre_core.business.info_base.resolver import ResolverManager
