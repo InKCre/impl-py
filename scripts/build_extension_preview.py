@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 from pathlib import Path
 from shutil import copyfile, copytree, ignore_patterns
@@ -37,9 +38,11 @@ def _build_distribution(source: Path, bundle: Path) -> PythonPreviewDistribution
     if len(wheels) != 1:
       raise PreviewBuildError(f"{key} produced {len(wheels)} wheels instead of one")
     wheel = finalize_wheel(manifest, wheels[0], bundle / "wheels" / key)
-    verify_wheel(project, wheel)
-    reviewed = REVIEWED_READERS.get(project.coordinate)
-    if reviewed and project.version not in reviewed:
+    entry = verify_wheel(project, wheel)
+    if project.version not in REVIEWED_READERS.get(project.coordinate, ()) and any(
+      isinstance(node, ast.FunctionDef) and node.name == "_init_resolvers"
+      for node in entry.body
+    ):
       print(
         f"{project.coordinate}@{project.version} 尚未审查停用后的历史读取。"
         "核对解码器及旧内容样本后更新 app/version.py，详见 "

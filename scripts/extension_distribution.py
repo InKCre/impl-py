@@ -98,7 +98,8 @@ def read_project(project_directory: Path) -> ProducerProject:
     raise ValueError(f"Invalid Extension metadata in {pyproject}: {error}") from error
 
 
-def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
+def verify_wheel(project: ProducerProject, wheel_path: Path) -> ast.ClassDef:
+  """Check the artifact and expose its entry class without importing the package."""
   content = wheel_path.read_bytes()
   entry = project.entry_point
   wheel = inspect_wheel(
@@ -139,14 +140,16 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
     if len(sources) != 1:
       raise ValueError(f"expected one wheel module for {entry.object}")
     tree = ast.parse(archive.read(sources[0]), filename=sources[0])
-    declarations = [
-      keyword.value
-      for definition in tree.body
-      if isinstance(definition, ast.ClassDef) and definition.name == class_name
-      for keyword in definition.keywords
-      if keyword.arg == "ext_id"
+    definitions = [
+      node
+      for node in tree.body
+      if isinstance(node, ast.ClassDef) and node.name == class_name
     ]
-    declared_id = declarations[0] if len(declarations) == 1 else None
+    if len(definitions) != 1:
+      raise ValueError(f"expected one entry class for {entry.object}")
+    definition = definitions[0]
+    ids = [kw.value for kw in definition.keywords if kw.arg == "ext_id"]
+    declared_id = ids[0] if len(ids) == 1 else None
     if not isinstance(declared_id, ast.Constant) or not isinstance(declared_id.value, str):
       raise ValueError(f"{entry.object} must declare its literal ExtensionBase ext_id")
     if declared_id.value != runtime_id:
@@ -162,6 +165,7 @@ def verify_wheel(project: ProducerProject, wheel_path: Path) -> None:
   source_dependencies = {str(Requirement(value)) for value in project.dependencies}
   if wheel_dependencies != source_dependencies:
     raise ValueError("wheel dependencies differ from pyproject")
+  return definition
 
 
 def check_sdk(revision: str) -> int:
