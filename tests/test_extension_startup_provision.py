@@ -1,6 +1,5 @@
 import asyncio
 from functools import partial
-import json
 import os
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -488,30 +487,37 @@ async def test_environment_application_rejects_core_runtime_or_base_downgrade(
   restart.assert_not_called()
 
 
-@pytest.mark.parametrize("code", [0, 20, 1, -15])
-async def test_prepare_restarts_only_after_a_successful_write(monkeypatch, code):
+@pytest.mark.parametrize(
+  ("error", "restart_expected", "ready"),
+  [
+    (None, True, False),
+    (extension_main.WheelPlanError, False, True),
+    (extension_main.WheelInstallError, True, False),
+    (RuntimeError, False, False),
+  ],
+)
+async def test_prepare_restarts_after_possible_writes(
+  monkeypatch, wheels, error, restart_expected, ready
+):
   import run
-  from app.runtime import ENVIRONMENT_UNCHANGED, RuntimePhase, RuntimeStatus
+  from app.runtime import RuntimePhase, RuntimeStatus
 
+  pin = participation("inkcre/mail", "0.3.3")
+  host, _ = startup_host(monkeypatch, [pin])
   bootstrap = AsyncMock()
   restart = Mock()
+  milestones = []
 
-  async def wait():
-    assert run.RUNTIME_STATUS.as_dict()["provisioning_completed"] == 2
-    return code
+  def plan(*_):
+    milestones.append(run.RUNTIME_STATUS.as_dict()["provisioning_completed"])
+    if error is not None:
+      raise error("rejected")
 
-  process = SimpleNamespace(wait=wait)
-  failures = {"inkcre/mail": ["0.3.3", "pip exited with status 1 (dependency conflict)"]}
-
-  async def spawn(*args, **kwargs):
-    report = Path(args[-1])
-    report.write_text(json.dumps(failures), encoding="utf-8")
-    report.with_suffix(".progress").write_text("2", encoding="utf-8")
-    return process
-
-  host = SimpleNamespace(startup_install_failures={})
+  if error is extension_main.WheelInstallError:
+    wheels.on_apply = plan
+  else:
+    wheels.on_plan = plan
   monkeypatch.setattr(run, "EXTENSION_HOST", host)
-  monkeypatch.setattr(run.asyncio, "create_subprocess_exec", spawn)
   monkeypatch.setattr(run, "check_database_readiness", lambda: SimpleNamespace(ready=True))
   monkeypatch.setattr(run, "bootstrap_runtime", bootstrap)
 
@@ -527,18 +533,18 @@ async def test_prepare_restarts_only_after_a_successful_write(monkeypatch, code)
   app = extension_main.fastapi.FastAPI()
   app.state.prepare_extensions = True
   await run.bootstrap_when_database_is_ready(app)
+  assert milestones == [1]
   assert run.RUNTIME_STATUS.as_dict()["provisioning_completed"] == 0
-  assert host.startup_install_failures == (
-    {name: tuple(failure) for name, failure in failures.items()}
-    if code in (0, ENVIRONMENT_UNCHANGED)
+  expected_failures = (
+    {pin.name: (pin.version, "rejected")}
+    if error in (extension_main.WheelPlanError, extension_main.WheelInstallError)
     else {}
   )
-  assert restart.call_count == int(code == 0)
-  assert bootstrap.await_count == int(code == ENVIRONMENT_UNCHANGED)
-  assert engine.connect.call_count == 2 * int(code == ENVIRONMENT_UNCHANGED)
-  assert (run.RUNTIME_STATUS.phase == RuntimePhase.FAILED) == (
-    code not in (0, ENVIRONMENT_UNCHANGED)
-  )
+  assert host.startup_install_failures == expected_failures
+  assert restart.call_count == int(restart_expected)
+  assert bootstrap.await_count == int(ready)
+  assert engine.connect.call_count == 2 * int(ready)
+  assert (run.RUNTIME_STATUS.phase == RuntimePhase.FAILED) == (error is RuntimeError)
 
 
 async def test_disabled_reader_requires_saved_data_exact_selection_and_local_ownership(

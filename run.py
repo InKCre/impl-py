@@ -7,10 +7,8 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import sys
-import tempfile
 import time
 
 import fastapi
@@ -75,7 +73,6 @@ from app.observability import initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
 from app.health import ReadinessProbe, check_database_readiness
 from app.runtime import (
-  ENVIRONMENT_UNCHANGED,
   RUNTIME_STATUS,
   RuntimePhase,
   configure_process_restart,
@@ -213,37 +210,6 @@ async def bootstrap_runtime(app: fastapi.FastAPI) -> None:
     )
 
 
-async def prepare_extension_environment() -> bool:
-  """Apply exact pins in a process isolated from the serving interpreter."""
-  with tempfile.TemporaryDirectory(prefix="inkcre-extension-failures-") as directory:
-    report = Path(directory) / "failures.json"
-    process = await asyncio.create_subprocess_exec(
-      sys.executable,
-      "-m",
-      "scripts.container",
-      "_provision_extensions",
-      str(report),
-      start_new_session=True,
-    )
-    RUNTIME_STATUS.provisioning_progress_path = report.with_suffix(".progress")
-    try:
-      code = await process.wait()
-    except asyncio.CancelledError:
-      with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
-      await process.wait()
-      raise
-    finally:
-      RUNTIME_STATUS.provisioning_progress_path = None
-    if code not in (0, ENVIRONMENT_UNCHANGED):
-      raise RuntimeError(f"Extension environment preparation exited with status {code}")
-    failures = json.loads(report.read_text(encoding="utf-8"))
-    EXTENSION_HOST.startup_install_failures = {
-      name: (version, reason) for name, (version, reason) in failures.items()
-    }
-  return code == 0
-
-
 async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
   """Wait for a migrated database, then initialize the runtime once."""
   retry_seconds = float(os.getenv("RUNTIME_BOOTSTRAP_RETRY_SECONDS", "5"))
@@ -261,7 +227,13 @@ async def bootstrap_when_database_is_ready(app: fastapi.FastAPI) -> None:
   try:
     if getattr(app.state, "prepare_extensions", False):
       with bootstrap_step("extension_environment"):
-        changed = await prepare_extension_environment()
+        # No extension code has started. Only pip needs a separate process.
+        try:
+          changed = await EXTENSION_HOST.provision_enabled_distributions(
+            on_progress=RUNTIME_STATUS.complete_provision
+          )
+        finally:
+          RUNTIME_STATUS.provisioning_completed = 0
       if changed:
         request_process_restart()
         return

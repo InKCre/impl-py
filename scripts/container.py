@@ -1,5 +1,3 @@
-import json
-import logging
 import os
 from pathlib import Path
 import socket
@@ -27,34 +25,6 @@ def _web() -> int:
   return 0
 
 
-def _provision_extensions(failure_report: Path) -> int:
-  from app.business.extension.main import EXTENSION_HOST
-  from app.core import run_command
-  from app.runtime import ENVIRONMENT_UNCHANGED
-  from inkcre_core.libs.obsrv.main import get_logger
-
-  logging.basicConfig()
-  get_logger().setLevel(logging.INFO)
-
-  progress = 0
-  progress_path = failure_report.with_suffix(".progress")
-  checkpoint = progress_path.with_suffix(".tmp")
-
-  def record_progress() -> None:
-    nonlocal progress
-    progress += 1
-    checkpoint.write_text(str(progress), encoding="utf-8")
-    checkpoint.replace(progress_path)
-
-  changed = run_command(
-    EXTENSION_HOST.provision_enabled_distributions(on_progress=record_progress)
-  )
-  failure_report.write_text(
-    json.dumps(EXTENSION_HOST.startup_install_failures), encoding="utf-8"
-  )
-  return 0 if changed else ENVIRONMENT_UNCHANGED
-
-
 def _database(args: list[str]) -> int:
   from scripts.database import main as database_main
 
@@ -63,8 +33,6 @@ def _database(args: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
   match argv if argv is not None else sys.argv[1:]:
-    case ["_provision_extensions", report]:
-      return _provision_extensions(Path(report))
     case ["web"]:
       return _web()
     case ["ready"]:
