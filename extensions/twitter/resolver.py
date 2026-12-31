@@ -234,14 +234,19 @@ class ArchiveMediaResolver(
   media_kind = "remote"
 
   async def read_media(self) -> tuple[str, bytes] | None:
-    from .media_storage import _download_url, _fetch_media, _IMAGE_RESOLVER, _VIDEO_RESOLVER
+    from .media_storage import (
+      _download_urls,
+      _fetch_media,
+      _IMAGE_RESOLVER,
+      _VIDEO_RESOLVER,
+    )
 
     media = await self.get_solved_content(materialize_missing=False)
-    if not isinstance(media, TwitterMedia) or not (url := _download_url(media)):
+    if not isinstance(media, TwitterMedia) or not (urls := _download_urls(media)):
       return None
     if media.type == "photo":
-      return "image", await _fetch_media(url, _IMAGE_RESOLVER)
-    return "video", await _fetch_media(url, _VIDEO_RESOLVER)
+      return "image", await _fetch_media(urls, _IMAGE_RESOLVER)
+    return "video", await _fetch_media(urls, _VIDEO_RESOLVER)
 
   async def _get_solved_content(
     self, *, refresh: bool = False, materialize_missing: bool = True

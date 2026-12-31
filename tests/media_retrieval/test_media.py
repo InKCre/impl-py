@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from pydantic import ValidationError
 
 from extensions.twitter.model import TwitterMedia
-from extensions.twitter.media_storage import _download_url
+from extensions.twitter.media_storage import _download_urls
 from inkcre_core.business.ai.contracts import AIContentRejected, AIOutputContractError
 from inkcre_core.business.ai.dialects.dashscope import (
   DashScopeMediaConfig,
@@ -73,8 +73,8 @@ def test_x_available_is_readable_and_unavailability_keeps_reason():
   }
   yes = TwitterMedia.model_validate({**fields, "unavailable": "Available"})
   no = TwitterMedia.model_validate({**fields, "unavailable": "Protected"})
-  assert yes.unavailable is None and _download_url(yes) == yes.url
-  assert no.unavailable == "Protected" and _download_url(no) is None
+  assert yes.unavailable is None and _download_urls(yes) == (yes.url,)
+  assert no.unavailable == "Protected" and not _download_urls(no)
 
 
 def test_native_fusion_and_receipts(monkeypatch, async_runner):
