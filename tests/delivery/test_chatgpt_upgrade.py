@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from deploy.integrations.chatgpt import upgrade
+from deploy.integrations.chatgpt.database import NeonProject, PostgresTarget
 
 
 FAKE_CLI = r"""
@@ -74,7 +75,7 @@ elif tool == "heroku":
   if event == "config:get":
     value = "postgres://core:runtime-secret@ep-test-pooler.region.neon.tech/db"
     if case == "direct":
-      value = "postgres://core:runtime-secret@db.example:11274/inkcre"
+      value = "postgres://core:runtime-secret@db-pooler.example:11274/inkcre"
     if case == "wrong-db":
       value += "-other"
   elif event == "releases":
@@ -274,7 +275,9 @@ def test_direct_postgres_checks_identity_and_reuses_verification(
 ):
   tmp = fake_services
   monkeypatch.setenv("FAKE_CASE", "direct")
-  target = "db.example:11274/inkcre"
+  (tmp / "bin" / "neonctl").unlink()
+  monkeypatch.setenv("PATH", f"{tmp / 'bin'}:{upgrade.os.defpath}")
+  target = "db-pooler.example:11274/inkcre"
   monkeypatch.setenv("MIGRATION_DATABASE_URL", f"postgres://owner:owner-secret@{target}")
   args = [
     "0.30.0",
@@ -295,11 +298,21 @@ def test_direct_postgres_checks_identity_and_reuses_verification(
   assert log.count("verify") == 2
 
 
-def test_direct_postgres_keeps_pooler_suffix():
-  assert (
-    upgrade.database_identity("postgres://user@db-pooler.example/test")[0]
-    == "db-pooler.example"
+def test_pooler_alias_and_option_exception_belong_only_to_neon():
+  pooled = "postgres://user@db-pooler.example/test"
+  direct = "postgres://user@db.example/test"
+  target = PostgresTarget("db-pooler.example:5432/test")
+  assert target.resolve(pooled, pooled) == ("db-pooler.example", 5432, "test")
+  assert target.supports_options(pooled)
+  with pytest.raises(upgrade.UpgradeError):
+    target.resolve(direct, pooled)
+
+  project = NeonProject(
+    "example", lambda *_: {"endpoints": [{"host": "db.example", "branch_id": "br-live"}]}
   )
+  assert project.resolve(direct, pooled) == "br-live"
+  assert not project.supports_options(pooled)
+  assert project.supports_options(direct)
 
 
 def test_plan_runs_no_external_commands_and_creates_no_state(fake_services, monkeypatch):
