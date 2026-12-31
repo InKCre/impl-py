@@ -2,9 +2,10 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from .domain import VoucherState
+from .migration import OpeningTrial, PriorYearComparison
 
 
 class Record(BaseModel):
@@ -27,6 +28,8 @@ class AccountRecord(NamedRecord):
   category: str
   postable: bool
   inactive: bool
+  cash: bool
+  open_items: bool
   parent_id: int | None
 
 
@@ -56,6 +59,17 @@ class ExcludedTrialDraft(BaseModel):
   reason: Literal["held", "excluded", "incomplete_amounts"]
 
 
+BalanceBasis = Literal[
+  "recorded_history", "recorded_movements_only", "sourced_opening_trial"
+]
+ComparisonBasis = Literal[
+  "recorded_activity",
+  "missing_recorded_activity",
+  "sourced_opening_trial",
+  "sourced_prior_year",
+]
+
+
 class AccountingScope(BaseModel):
   basis: Literal["posted", "posted_with_drafts"]
   start: str | None
@@ -63,6 +77,10 @@ class AccountingScope(BaseModel):
   opening: VoucherCounts
   period: VoucherCounts
   opening_status: Literal["unbounded", "prior_posted_activity", "no_prior_posted_activity"]
+  first_posted_date: str | None = None
+  balance_basis: BalanceBasis | None = None
+  fiscal_opening_basis: BalanceBasis | None = None
+  opening_trial: OpeningTrial | None = None
   period_closed: bool | None
   locked_through: str | None
   included_draft_ids: list[int] | None = None
@@ -90,6 +108,11 @@ class Posting(Record):
   value: str
   quantity: str | None  # Unknown until a foreign currency draft is completed.
   base_value: str | None
+  position: int
+  memo: str = ""
+  dimensions: dict[str, int]
+  cash_flow: str | None = None
+  financial_expense: Literal["interest", "other"] | None = None
 
 
 class VoucherRecord(VoucherHeader):
@@ -128,9 +151,36 @@ class ReportDefinition(NamedRecord):
 class ReportLine(BaseModel):
   model_config = ConfigDict(extra="allow")
 
-  key: str
-  label: str
-  value: str
+  key: str = Field(description="Stable row key for lookups and voucher traces.")
+  label: str = Field(description="Display label.")
+  value: str = Field(description="Exact monetary amount in the book's base currency.")
+  role: Literal["statement", "calculation", "diagnostic", "account"] = Field(
+    default="statement",
+    description="Statement item (including official supplementary detail), intermediate "
+    "calculation, diagnostic item, or trial-balance account.",
+  )
+  line_number: int | None = Field(
+    default=None,
+    description="Official small-enterprise statement line number, if applicable.",
+  )
+  accounts: list[int] = Field(
+    default_factory=list, description="Account IDs directly matched by the row's rules."
+  )
+  comparison: str | None = Field(
+    default=None, description="Exact comparison-column amount."
+  )
+  draft_difference: str | None = Field(
+    default=None, description="Trial amount minus posted amount, when including drafts."
+  )
+  comparison_draft_difference: str | None = Field(
+    default=None, description="Comparison-column trial amount minus posted amount."
+  )
+  opening_trial_difference: str | None = Field(
+    default=None, description="Change due to the supplied opening balance trial."
+  )
+  comparison_opening_trial_difference: str | None = Field(
+    default=None, description="Comparison-column change due to the opening balance trial."
+  )
 
 
 class ReportCheck(BaseModel):
@@ -138,7 +188,16 @@ class ReportCheck(BaseModel):
 
   key: str
   ok: bool
-  difference: str
+  difference: str = Field(
+    description="Exact signed mismatch or shortfall; zero when balanced."
+  )
+  line: str | None = Field(default=None, description="Left-hand statement row key.")
+  operator: Literal["=", ">="] | None = None
+  terms: dict[str, Literal[-1, 1]] | None = Field(
+    default=None, description="Signed row keys on the right of a statement relation."
+  )
+  left_value: str | None = None
+  right_value: str | None = None
 
 
 class Report(BaseModel):
@@ -152,6 +211,8 @@ class Report(BaseModel):
   # Previously issued snapshots have no coverage metadata.
   scope: AccountingScope | None = None
   comparison_scope: AccountingScope | None = None
+  comparison_basis: ComparisonBasis | None = None
+  prior_year: PriorYearComparison | None = None
   reconciliation_ok: bool | None = None
   issue_blockers: list[str] | None = None
 
@@ -185,6 +246,26 @@ class DetailRow(BaseModel):
 class DetailPage(BaseModel):
   rows: list[DetailRow]
   next_offset: int | None
+
+
+class PartyBalance(BaseModel):
+  account_id: int
+  account_code: str
+  account_name: str
+  party_id: int | None
+  party_name: str | None
+  party_missing: bool
+  open_items: bool = Field(description="Whether settlement is enabled on this account.")
+  balance: str = Field(description="Debit minus credit, including drafts if requested.")
+  posted_balance: str
+  draft_difference: str | None = None
+
+
+class PartyBalances(BaseModel):
+  rows: list[PartyBalance]
+  scope: AccountingScope = Field(
+    description="Voucher coverage for the selected book and end date."
+  )
 
 
 class PendingItem(Record):
@@ -397,3 +478,11 @@ class BillPostResult(BaseModel):
 
 class Download(BaseModel):
   url: str
+  reconciliation_ok: bool
+  failed_checks: list[ReportCheck]
+  can_issue: bool | None = None
+  issue_blockers: list[str] | None = None
+  scope: AccountingScope | None = None
+  comparison_scope: AccountingScope | None = None
+  comparison_basis: ComparisonBasis | None = None
+  prior_year: PriorYearComparison | None = None

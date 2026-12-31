@@ -7,11 +7,13 @@ import typing
 import pydantic
 
 from app.business.source import SourceManager
+from app.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceSearchPage
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
+from libs.obsrv.main import get_logger
 
 from .schema import (
   ArchiveContainsRelation,
@@ -21,6 +23,7 @@ from .schema import (
   CanonicalMailFlag,
   CanonicalMailingList,
   CanonicalMailbox,
+  CanonicalMimePart,
   ComponentRelation,
   ContainsRelation,
   EmbeddedReferenceRelation,
@@ -38,6 +41,7 @@ from .newsletter import (
 )
 
 
+LOGGER = get_logger().getChild(__name__)
 EMAIL_RESOLVER = "extensions.mail.email.v1"
 MAILBOX_RESOLVER = "extensions.mail.mailbox.v1"
 EMAIL_ADDRESS_RESOLVER = "extensions.mail.email_address.v1"
@@ -117,8 +121,76 @@ async def _find_live_occurrences(
   return occurrences
 
 
+def _excerpt_around(text: str, needle: str, *, limit: int = 360) -> str:
+  text = " ".join(text.split())
+  if len(text) <= limit:
+    return text
+  position = text.casefold().find(needle.casefold())
+  start = max(0, position - limit // 3) if position >= 0 else 0
+  end = min(len(text), start + limit)
+  if end == len(text):
+    start = max(0, end - limit)
+  return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def _format_collected_excerpt(
+  bodies: typing.Iterable[str],
+  parts: typing.Iterable[str],
+  current: str | None,
+  needle: str,
+) -> str | None:
+  body_list = tuple(body for body in bodies if body)
+  matching = next(
+    (body for body in body_list if needle.casefold() in body.casefold()), None
+  )
+  excerpt = (
+    _excerpt_around(matching or body_list[0], needle) if matching or body_list else current
+  )
+  part_list = tuple(parts)
+  if part_list:
+    suffix = "Parts: " + ", ".join(part_list)
+    excerpt = f"{excerpt} | {suffix}" if excerpt else suffix
+  return excerpt[:512] if excerpt else current
+
+
+def _part_sort_key(part_id: str) -> tuple[int, ...]:
+  try:
+    return tuple(int(piece) for piece in part_id.split("."))
+  except ValueError:
+    return (2**63,)
+
+
+async def _collected_excerpt(
+  bodies: typing.Iterable[BlockModel],
+  mime_parts: typing.Iterable[BlockModel],
+  current: str | None,
+  needle: str,
+) -> str | None:
+  """Read only direct, already-collected body and MIME children."""
+  body_texts = []
+  for body in bodies:
+    try:
+      value = await ResolverManager.get(body).get_text(materialize_missing=False)
+    except Exception as error:
+      LOGGER.warning(
+        "Mail search omitted archived body block %s (%s)", body.id, type(error).__name__
+      )
+      continue
+    if value:
+      body_texts.append(value)
+  parts: list[str] = []
+  for part in mime_parts:
+    try:
+      metadata = CanonicalMimePart.model_validate_json(part.content)
+    except (TypeError, ValueError):
+      continue
+    if metadata.filename:
+      parts.append(f"{metadata.filename} [part {part.id}]")
+  return _format_collected_excerpt(body_texts, parts, current, needle)
+
+
 async def associate_collected_hits(
-  uow: SourceUnitOfWork, source_block: int, page: SourceSearchPage
+  uow: SourceUnitOfWork, source_block: int, page: SourceSearchPage, *, query: str
 ) -> SourceSearchPage:
   """Resolve exact IMAP occurrences within the searched Source, without creating Blocks."""
   if not page.hits:
@@ -143,16 +215,60 @@ async def associate_collected_hits(
   unique = {
     uid: relations[0].to_ for uid, relations in occurrences.items() if len(relations) == 1
   }
-  blocks = {
-    block.id
+  email_blocks = {
+    _persisted_id(block)
     for block in await uow.graph.blocks.get_many(tuple(set(unique.values())))
     if block.resolver == EMAIL_RESOLVER
+  }
+  outgoing = await uow.graph.relations.get_outgoing_many(tuple(email_blocks))
+  components: dict[int, list[tuple[str, str, int]]] = {}
+  component_ids: set[int] = set()
+  for relation in outgoing:
+    if relation.from_ not in email_blocks:
+      continue
+    value = _json(relation.content)
+    if value is None:
+      continue
+    role = value.get("role")
+    if role not in ("body", "attachment", "inline"):
+      continue
+    component_ids.add(relation.to_)
+    components.setdefault(relation.from_, []).append(
+      (str(role), str(value.get("part_id", "")), relation.to_)
+    )
+  component_blocks = {
+    block.id: block
+    for block in await uow.graph.blocks.get_many(tuple(component_ids))
+    if block.id is not None
   }
   hits = []
   for hit in page.hits:
     block_id = unique.get(int(hit.locator["uid"]))
-    if block_id is not None and block_id in blocks:
-      hit = hit.model_copy(update={"block": block_id})
+    if block_id is not None and block_id in email_blocks:
+      body_ids = sorted(
+        (
+          (part_id, target)
+          for role, part_id, target in components.get(block_id, ())
+          if role == "body"
+          and target in component_blocks
+          and component_blocks[target].resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS
+        ),
+        key=lambda item: _part_sort_key(item[0]),
+      )
+      mime_ids = [
+        target
+        for role, _part_id, target in components.get(block_id, ())
+        if role in {"attachment", "inline"}
+        and target in component_blocks
+        and component_blocks[target].resolver == MIME_PART_RESOLVER
+      ]
+      excerpt = await _collected_excerpt(
+        (component_blocks[target] for _part_id, target in body_ids),
+        (component_blocks[target] for target in mime_ids),
+        hit.excerpt,
+        query,
+      )
+      hit = hit.model_copy(update={"block": block_id, "excerpt": excerpt})
     hits.append(hit)
   return page.model_copy(update={"hits": tuple(hits)})
 

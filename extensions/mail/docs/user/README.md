@@ -194,3 +194,9 @@ inkcre-cli config replace core.organization.reference-expansion \
 使用 `inkcre-cli config get core.organization.reference-expansion` 查看当前规则。`replace` 会替换整个配置，向已有配置加刊物时保留其他刊物的规则。移除该刊物的规则后，尚未执行的展开任务会跳过它。
 
 在展开任务的 `parameters.block` 查看来源邮件，在 `state.items` 查看所选链接和失败原因。若派发了摘要任务，`state.summary_job` 指向该任务。可从原邮件显式补采失败链接，再手动请求摘要。
+
+## 搜索结果与批量阅读
+
+实时搜索的 `scope` 标明邮箱及服务端搜索范围；`coverage=partial` 表示服务端范围可能漏掉邮件。结果若对应已采集邮件，会优先用本地正文命中片段补充摘要，并列出已有文件名和 MIME 部件 Block ID，不会为摘要额外取回邮件或附件。
+
+同主题邮件可先用 `resolver_methods` 查看邮件 Resolver 能力，再按需批量调用 `get_text` 获取简洁正文，或一次 `read_blocks` 请求多个邮件的 `solved` 内容取得完整正文及 `mime_parts[].block.id`。需要附件时，再沿对应部件入口读取；已 materialize 的内容可直接使用，未取回的部件由邮件部件 Resolver 按需处理。

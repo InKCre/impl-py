@@ -19,6 +19,7 @@ from . import bills, catalog, journal, ledger, reports, settlements
 from .domain import (
   ID,
   Action,
+  FinancialExpenseClassification,
   Book,
   Commodity,
   DraftPatch,
@@ -37,6 +38,7 @@ from .domain import (
 )
 from .export import export_report
 from .graph import Data, Graph, resolver
+from .migration import OpeningTrial, PriorYearComparison
 from .records import (
   AccountRecord,
   BillCoverage,
@@ -49,6 +51,7 @@ from .records import (
   IssuedReport,
   IssueReceipt,
   NamedRecord,
+  PartyBalances,
   PendingPage,
   PeriodStatus,
   Report,
@@ -96,10 +99,18 @@ class VoucherQuery(DateWindow, Page):
 class BalanceQuery(DateWindow):
   quantity: bool = False
   include_drafts: bool = False
+  opening_trial: OpeningTrial | None = None
 
 
 class LedgerQuery(DateWindow, Page):
   account: ID | None = None
+
+
+class PartyBalanceQuery(BookKey):
+  end: date | None = None
+  account: ID | None = None
+  party: ID | None = None
+  include_drafts: bool = False
 
 
 class PendingQuery(BookKey, Page):
@@ -117,6 +128,8 @@ class ReportKey(PeriodKey):
 class ReportQuery(ReportKey):
   trace: bool = False
   include_drafts: bool = False
+  opening_trial: OpeningTrial | None = None
+  prior_year: PriorYearComparison | None = None
 
 
 class DefinitionsQuery(BookKey):
@@ -140,6 +153,9 @@ ExportFormat = Literal["xlsx", "csv"]
 
 class ExportQuery(ReportKey):
   format: ExportFormat
+  include_drafts: bool = False
+  opening_trial: OpeningTrial | None = None
+  prior_year: PriorYearComparison | None = None
 
 
 class IssuedExport(IssuedKey):
@@ -176,6 +192,11 @@ class ReviewDraft(VoucherKey):
 
 class PostVoucher(VoucherKey):
   body: Post = Field(default_factory=Post)
+
+
+class FinancialExpenseChange(VoucherKey):
+  posting: ID
+  body: FinancialExpenseClassification
 
 
 class ReverseVoucher(VoucherKey):
@@ -309,7 +330,9 @@ async def voucher(call: AccountingCall, args: VoucherKey):
 @expose(
   BalanceQuery,
   TrialBalance,
-  "Use include_drafts=True for a non-posting trial with draft differences and exclusions.",
+  "Use include_drafts=True for a non-posting trial with draft differences and exclusions. "
+  "Supply opening_trial for a sourced, balanced opening on or before start. "
+  "Inspect fiscal_opening_basis and first_posted_date for first-year coverage.",
 )
 async def balances(call: AccountingCall, args: BalanceQuery):
   start, end = args.window()
@@ -320,6 +343,7 @@ async def balances(call: AccountingCall, args: BalanceQuery):
     end,
     quantity=args.quantity,
     include_drafts=args.include_drafts,
+    opening_trial=args.opening_trial,
   )
 
 
@@ -351,7 +375,10 @@ async def report_definitions(call: AccountingCall, args: DefinitionsQuery):
   ReportQuery,
   Report,
   "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY. Check scope and issue_blockers. "
-  "Use include_drafts=True for a trial that cannot be issued.",
+  "Use include_drafts=True for a trial that cannot be issued. "
+  "Supply opening_trial with full signed opening balances at the fiscal year start. "
+  "For annual flow or fiscal opening statements prior_year can supply all archive rows. "
+  "Check comparison_basis; missing_recorded_activity means the comparison is unknown.",
 )
 async def report(call: AccountingCall, args: ReportQuery):
   return await reports.preview(
@@ -361,12 +388,31 @@ async def report(call: AccountingCall, args: ReportQuery):
     args.period,
     trace=args.trace,
     include_drafts=args.include_drafts,
+    opening_trial=args.opening_trial,
+    prior_year=args.prior_year,
   )
 
 
 @expose(PeriodKey, PeriodStatus, "YYYY-MM. Closing also locks prior months.")
 async def period_status(call: AccountingCall, args: PeriodKey):
   return await journal.period_status(call.graph, args.book, args.period)
+
+
+@expose(
+  PartyBalanceQuery,
+  PartyBalances,
+  "Debit minus credit by party, including unassigned balances and accounts without "
+  "settlement. Use include_drafts=True for a trial.",
+)
+async def party_balances(call: AccountingCall, args: PartyBalanceQuery):
+  return await ledger.party_balances(
+    call.graph,
+    args.book,
+    args.end.isoformat() if args.end is not None else None,
+    account=args.account,
+    party=args.party,
+    include_drafts=args.include_drafts,
+  )
 
 
 @expose(PendingQuery, PendingPage, "Postings with unsettled amounts.")
@@ -376,15 +422,43 @@ async def open_items(call: AccountingCall, args: PendingQuery):
   )
 
 
-@expose(ExportQuery, Download, "Report period. 15-minute link.")
+@expose(
+  ExportQuery,
+  Download,
+  "Report period. 15-minute link. Trials preserve their basis and differences in the file.",
+)
 async def export(call: AccountingCall, args: ExportQuery):
-  report = await reports.preview(call.graph, args.book, args.definition, args.period)
+  report = await reports.preview(
+    call.graph,
+    args.book,
+    args.definition,
+    args.period,
+    include_drafts=args.include_drafts,
+    opening_trial=args.opening_trial,
+    prior_year=args.prior_year,
+  )
   return await download(call, report, args.format)
 
 
 async def download(call: AccountingCall, report: Data, format_: ExportFormat):
   file = await asyncio.to_thread(export_report, report, format_)
-  return {"url": await call.context.publish_download(file.body, file.media_type, file.name)}
+  failed = [item for item in report["checks"] if not item["ok"]]
+  return {
+    "url": await call.context.publish_download(file.body, file.media_type, file.name),
+    "reconciliation_ok": not failed,
+    "failed_checks": failed,
+    **{
+      field: report.get(field)
+      for field in (
+        "can_issue",
+        "issue_blockers",
+        "scope",
+        "comparison_scope",
+        "comparison_basis",
+        "prior_year",
+      )
+    },
+  }
 
 
 @expose(PeriodKey, list[IssueReceipt], "Recover saved report IDs by period, newest first.")
@@ -405,6 +479,19 @@ async def issued_report(call: AccountingCall, args: IssuedQuery):
 async def export_issued_report(call: AccountingCall, args: IssuedExport):
   report = await reports.issued_report(call.graph, args.book, args.report)
   return await download(call, report, args.format)
+
+
+@expose(
+  FinancialExpenseChange,
+  Data,
+  "Classify a posted expense posting as interest or other, or clear its classification. "
+  "Requires review of source evidence.",
+  writes=True,
+)
+async def classify_financial_expense(call: AccountingCall, args: FinancialExpenseChange):
+  return await journal.classify_financial_expense(
+    call.graph, args.book, args.tx, args.posting, args.body
+  )
 
 
 @expose(
@@ -631,7 +718,9 @@ Use accounting_patch_draft to append evidence or edit the memo. For a reviewed d
 use accounting_review_draft with state held (pending), excluded (outside this book)
 or draft (resume), reason and actor. Held/excluded drafts retain their evidence and
 cannot be posted. Delete only a draft created in error.
-Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
+Tag receivable and payable lines with `"dimensions": {"party": party_id}` to track balances.
+Query accounting_party_balances for assigned and unassigned amounts.
+accounting_open_items requires accounts with settlement enabled.
 
 For bills, find the attachment with query/read_blocks or use its Core file ID.
 For ZIP, use help("core"). If a password is needed, ask the user to provide it in the

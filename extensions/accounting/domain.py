@@ -122,6 +122,9 @@ class AccountPatch(Input):
   cash_flow: Code | None = None
 
 
+FinancialExpenseKind = Literal["interest", "other"]
+
+
 class Line(Input):
   account_id: ID
   side: Side
@@ -131,6 +134,7 @@ class Line(Input):
   memo: Notes = ""
   dimensions: Annotated[dict[Code, ID], Field(max_length=32)] = Field(default_factory=dict)
   cash_flow: Code | None = None
+  financial_expense: FinancialExpenseKind | None = None
 
 
 class Adjustment(Input):
@@ -204,6 +208,10 @@ class CashClassification(Action):
   cash_flow: Code | None
 
 
+class FinancialExpenseClassification(Action):
+  financial_expense: FinancialExpenseKind | None
+
+
 class Settlement(Input):
   source_id: ID
   target_id: ID
@@ -230,12 +238,21 @@ class MappingRule(Input):
 
 
 class ReportLine(Input):
-  key: Code
+  key: Code = Field(
+    description="Stable row identifier; standard template rows use official line numbers."
+  )
   label: Name
   rules: list[MappingRule] = Field(default_factory=list, max_length=100)
-  terms: dict[Code, Literal[-1, 1]] = Field(default_factory=dict, max_length=100)
+  terms: dict[Code, Literal[-1, 1]] = Field(
+    default_factory=dict,
+    max_length=100,
+    description="Signed contributions of preceding rows.",
+  )
   cash_flows: list[Code] = Field(default_factory=list, max_length=100)
-  supplemental: bool = False
+  supplemental: bool = Field(
+    default=False,
+    description="Excluded from account mapping coverage, may be an official line.",
+  )
   cash_sign: Literal[-1, 1] = 1
   builtin: Literal["earnings", "unclassified", "opening_cash", "closing_cash"] | None = None
 

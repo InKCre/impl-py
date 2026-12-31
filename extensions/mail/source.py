@@ -86,7 +86,7 @@ class Source(
       ) from None
     if source.block is not None and page.hits:
       async with source_uow() as uow:
-        page = await associate_collected_hits(uow, source.block, page)
+        page = await associate_collected_hits(uow, source.block, page, query=options.query)
     return page
 
   async def collect(self, job: JobModel, config: pydantic.BaseModel) -> None:

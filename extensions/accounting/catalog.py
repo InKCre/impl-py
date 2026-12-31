@@ -41,6 +41,19 @@ def template_open_items() -> frozenset[tuple[str, str, str]]:
   )
 
 
+def is_counterparty_account(account: Data, *, has_party: bool = False) -> bool:
+  """Recognize accounts relevant to party balances independently of settlement."""
+  return (
+    account["category"] in {"asset", "liability"}
+    and not account["cash"]
+    and (
+      account["open_items"]
+      or has_party
+      or (account["code"], account["name"], account["category"]) in template_open_items()
+    )
+  )
+
+
 async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
   body = request.model_dump()
   for row in await graph.children(book, "commodity"):

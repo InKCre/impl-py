@@ -475,3 +475,65 @@ def test_settlement_preflight_on_legacy_and_new_accounts(async_runner):
     assert row["party_ids"] == [party["id"]] and row["evidence_count"] == 0
 
   async_runner.run(scenario(run))
+
+
+@pytest.mark.database
+def test_party_balances_without_settlement_include_only_selected_drafts(async_runner):
+  async def run(rest):
+    account = (
+      await rest(
+        "POST",
+        "/accounts",
+        {"code": "2241", "name": "其他应付款", "category": "liability"},
+      )
+    )["id"]
+    rest.accounts["liability"] = account
+    party = (await rest("POST", "/parties", {"name": "合成往来方"}))["id"]
+    first = rest.entry("2026-03-05", "expense", "liability", "50")
+    first["lines"][1]["dimensions"] = {"party": party}
+    first["lines"][1]["value"] = "30"
+    first["lines"].append({"account_id": account, "side": "credit", "value": "20"})
+    initial = await rest("POST", "/transactions", first)
+    validation = await rest("GET", f"/transactions/{initial['id']}/validation")
+    assert validation["valid"] and not validation["issues"]
+    (warning,) = validation["warnings"]
+    assert warning["lines"] == [2, 3]
+    assert warning["line"] == 3 and warning["missing_party_lines"] == [3]
+    assert warning["account_code"] == "2241"
+    await rest("POST", f"/transactions/{initial['id']}/post", {})
+
+    second = rest.entry("2026-03-06", "expense", "liability", "10")
+    second["lines"][1]["dimensions"] = {"party": party}
+    draft = await rest("POST", "/transactions", second)
+    held = await rest("POST", "/transactions", second)
+    await rest(
+      "POST",
+      f"/transactions/{held['id']}/review",
+      {"state": "held", "reason": "测试暂缓", "actor": "审核"},
+    )
+    future = {**second, "date": "2026-04-01"}
+    await rest("POST", "/transactions", future)
+    path = "/ledgers/party-balances"
+    posted = await rest("GET", path, account=account, end="2026-03-31")
+    rows = {row["party_id"]: row for row in posted["rows"]}
+    assert rows[party]["balance"] == "-30"
+    assert rows[None]["balance"] == "-20" and rows[None]["party_missing"]
+    assert not rows[party]["open_items"]
+    assert rows[party]["party_name"] == "合成往来方"
+    assert posted["scope"]["basis"] == "posted"
+    preview = await rest("GET", path, end="2026-03-31", include_drafts=True)
+    rows = {row["party_id"]: row for row in preview["rows"]}
+    assert rows[party]["balance"] == "-40"
+    assert rows[party]["posted_balance"] == "-30"
+    assert rows[party]["draft_difference"] == "-10"
+    assert rows[None]["balance"] == "-20"
+    assert preview["scope"]["basis"] == "posted_with_drafts"
+    assert preview["scope"]["included_draft_ids"] == [draft["id"]]
+    assert preview["scope"]["excluded_drafts"] == [
+      {"id": held["id"], "date": "2026-03-06", "reason": "held"}
+    ]
+    filtered = await rest("GET", path, party=party)
+    assert [row["party_id"] for row in filtered["rows"]] == [party]
+    assert (await rest("GET", "/ledgers/open-items"))["rows"] == []
+
+  async_runner.run(scenario(run))

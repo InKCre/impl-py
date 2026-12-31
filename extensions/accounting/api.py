@@ -20,6 +20,7 @@ from .domain import (
   Book,
   BookSettings,
   CashClassification,
+  FinancialExpenseClassification,
   Commodity,
   DraftBatch,
   Definition,
@@ -439,6 +440,19 @@ async def classify_cash(
   )
 
 
+@api.post("/books/{book}/transactions/{tx}/postings/{posting}/financial-expense")
+async def classify_financial_expense(
+  book: ID, tx: ID, posting: ID, body: FinancialExpenseClassification, key: Key = None
+):
+  return await change(
+    lambda graph: journal.classify_financial_expense(graph, book, tx, posting, body),
+    book,
+    f"transactions/{tx}/postings/{posting}/financial-expense",
+    key,
+    body,
+  )
+
+
 @api.post("/books/{book}/transactions/{tx}/evidence")
 async def attach(book: ID, tx: ID, body: Evidence, key: Key = None):
   return await change(
@@ -538,7 +552,9 @@ async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
 @api.get("/books/{book}/ledgers/{kind}")
 async def ledgers(  # noqa: PLR0913
   book: ID,
-  kind: Literal["trial-balance", "general", "detail", "journal", "open-items"],
+  kind: Literal[
+    "trial-balance", "general", "detail", "journal", "open-items", "party-balances"
+  ],
   start: date | None = None,
   end: date | None = None,
   account: ID | None = None,
@@ -546,11 +562,21 @@ async def ledgers(  # noqa: PLR0913
   limit: int = Query(100, ge=1, le=1000),
   quantity: bool = False,
   include_drafts: bool = False,
+  party: ID | None = None,
 ):
   async def query(graph):
     first, last = ledger.date_strings(start, end)
-    if include_drafts and kind != "trial-balance":
-      fail("include_drafts", "draft previews are available for trial-balance")
+    if include_drafts and kind not in {"trial-balance", "party-balances"}:
+      fail(
+        "include_drafts",
+        "draft previews are available for trial-balance and party-balances",
+      )
+    if kind == "party-balances":
+      if first is not None:
+        fail("start", "party balances are as of the end date")
+      return await ledger.party_balances(
+        graph, book, last, account=account, party=party, include_drafts=include_drafts
+      )
     if kind == "open-items":
       result = await ledger.receivables(graph, book, last)
       result["settlements"] = await settlements.active_settlements(graph, book)
@@ -614,7 +640,13 @@ def rendered(result: Data | JSONResponse, format_: Format):
   return Response(
     file.body,
     media_type=file.media_type,
-    headers={"Content-Disposition": f"attachment; filename={file.name}"},
+    headers={
+      "Content-Disposition": f"attachment; filename={file.name}",
+      "X-Accounting-Reconciliation-Ok": str(
+        all(item["ok"] for item in result["checks"])
+      ).lower(),
+      "X-Accounting-Basis": (result.get("scope") or {}).get("basis", "unknown"),
+    },
   )
 
 
@@ -627,16 +659,6 @@ async def report(  # noqa: PLR0913
   trace: bool = False,
   include_drafts: bool = False,
 ):
-  if include_drafts and format != "json":
-    return failure(
-      Problem(
-        422,
-        {
-          "field": "format",
-          "message": "draft previews require JSON to preserve the scope and differences",
-        },
-      )
-    )
   result = await read(
     lambda graph: reports.preview(
       graph, book, definition, period, trace=trace, include_drafts=include_drafts
