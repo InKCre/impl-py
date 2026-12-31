@@ -2,7 +2,8 @@ import datetime
 import typing
 
 import sqlalchemy
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, Insert, insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased
 import sqlmodel
 from sqlmodel import col
@@ -462,7 +463,7 @@ class LexicalRepository(Repository):
       )
     if not rows:
       return 0
-    statement = insert(BlockLexicalRecordModel).values(rows)
+    statement = insert(BlockLexicalRecordModel)
     recorded_version = col(BlockLexicalRecordModel.projected_block_updated_at)
     can_replace = recorded_version.is_distinct_from(
       statement.excluded.projected_block_updated_at
@@ -492,10 +493,36 @@ class LexicalRepository(Repository):
       },
       where=can_replace,
     )
-    written = await self._session.scalars(
-      write.returning(col(BlockLexicalRecordModel.block))
+    return await self._write_batch(write, rows)
+
+  async def _write_batch(self, write: Insert, rows: list[dict[str, typing.Any]]) -> int:
+    """Isolate a PostgreSQL tsvector overflow without truncating searchable text."""
+
+    async def execute(batch: list[dict[str, typing.Any]]) -> int:
+      written = await self._session.scalars(
+        write.values(batch).returning(col(BlockLexicalRecordModel.block))
+      )
+      return len(written.all())
+
+    try:
+      async with self._session.begin_nested():
+        return await execute(rows)
+    except DBAPIError as error:
+      if getattr(error.orig, "sqlstate", None) != "54000" or "tsvector" not in str(
+        error.orig
+      ):
+        raise
+
+    if len(rows) == 1:
+      # The trigram indexes still cover the entire label and body. Only
+      # PostgreSQL's additional token ranking is unavailable for this row.
+      return await execute(
+        [{**rows[0], "search_vector": sqlalchemy.func.to_tsvector("simple", "")}]
+      )
+    middle = len(rows) // 2
+    return await self._write_batch(write, rows[:middle]) + await self._write_batch(
+      write, rows[middle:]
     )
-    return len(written.all())
 
   @classmethod
   def _word_substrings(cls, normalized: str):

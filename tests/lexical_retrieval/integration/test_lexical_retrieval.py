@@ -763,3 +763,21 @@ def test_filename_survives_a_failed_read_and_content_recovers_automatically(
   assert async_runner.run(read_labels([snapshot])) == {file.id: "观测报表.csv"}
   snapshot.updated_at += datetime.timedelta(seconds=1)
   assert async_runner.run(read_labels([snapshot])) == {}
+
+
+def test_large_vocabulary_keeps_tail_and_adjacent_records_searchable(async_runner, request):
+  _reset()
+  request.addfinalizer(_reset)
+  register_core_resolvers()
+  # A PostgreSQL tsvector has a 1 MiB limit even for a document smaller than 1 MiB.
+  large = _text(" ".join(f"word{i}" for i in range(80_000)) + " 档案最后一行")
+  small = _text("另一份短笔记")
+
+  async def scenario():
+    report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
+    assert (report.indexed, report.failed) == (2, 0)
+    for query, expected in (("word1 最后一行", large), ("短笔记", small)):
+      result = await LexicalRetrievalManager.retrieve_local(query)
+      assert [hit.block.id for hit in result.matches] == [expected]
+
+  async_runner.run(scenario())
