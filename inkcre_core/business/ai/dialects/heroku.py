@@ -30,6 +30,8 @@ from ..main import AIManager
 from ..telemetry import record_response_usage
 
 MODEL = "cohere-embed-multilingual"
+# Heroku accepts the add-on model name but may report the underlying Bedrock ID.
+_RECEIPT_MODELS = {MODEL, "cohere.embed-multilingual-v3"}
 _MAX_BATCH = 96
 _MAX_BYTES = 480
 # Heroku Inference, 2026-12. USD 0.10 per million input tokens, Embed v3
@@ -234,7 +236,7 @@ def _request(
     except pydantic.ValidationError:
       raise AIOutputContractError("Invalid Heroku embedding response") from None
     if (
-      result.model != MODEL
+      result.model not in _RECEIPT_MODELS
       or result.usage.prompt_tokens != result.usage.total_tokens
       or sorted(item.index for item in result.data) != list(range(len(inputs)))
     ):
