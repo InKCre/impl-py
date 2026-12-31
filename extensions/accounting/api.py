@@ -59,6 +59,7 @@ from .records import (
 api = APIRouter()
 Key = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200, min_length=1)]
 Format = Literal["json", "csv", "xlsx"]
+type ReceiptInput = Input | Data | int | bool | None
 type Operation = Callable[[Graph], Awaitable[Data]]
 
 
@@ -66,14 +67,18 @@ def failure(error: Problem):
   return JSONResponse(status_code=error.status, content={"issues": error.issues})
 
 
-async def mutate(
+async def _write(
   operation: Operation,
-  *,
+  book: int | None,
   scope: str,
   key: str | None,
-  args: object = None,
-  book: int | None = None,
+  args: ReceiptInput = None,
 ):
+  """Serialize a write that creates or loads its own book. Use mutate_book otherwise."""
+  if book is not None:
+    scope = f"books/{book}/{scope}"
+  if key is not None and isinstance(args, Input):
+    args = args.model_dump(mode="json", exclude_unset=True)
   identity = fingerprint({"scope": scope, "key": key}) if key is not None else None
   digest = fingerprint({"args": args}) if identity is not None else None
   try:
@@ -81,7 +86,6 @@ async def mutate(
       graph = Graph(uow)
       if book is not None:
         await graph.lock_book(book)
-        await graph.block(book, "book")
       if identity is not None:
         # A book-scoped receipt is already serialized by its book lock.
         if book is None:
@@ -90,6 +94,9 @@ async def mutate(
           (resolver("request"),), "identity", (identity,)
         )
         if rows:
+          # Replay skips the operation and therefore its book check.
+          if book is not None:
+            await graph.block(book, "book")
           receipt = content(rows[0])
           if receipt["digest"] != digest:
             fail("Idempotency-Key", "key was already used with different input", 409)
@@ -121,17 +128,13 @@ async def read[T](
 
 
 def mutate_book(
-  operation: Operation, book: int, scope: str, key: str | None, body: Input | None = None
+  operation: Operation, book: int, scope: str, key: str | None, args: ReceiptInput = None
 ):
-  return mutate(
-    operation,
-    book=book,
-    scope=f"books/{book}/{scope}",
-    key=key,
-    args=body.model_dump(mode="json", exclude_unset=True)
-    if body is not None and key is not None
-    else None,
-  )
+  async def checked(graph: Graph):
+    await graph.block(book, "book")
+    return await operation(graph)
+
+  return _write(checked, book, scope, key, args)
 
 
 def change[T: Input, **P](
@@ -154,10 +157,10 @@ def change_bill[T: bills.BillBook](
   scope: str, key: str | None, request: T, operation: Callable[[Graph, T], Awaitable[Data]]
 ):
   # Bill receipts include the path book and all normalized defaults, even on nested rules.
-  return mutate(
+  return mutate_book(
     lambda graph: operation(graph, request),
     book=request.book,
-    scope=f"books/{request.book}/bills/{scope}",
+    scope=f"bills/{scope}",
     key=key,
     args=request.model_dump(mode="json") if key is not None else None,
   )
@@ -178,8 +181,9 @@ async def list_templates():
 
 @api.post("/books")
 async def create_book(body: Book, key: Key = None):
-  return await mutate(
+  return await _write(
     lambda graph: catalog.create_book(graph, body),
+    book=None,
     scope="books",
     key=key,
     args=body.model_dump(mode="json"),
@@ -203,12 +207,12 @@ async def update_book(book: ID, body: BookSettings, key: Key = None):
 
 @api.post("/books/{book}/templates/{template}")
 async def install(book: ID, template: str, definitions_only: bool = True, key: Key = None):
-  return await mutate(
+  return await mutate_book(
     lambda graph: catalog.install_template(
       graph, book, template, definitions_only=definitions_only
     ),
     book=book,
-    scope=f"books/{book}/templates/{template}",
+    scope=f"templates/{template}",
     key=key,
     args=definitions_only,
   )
@@ -512,8 +516,12 @@ async def rebuild_period_summary(book: ID, period: str, key: Key = None):
 
 @api.post("/books/{book}/periods/{period}/profit-transfer")
 async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
-  return await change(
-    book, f"periods/{period}/profit-transfer", key, body, journal.profit_transfer, period
+  return await _write(
+    lambda graph: journal.profit_transfer(graph, book, body, period),
+    book,
+    f"periods/{period}/profit-transfer",
+    key,
+    body,
   )
 
 
@@ -621,8 +629,13 @@ async def report(  # noqa: PLR0913
 
 
 @api.post("/books/{book}/reports/{definition}/issue")
-async def issue(
-  book: ID, definition: ID, period: str, key: Key = None, include_drafts: bool = False
+async def issue(  # noqa: PLR0913
+  book: ID,
+  definition: ID,
+  period: str,
+  key: Key = None,
+  include_drafts: bool = False,
+  previous: ID | None = None,
 ):
   if include_drafts:
     return failure(
@@ -630,11 +643,12 @@ async def issue(
         422, {"field": "include_drafts", "message": "draft previews cannot be issued"}
       )
     )
-  return await mutate_book(
-    lambda graph: reports.issue_report(graph, book, definition, period),
+  return await _write(
+    lambda graph: reports.issue_report(graph, book, definition, period, previous=previous),
     book,
     f"reports/{definition}/{reports.canonical_period(period)}/issue",
     key,
+    previous,
   )
 
 

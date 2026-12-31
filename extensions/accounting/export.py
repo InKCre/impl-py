@@ -109,23 +109,18 @@ def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
 
   def render(row: Data):
     semantics = row_semantics(definition, row["key"]) | row
-    has_comparison = report.get("comparison_basis") != "missing_recorded_activity" and (
-      not prior_year or row["key"] in prior_year["rows"]
-    )
-
-    def amount(field: str):
-      if not has_comparison and field.startswith("comparison"):
-        return None
-      return row.get(field)
+    # Issued snapshots predating sparse comparisons stored placeholder zeroes.
+    if report.get("comparison_basis") == "missing_recorded_activity":
+      row = {key: value for key, value in row.items() if not key.startswith("comparison")}
 
     return [
       *metadata,
       row["key"],
       row["label"],
-      *map(amount, amounts),
+      *map(row.get, amounts),
       semantics["role"],
       semantics.get("line_number"),
-      *map(amount, difference_fields),
+      *map(row.get, difference_fields),
       *export_scope.values(),
     ]
 

@@ -454,6 +454,8 @@ async def review_draft(graph: Graph, book: int, body: DraftReview, tx: int) -> D
   previous = header["state"]
   if previous == body.state:
     fail("state", "draft is already in this state", 409, state=previous)
+  if previous == "excluded" and header["kind"] == "profit_transfer":
+    await require_transfer_slot(graph, book, header["date"])
   header["state"] = body.state
   header.setdefault("review_history", []).append(
     {
@@ -881,9 +883,26 @@ async def transfer_lines(
   return amounts
 
 
-async def profit_transfer(
-  graph: Graph, book: int, body: Transfer, key: str, *, reject_pending: bool = False
-) -> Data:
+async def require_transfer_slot(graph: Graph, book: int, day: str) -> None:
+  """One outstanding closing proposal per book and month, across all callers."""
+  transfers = await graph.uow.blocks.incoming_json_fields(
+    book,
+    edge("book"),
+    resolver("transaction"),
+    filters=(("date", "eq", day), ("kind", "eq", "profit_transfer")),
+    fields=("state",),
+  )
+  for item in transfers:
+    if item["state"] in ("draft", "held"):
+      fail(
+        "period",
+        "review the existing profit transfer draft before regenerating",
+        409,
+        transaction_id=item["id"],
+      )
+
+
+async def profit_transfer(graph: Graph, book: int, body: Transfer, key: str) -> Data:
   _, last = period_bounds(key)
   context = await load_book(graph, book, ids=(body.account_id,))
   account = content(require_node(context.nodes, body.account_id, "account", book).block)
@@ -891,28 +910,7 @@ async def profit_transfer(
     fail("account_id", "profit transfer requires an active postable equity account")
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
-  if reject_pending:
-    pending = [
-      item
-      for state in ("draft", "held")
-      for item in await graph.uow.blocks.incoming_json_fields(
-        book,
-        edge("book"),
-        resolver("transaction"),
-        filters=(
-          ("state", "eq", state),
-          ("date", "eq", last.isoformat()),
-          ("kind", "eq", "profit_transfer"),
-        ),
-      )
-    ]
-    if pending:
-      fail(
-        "period",
-        "review the existing profit transfer draft before regenerating",
-        409,
-        transaction_id=pending[0]["id"],
-      )
+  await require_transfer_slot(graph, book, last.isoformat())
   amounts = await transfer_lines(graph, context, key, body.account_id)
   if not amounts:
     return {"period": key, "lines": []}

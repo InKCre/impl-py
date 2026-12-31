@@ -112,6 +112,7 @@ async def test_migration_trial_via_mcp(monkeypatch, empty_graph):
     assert normal["scope"]["fiscal_opening_basis"] == "recorded_movements_only"
     assert normal["scope"]["first_posted_date"] == "2026-05-01"
     assert normal["comparison_basis"] == "missing_recorded_activity"
+    assert all(row.get("comparison") is None for row in normal["rows"])
     archived_sheet = await mcp.query(
       f"accounting_report({sheet | {'prior_year': sheet_archive}!r})"
     )
@@ -180,6 +181,8 @@ async def test_migration_trial_via_mcp(monkeypatch, empty_graph):
     assert rows(compared)["32"]["value"] == "15"
     assert rows(compared)["32"]["comparison"] == "20"
     assert compared["comparison_basis"] == "sourced_prior_year"
+    for row in compared["rows"]:
+      assert row.get("comparison") == archive["rows"].get(row["key"])
     wrong = {**archive, "rows": {**archive["rows"], "32": "21"}}
     await mcp.query(f"accounting_report({income | {'prior_year': wrong}!r})", error=True)
     unbalanced = {**opening, "balances": opening["balances"][:1]}

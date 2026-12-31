@@ -316,9 +316,7 @@ async def export_issued_report(graph: ProgramGraph, args: IssuedExport):
 
 
 async def profit_transfer(graph: ProgramGraph, args: ProfitTransfer):
-  draft = await journal.profit_transfer(
-    graph, args.book, args.body, args.period, reject_pending=True
-  )
+  draft = await journal.profit_transfer(graph, args.book, args.body, args.period)
   return draft if draft["lines"] else None
 
 
@@ -419,7 +417,8 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       TrialBalance,
       balances,
       "Use include_drafts=True for a non-posting trial with draft differences and "
-      "exclusions. Supply opening_trial for a sourced, balanced opening on or before "
+      "exclusions. Unposted transfers are excluded. Supply opening_trial for a sourced, "
+      "balanced opening on or before "
       "start. Inspect fiscal_opening_basis and first_posted_date for first-year "
       "coverage.",
     ),
@@ -451,8 +450,9 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       ReportQuery,
       Report,
       report_preview,
-      "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY. Check scope and issue_blockers. Use "
-      "include_drafts=True for a trial that cannot be issued. Supply opening_trial with"
+      "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY. Check scope and issue_blockers. "
+      "include_drafts=True excludes unposted transfers and prevents issuance. "
+      "Supply opening_trial with"
       " full signed opening balances at the fiscal year start. For annual flow or "
       "fiscal opening statements prior_year can supply all archive rows. Check "
       "comparison_basis; missing_recorded_activity means the comparison is unknown.",
@@ -501,7 +501,7 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       VoucherRecord | None,
       profit_transfer,
       "YYYY-MM and a postable equity account. Review the cumulative transfer draft before "
-      "accounting_post. None if no balance.",
+      "accounting_post. None if no balance. Unposted transfers never enter draft trials.",
     ),
     write(
       "close_period",

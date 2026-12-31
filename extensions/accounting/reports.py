@@ -3,7 +3,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 import re
-from typing import Literal
 
 from .catalog import BookContext, load_book
 from .domain import (
@@ -645,10 +644,6 @@ async def preview(  # noqa: PLR0913
     if mode
     else None
   )
-  spans = [span]
-  if compared and compared[1:] != span:
-    spans.append(compared[1:])
-
   activity = await voucher_activity(graph, book, span[1])
   fiscal_start = fiscal_start_for(span[0], context.settings["fiscal_start_month"])
   if opening_trial is not None:
@@ -672,8 +667,41 @@ async def preview(  # noqa: PLR0913
     archived = await archived_comparison(
       graph, context, definition, prior_year, prior_span, activity
     )
-  details, history = await collect_details(graph, context, definition, spans, trace=trace)
   selection = await select_drafts(graph, book, span[1]) if include_drafts else None
+  comparison: Data = {}
+  compare_span = None
+  if compared is not None:
+    label, first, last = compared
+    scope = voucher_scope(activity, context.periods, first, last, selection)
+    comparison["comparison"] = {"label": label, "start": first, "end": last}
+    comparison["comparison_scope"] = scope
+    opening = mode == "fiscal-opening"
+    if opening and opening_trial is not None:
+      scope["opening_trial"] = opening_metadata(opening_trial)
+      scope["balance_basis"] = "sourced_opening_trial"
+      comparison["comparison_basis"] = "sourced_opening_trial"
+      compare_span = (first, last)
+    if prior_year is not None:
+      comparison["prior_year"] = prior_year.model_dump(mode="json")
+      comparison["comparison_basis"] = "sourced_prior_year"
+    elif compare_span is None:
+      recorded = scope["period"]["posted"] or (opening and scope["opening"]["posted"])
+      if recorded or (
+        selection
+        and any(
+          doc["date"] <= last and (opening or doc["date"] >= first)
+          for doc, _, _ in selection.included
+        )
+      ):
+        comparison["comparison_basis"] = "recorded_activity"
+        compare_span = (first, last)
+      else:
+        comparison["comparison_basis"] = "missing_recorded_activity"
+
+  spans = [span]
+  if compare_span and compare_span != span:
+    spans.append(compare_span)
+  details, history = await collect_details(graph, context, definition, spans, trace=trace)
 
   async def calculate(current: DateRange) -> Data:
     data = details[current]
@@ -782,72 +810,41 @@ async def preview(  # noqa: PLR0913
     report["value_label"] = "本年累计金额"
   elif mode:
     report["value_label"] = "本季金额" if "-Q" in period else "本月金额"
-  if compared is not None:
-    label, first, last = compared
-    report["comparison"] = {"label": label, "start": first, "end": last}
-    scope = report["comparison_scope"] = voucher_scope(
-      activity, context.periods, first, last, selection
-    )
-    if archived is not None:
-      assert prior_year is not None
-      if opening_trial is not None and mode == "fiscal-opening":
-        other = await calculate((first, last))
-        mismatches = [
-          {"row": row["key"], "opening": row["value"], "archive": archived[row["key"]]}
-          for row in other["rows"]
-          if row["key"] in archived
-          and Fraction(row["value"]) != Fraction(archived[row["key"]])
-        ]
-        if mismatches:
-          fail(
-            "prior_year.rows",
-            "archived closing amounts differ from the supplied opening trial",
-            problems=mismatches,
-          )
-      report["prior_year"] = prior_year.model_dump(mode="json")
-      report["comparison_basis"] = "sourced_prior_year"
-      for row in report["rows"]:
-        row["comparison"] = archived.get(row["key"], "0")
-    else:
-      other = report if (first, last) == span else await calculate((first, last))
-      totals = {row["key"]: row for row in other["rows"]}
-      opening_comparison = opening_trial is not None and mode == "fiscal-opening"
-      relevant = (
-        [scope["period"], scope["opening"]]
-        if mode == "fiscal-opening"
-        else [scope["period"]]
-      )
-      has_activity = any(counts["posted"] for counts in relevant) or bool(
-        selection
-        and any(
-          doc["date"] <= last and (mode == "fiscal-opening" or doc["date"] >= first)
-          for doc, _, _ in selection.included
+  report.update(comparison)
+  if archived is not None:
+    if compare_span:
+      other = await calculate(compare_span)
+      mismatches = [
+        {"row": row["key"], "opening": row["value"], "archive": archived[row["key"]]}
+        for row in other["rows"]
+        if row["key"] in archived
+        and Fraction(row["value"]) != Fraction(archived[row["key"]])
+      ]
+      if mismatches:
+        fail(
+          "prior_year.rows",
+          "archived closing amounts differ from the supplied opening trial",
+          problems=mismatches,
         )
-      )
-      report["comparison_basis"] = (
-        "sourced_opening_trial"
-        if opening_comparison
-        else "recorded_activity"
-        if has_activity
-        else "missing_recorded_activity"
-      )
-      if opening_comparison:
-        assert opening_trial is not None
-        scope["opening_trial"] = opening_metadata(opening_trial)
-        scope["balance_basis"] = "sourced_opening_trial"
-      for row in report["rows"]:
-        compared_row = totals[row["key"]]
-        row["comparison"] = compared_row["value"]
-        if "opening_trial_difference" in compared_row:
-          row["comparison_opening_trial_difference"] = compared_row[
-            "opening_trial_difference"
-          ]
-        if selection is not None:
-          row["comparison_draft_difference"] = compared_row["draft_difference"]
-      if trace:
-        report["comparison_trace"] = other["trace"]
-      if other is not report and report["comparison_basis"] != "missing_recorded_activity":
-        report["checks"].extend({**item, "scope": "comparison"} for item in other["checks"])
+    for row in report["rows"]:
+      if row["key"] in archived:
+        row["comparison"] = archived[row["key"]]
+  elif compare_span:
+    other = report if compare_span == span else await calculate(compare_span)
+    totals = {row["key"]: row for row in other["rows"]}
+    for row in report["rows"]:
+      compared_row = totals[row["key"]]
+      row["comparison"] = compared_row["value"]
+      if "opening_trial_difference" in compared_row:
+        row["comparison_opening_trial_difference"] = compared_row[
+          "opening_trial_difference"
+        ]
+      if selection is not None:
+        row["comparison_draft_difference"] = compared_row["draft_difference"]
+    if trace:
+      report["comparison_trace"] = other["trace"]
+    if other is not report:
+      report["checks"].extend({**item, "scope": "comparison"} for item in other["checks"])
   set_readiness(report)
   return report
 
@@ -891,6 +888,10 @@ async def issued_reports(graph: Graph, book: int, period: str) -> list[Data]:
   """Return receipts newest first, without copying the saved voucher traces."""
   period = canonical_period(period)
   window(view(await graph.block(book, "book")), period)
+  return await _receipts(graph, book, period)
+
+
+async def _receipts(graph: Graph, book: int, period: str) -> list[Data]:
   receipts = await graph.uow.blocks.incoming_json_fields(
     book,
     edge("book"),
@@ -908,7 +909,7 @@ async def issue_report(
   identity: int,
   period: str,
   *,
-  previous: int | None | Literal["any"] = "any",
+  previous: int | None = None,
 ) -> Data:
   report = await preview(graph, book, identity, period, trace=True)
   if not report["can_issue"]:
@@ -920,16 +921,12 @@ async def issue_report(
       issue_blockers=report["issue_blockers"],
       scope=report["scope"],
     )
-  # REST can replay by Idempotency-Key. Programs instead name the issue they reviewed.
-  if previous != "any":
-    receipts = await issued_reports(graph, book, report["period"])
-    latest = next(
-      (item["id"] for item in receipts if item["definition"]["id"] == identity), None
-    )
-    if previous != latest:
-      fail(
-        "previous", "check the latest issued report before reissuing", 409, latest=latest
-      )
+  receipts = await _receipts(graph, book, report["period"])
+  latest = next(
+    (item["id"] for item in receipts if item["definition"]["id"] == identity), None
+  )
+  if previous != latest:
+    fail("previous", "check the latest issued report before reissuing", 409, latest=latest)
   report["issued_at"] = datetime.now(UTC).isoformat()
   record = await graph.add("report", report)
   await graph.links(

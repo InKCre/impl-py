@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from csv import reader
 from functools import partial
 from fractions import Fraction
 from io import BytesIO
@@ -270,23 +271,37 @@ def annual_checks(peer, evidence):
 
   from openpyxl import load_workbook  # pyrefly: ignore [missing-import, untyped-import]
 
-  for identity in ids.values():
+  periods = [(identity, "2026") for identity in ids.values()]
+  periods.append((ids["income-statement"], "2026-12"))
+  for identity, period in periods:
     path = f"{base}/reports/{identity}"
-    preview = peer.get(path, params={"period": "2026"})
-    issued = peer.post(path + "/issue", params={"period": "2026"})
+    preview = peer.get(path, params={"period": period})
+    issued = peer.post(path + "/issue", params={"period": period})
     issued_path = f"{base}/issued-reports/{issued['id']}"
     assert peer.get(issued_path)["rows"] == issued["rows"] == preview["rows"]
     csv = peer.call("GET", issued_path, params={"format": "csv"})
     assert csv.content.startswith(b"\xef\xbb\xbfbook,period,definition,version")
+    csv_rows = list(reader(csv.content.decode("utf-8-sig").splitlines()))[1:]
     xlsx = peer.call("GET", issued_path, params={"format": "xlsx"})
     with closing(load_workbook(BytesIO(xlsx.content), read_only=True)) as workbook:
       rows = list(workbook["报表"].values)[1:]
-      columns = ("value", "comparison") if preview.get("comparison") else ("value",)
-      assert len(rows) == len(issued["rows"])
+      assert len(csv_rows) == len(rows) == len(issued["rows"])
+      columns = ["value"]
+      if period == "2026-12":
+        assert issued["comparison_basis"] == "recorded_activity"
+        assert report_rows(issued, "comparison")["32"] == 1600
+        columns.append("comparison")
+      elif identity != ids["trial-balance"]:
+        assert issued["comparison_basis"] == "missing_recorded_activity"
+        assert "comparison_trace" not in issued
+        assert all("comparison" not in row for row in issued["rows"])
+        assert all(row[7] is None for row in rows)
+        assert all(row[7] == "" for row in csv_rows)
       for index, column in enumerate(columns, start=6):
+        expected = report_rows(issued, column, trace=True)
         assert all(isinstance(r[index], (int, float)) for r in rows)
-        amounts = {r[4]: Fraction(str(r[index])) for r in rows}
-        assert amounts == report_rows(issued, column, trace=True)
+        assert {r[4]: Fraction(str(r[index])) for r in rows} == expected
+        assert {r[4]: Fraction(r[index]) for r in csv_rows} == expected
   print("全年手算账例、四张表三种格式、逐行溯源和定稿核对通过")
   return general
 

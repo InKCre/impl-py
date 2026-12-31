@@ -42,7 +42,7 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 通过 `query_extensions` 核对期间、凭证和报表。生成结转草稿、记账、月结和定稿都需要 Sink 写权限，通过 `run_extension_action` 执行。每次写入的 `summary` 应说明账簿、期间和具体操作。
 
-1. 用 `accounting_period_status` 确认该月可以记账，用 `accounting_vouchers` 和 `accounting_balances` 检查截至月末的草稿和余额。调用 `accounting_profit_transfer({"book": book, "period": "2026-02", "body": {"account_id": equity, "actor": "制单人"}})`，其中 `equity` 是该账簿可记账的权益科目 ID。系统按截至月末的累计损益余额生成结转草稿，无余额时返回 `None`。同月已有结转草稿时，错误会给出 `transaction_id`，用 `accounting_voucher` 取回。
+1. 用 `accounting_period_status` 确认该月可以记账，用 `accounting_vouchers` 和 `accounting_balances` 检查截至月末的草稿和余额。调用 `accounting_profit_transfer({"book": book, "period": "2026-02", "body": {"account_id": equity, "actor": "制单人"}})`，其中 `equity` 是该账簿可记账的权益科目 ID。系统按截至月末的累计损益余额生成结转草稿，无余额时返回 `None`。同月已有待审或暂缓的结转草稿时，错误会给出 `transaction_id`，用 `accounting_voucher` 取回。要重新生成，先明确排除原草稿。旧账有多份时逐份复核，已排除的结转也不能与另一份待审或暂缓的结转同时恢复。
 2. 展示借贷分录并复核后，调用 `accounting_post` 记账。待核实或需排除的草稿，使用 `accounting_review_draft`，在 `body` 中提供 `state`（`held` 暂缓、`excluded` 排除、`draft` 恢复）、`reason`、`actor`。复核记录保留决定时间及凭据。暂缓和排除的凭证占用本账簿的来源引用，不参与记账或重新推荐。暂缓的草稿需恢复或明确排除后才能月结。补件或更改摘要时用 `accounting_patch_draft`，在 `body` 中传 `append_evidence`（账单行或原始资料的块 ID）或 `memo`。仅未经复核且无核对入边的误建草稿可用 `accounting_delete_draft` 物理删除。确认月结时调用 `accounting_close_period({"book": book, "period": "2026-02", "body": {"reason": "二月复核完成", "actor": "复核人"}})`。这会锁定该月及以前的记账日期。可用 `accounting_period_status` 回查 `closed`、`accepts_postings` 和操作记录 `history`。
 3. 从 `accounting_report_definitions` 的轻量清单选择本账簿的报表定义，需要行规则时传 `detail=True`。用 `accounting_report` 预览，检查 `reconciliation_ok`、`scope` 和 `issue_blockers`，确认 `can_issue` 后调用 `accounting_issue_report({"book": book, "definition": definition, "period": period})`。签发时会重新核对当下的草稿和已过账数据。定稿和月结是独立操作，`scope.period_closed` 会提示该期间是否已锁定。签发成功返回定稿 ID、时间、期间和定义版本。
 4. 结果不确定时，用 `accounting_issued_reports({"book": book, "period": period})` 查阅从新到旧的定稿回执。只有明确需要另行定稿时，才在定稿请求中将 `previous` 设为同期间、同定义的最新定稿 ID。旧版仍然可读。
@@ -50,11 +50,11 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 `scope.opening` 和 `scope.period` 分别统计期初之前和期间以内的已过账、普通草稿、暂缓和明确排除凭证。比较列有单独的 `comparison_scope`，例如季报利润表的本年累计金额。若 `opening_status` 为 `no_prior_posted_activity`，说明账中缺少期初之前的过账记录，需要核对实际期初，系统无法据此确认真实期初为零。普通草稿和暂缓未处理时不能签发。明确排除的凭证不会参与计算。完全缺少已过账记录的范围也不能签发，有往期已过账记录的无活动期间可以签发。
 
-年结复核可在 `accounting_report` 或 `accounting_balances` 传 `include_drafts=True`，将基币金额和数量完整的普通草稿纳入试算。`scope.included_draft_ids` 和 `scope.excluded_drafts` 列出纳入及排除的草稿，`draft_difference` 表示相对已过账金额的变化。试算无写入操作，不能签发。REST 的 `reports/{definition}` 和 `ledgers/trial-balance` 也支持 `include_drafts=true`。`accounting_export` 和报表 REST 入口可以导出试算，文件名带 `-trial`，金额及比较列的草稿差额、来源口径和核对状态一并列出。XLSX 的“检查”和“口径”工作表提供完整核对信息，MCP 下载结果及 REST 导出响应也提供勾稽状态。
+年结复核可在 `accounting_report` 或 `accounting_balances` 传 `include_drafts=True`，将基币金额和数量完整的普通草稿纳入试算。`scope.included_draft_ids` 和 `scope.excluded_drafts` 列出纳入及排除的草稿，`draft_difference` 表示相对已过账金额的变化。自动结转反映截至指定月末的累计损益，多月草稿相加会重复计入。待审的自动结转列为 `unposted_transfer`，只在过账后影响余额。暂缓、排除的草稿仍分别列为 `held`、`excluded`。试算无写入操作，不能签发。REST 的 `reports/{definition}` 和 `ledgers/trial-balance` 也支持 `include_drafts=true`。`accounting_export` 和报表 REST 入口可以导出试算，文件名带 `-trial`，金额及比较列的草稿差额、来源口径和核对状态一并列出。XLSX 的“检查”和“口径”工作表提供完整核对信息，MCP 下载结果及 REST 导出响应也提供勾稽状态。
 
 小企业模板的三个主表按财政部附录第 74–75、78、82 页的 25 项勾稽关系逐列核对。例如利润表第 22 行营业外收入应大于等于第 23 行政府补助。`checks` 中的 `line`、`operator`、`terms` 标明涉及的行次及公式，`left_value` 和 `right_value` 为公式两侧金额，包含关系的 `difference` 是不足额（合格为零）。不满足的勾稽关系会阻止签发，预览和导出仍可用于定位及复核。`rows` 中的 `role` 区分正式报表项目（`statement`，包含“其中”明细）、计算中间项（`calculation`）、诊断项目（`diagnostic`）及试算平衡表的科目（`account`），小企业正式行另有 `line_number` 对应附录行次。 [小企业会计准则附录](https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852734144.pdf)
 
-首年迁移复核时，`scope.first_posted_date` 给出首笔已过账凭证的日期。`scope.fiscal_opening_basis` 为 `recorded_movements_only` 时，本会计年度的报表余额仅由账内变动累计，须自行核实是否缺失年初余额；`recorded_history` 表示年初前有账内活动，仍须核对历史资料完整性。`comparison_basis=missing_recorded_activity` 表示比较期间无已纳入计算的账内活动，JSON 中保留原数值字段，表格比较列留空。
+首年迁移复核时，`scope.first_posted_date` 给出首笔已过账凭证的日期。`scope.fiscal_opening_basis` 为 `recorded_movements_only` 时，本会计年度的报表余额仅由账内变动累计，须自行核实是否缺失年初余额；`recorded_history` 表示年初前有账内活动，仍须核对历史资料完整性。`comparison_basis=missing_recorded_activity` 表示比较期间无已纳入计算的账内活动，此时保留比较期间和口径，REST 新报表省略行的 `comparison` 及相应差额和追溯，助手返回的金额为空，CSV、XLSX 也留空。有依据且金额为零时仍显示零。归档只提供正式行的，内部计算行不补零。读取旧定稿或重放旧回执时可能仍有占位的 `"0"`，先检查 `comparison_basis`。
 
 可从已经核对的原始科目余额表或上年报表录入临时试算基数。调用 `accounting_report` 时传入 `opening_trial={"date":"2026-01-01","evidence":[来源Block ID],"balances":[{"account_id":科目ID,"balance":"100.00"},{"account_id":科目ID,"balance":"-100.00"}]}`。填写本会计年度第一天的全部已有余额（借方正数、贷方负数），外币同时填写有符号的 `quantity`，往来科目须按 `party_id` 细分。年初基数适用于该年度的全年、各季度和各月份，年初前已存在凭证或同一来源已绑定凭证时会拒绝试算。`accounting_balances` 也接受 `opening_trial`，须指定 `start`，且基数日期不得晚于 `start`。年度利润表、现金流量表以及资产负债表的年初比较列可另传 `prior_year={"period":"2025","definition_version":1,"evidence":[来源Block ID],"rows":{正式行编号:金额字符串}}`，所有正式行须完整（包含确认为零的行），并通过报表勾稽验证；比较期已有凭证时拒绝重复补入。资产负债表同时传入科目级期初和归档行时，二者数值须一致。单独传入归档行仅填充比较列，不改变本年余额。试算不写账、不产生可签发财务报表。`scope.opening_trial`、`prior_year` 保留输入来源和数据，`opening_trial_difference` 表示相对未补入基数的报表行变化。
 
@@ -151,12 +151,14 @@ accounting_bill_preview(args)
 | `POST …/transactions/{tx}/review` | 暂缓（`held`）、排除（`excluded`）或恢复（`draft`），需填写 `state`、`reason`、`actor`，返回含 `review_history` 的凭证 |
 | `…/transactions/{tx}/evidence` | 以 `block_id` 关联已有资料，`DELETE /evidence/{block}` 解除关联 |
 | `/books/{book}/settlements` | 指定收款分录、往来分录和金额进行核销，`POST /{id}/revoke` 按理由撤销 |
-| `/books/{book}/periods/{YYYY-MM}` | 读期间状态。`closed` 表示该月自身已结账，`accepts_postings` 表示该月能否记账，后续月份结账后也为否。`POST /profit-transfer` 生成结转草稿，审核后记账。`POST /close`、`/reopen` 结账或按理由反结账 |
+| `/books/{book}/periods/{YYYY-MM}` | 读期间状态。`closed` 表示该月自身已结账，`accepts_postings` 表示该月能否记账，后续月份结账后也为否。`POST /profit-transfer` 生成结转草稿，审核后记账。同月已有待审或暂缓的结转，返回 409 和 `issues[0].transaction_id`。`POST /close`、`/reopen` 结账或按理由反结账 |
 | `…/periods/{YYYY-MM}/rebuild-summary` | 从该月已记账凭证重建月度汇总 |
 | `/books/{book}/ledgers/{kind}` | `trial-balance`、`general`、`detail`、`journal`、`open-items`。按需指定 `start`、`end`、`account` 和分页 |
 | `/books/{book}/report-definitions` | 读取、新建及改版 |
 | `/books/{book}/reports/{definition}` | `?period=2026-12&format=json` 预览，期间也可为会计季度 `2026-Q4` 或会计年度 `2026` |
 | `…/reports/{definition}/issue`、`…/issued-reports/{id}` | 检查通过后定稿，按原定义版本和数据取回。导出支持 `json`、`csv`、`xlsx` |
+
+同一账簿、报表定义和期间的首次定稿用 `POST …/reports/{definition}/issue?period=2026`。网络中断后以原请求和原键重试。再次提交遇到 409 且 `issues[0].field` 为 `previous` 时，按 `issues[0].latest` 取回定稿核对。`2026Q1` 和 `2026-Q1` 算同一季度。确认另出一版时用新键，并在查询串追加 `&previous=最新定稿ID`。不会覆盖原件，若已有更新版本须重新核对。
 
 凭证可填写来源编号 `reference`，例如 `wechat:4200001234`。同一账簿内每个编号只能录入一次，重复时返回 `409` 和已有凭证的 ID。建议以来源名称作前缀，避免不同机构的编号相同。凭证作废或被冲销、草稿被删除后，编号可以重新使用。修改草稿时省略 `reference` 会保留原编号，传 `null` 可清除。从 GnuCash 迁来的旧凭证使用交易 GUID，没有该来源编号。
 

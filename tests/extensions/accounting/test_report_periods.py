@@ -124,6 +124,19 @@ async def test_quarterly_statements_and_issued_snapshot(empty_graph):
       f"{income}/issue", params={"period": "2026-Q4"}, headers=headers
     )
     assert retry.json()["id"] == issued["id"]
+    # A retry and a deliberate replacement after reviewing a snapshot differ.
+    path = f"{income}/issue"
+    again = {**params, "previous": issued["id"]}
+    assert (await client.post(path, params=again, headers=headers)).status_code == 409
+    conflict = await client.post(path, params=params)
+    assert (
+      conflict.status_code == 409 and conflict.json()["issues"][0]["latest"] == issued["id"]
+    )
+    replacement = (await client.post(path, params=again)).json()
+    stale = await client.post(path, params=again)
+    assert (
+      stale.status_code == 409 and stale.json()["issues"][0]["latest"] == replacement["id"]
+    )
     # A change in the fiscal calendar affects new previews only.
     changed = await client.patch(
       f"http://test/books/{book}", json={"fiscal_start_month": 1}

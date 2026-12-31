@@ -432,7 +432,17 @@ async def select_drafts(graph: Graph, book: int, end: str | None) -> DraftSelect
     fields=fields,
   )
   selection = DraftSelection([], [])
-  async for doc, lines, evidence in entries(graph, pending, evidence=True):
+  # Each transfer proposes the cumulative posted balance at its own cutoff.
+  # Combining two proposals in a trial would count the earlier months twice.
+  ordinary = []
+  for item in pending:
+    if is_transfer(item):
+      selection.excluded.append(
+        {"id": item["id"], "date": item["date"], "reason": "unposted_transfer"}
+      )
+    else:
+      ordinary.append(item)
+  async for doc, lines, evidence in entries(graph, ordinary, evidence=True):
     if not lines or any(
       line.get("base_value") is None or line.get("quantity") is None for line in lines
     ):
@@ -465,7 +475,7 @@ def draft_balances(
         line["side"],
         Fraction(line[amount]),
         opening=start is not None and doc["date"] < start,
-        transfer=amount != "base_value" or is_transfer(doc),
+        transfer=amount != "base_value",
       )
   return result
 

@@ -52,7 +52,7 @@ class VoucherCounts(BaseModel):
 class ExcludedTrialDraft(BaseModel):
   id: int
   date: str
-  reason: Literal["held", "excluded", "incomplete_amounts"]
+  reason: Literal["held", "excluded", "incomplete_amounts", "unposted_transfer"]
 
 
 BalanceBasis = Literal[
@@ -163,7 +163,8 @@ class ReportLine(BaseModel):
     default_factory=list, description="Account IDs directly matched by the row's rules."
   )
   comparison: str | None = Field(
-    default=None, description="Exact comparison-column amount."
+    default=None,
+    description="Exact comparison amount if supported. Missing means unknown.",
   )
   draft_difference: str | None = Field(
     default=None, description="Trial amount minus posted amount, when including drafts."

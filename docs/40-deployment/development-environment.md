@@ -114,7 +114,7 @@ docker run --rm --pull never "$(jq -er .image "$receipt")" python scripts/contai
 
 在 Python 工作树根目录运行 `pdm run test:accounting`。命令每次启动新的隔离库，在本机临时端口加载当前会计扩展源码。无需手工安装扩展或指定 Peer 凭据。加 `-s` 可看分步结果与请求日志。
 
-这项验收单独运行，无需下载外部样本。它按[全年手算账例](../../scripts/accounting/annual-example.md)核对凭证、对账、核销、结账、四张报表的逐行溯源与导出，并发记账时检查连续编号和幂等冲销。
+这项验收也随 `pdm run test:database --isolated` 和数据库 CI 运行，无需外部样本或模型。它按[全年手算账例](../../scripts/accounting/annual-example.md)核对凭证、对账、核销、结账、四张报表的逐行溯源与导出，并发记账时检查连续编号和幂等冲销。
 
 ## 隔离性能基准
 

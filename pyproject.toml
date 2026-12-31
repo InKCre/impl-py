@@ -127,7 +127,7 @@ INKCRE_TEST_GOFAKES3="$binary" python -m pytest -q tests/info_base/integration/t
 "bench:graph" = { cmd = "python scripts/benchmark_database.py --isolated {args}", help = "在临时库测量图写入和批量读取" }
 "test:database" = { cmd = "python -m scripts.database_tests {args}", help = "传 --isolated 启动临时库" }
 "test:mail" = { cmd = "python -m scripts.database_tests --mail {args}", help = "用临时库和 Dovecot 验收邮件" }
-"test:accounting" = { help = "核对会计全年账例、年结和报表导出", composite = ["test:database --isolated tests/extensions/accounting/annual.py {args}"] }
+"test:accounting" = { help = "核对会计全年账例、年结和报表导出", composite = ["test:database --isolated tests/extensions/accounting/test_annual.py {args}"] }
 "test:bill-scale" = { help = "用临时库测量 3500 行账单", env = { INKCRE_MEASURE_BILLS = "1" }, composite = ["test:database --isolated -s tests/extensions/accounting/test_bills.py::test_bill_scale_measurement {args}"] }
 "test:acceptance" = { cmd = "python -m scripts.database_tests --live tests/semantic_retrieval/acceptance {args}", help = "语义检索验收，会调用真实模型，可加 --isolated" }
 "test:organization-acceptance" = { cmd = "python -m scripts.database_tests --live tests/organization/acceptance/test_black_box.py -s {args}", help = "自动整理验收，会调用真实模型，可加 --isolated" }

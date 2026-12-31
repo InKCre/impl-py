@@ -137,6 +137,34 @@ async def test_period_status_agrees_with_posting(rest: Rest):
 
 
 @pytest.mark.database
+async def test_only_posted_transfers_enter_trials(rest: Rest):
+  await rest.post("2026-11-05", "cash", "income", "15")
+  body = {"account_id": rest.accounts["retained"]}
+  path = "/periods/2026-11/profit-transfer"
+  first = await rest("POST", path, body)
+  review = f"/transactions/{first['id']}/review"
+  decision = {"actor": "复核", "reason": "等补件"}
+  await rest("POST", review, {**decision, "state": "held"})
+  conflict = await rest("POST", path, body, status=409)
+  assert conflict["issues"][0]["transaction_id"] == first["id"]
+  await rest("POST", review, {**decision, "state": "excluded"})
+  november = await rest("POST", path, body)
+  await rest("POST", review, {**decision, "state": "draft"}, status=409)
+  december = await rest("POST", "/periods/2026-12/profit-transfer", body)
+  # Both proposals include the same sale. Only one can be posted as written.
+  trial = "/ledgers/trial-balance"
+  before = await rest("GET", trial, include_drafts=True)
+  assert {r["id"]: r["reason"] for r in before["scope"]["excluded_drafts"]} == {
+    first["id"]: "excluded",
+    november["id"]: "unposted_transfer",
+    december["id"]: "unposted_transfer",
+  }
+  await rest("POST", f"/transactions/{november['id']}/post", {})
+  after = await rest("GET", trial, include_drafts=True)
+  assert next(r["closing"] for r in after["rows"] if r["code"] == "retained") == "-15"
+
+
+@pytest.mark.database
 async def test_traces_add_up_to_every_report_row(rest: Rest):
   async with graph_uow() as uow:
     party = {"party": (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]}
