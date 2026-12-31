@@ -23,7 +23,7 @@ from inkcre_core.schemas.retrieval import (
   MediaReasonEvidence,
 )
 from .features import Sample, extract, picture
-from .maintenance import MediaReadError, original, read_samples
+from .maintenance import MediaReadError, MediaReaderUnavailable, original, read_samples
 
 
 class MediaSearchError(ValueError):
@@ -81,7 +81,7 @@ async def _samples(
       return [await asyncio.to_thread(picture, visual.jpeg, region=request.region)]
     if items:
       return items
-  except MediaReadError as error:
+  except (MediaReadError, MediaReaderUnavailable) as error:
     raise MediaSearchError(f"Media reference read failed: {error}") from None
   except Exception:
     raise MediaSearchError("Invalid or unreadable media reference") from None

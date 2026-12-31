@@ -69,13 +69,16 @@ class MediaRepository(SegmentRepository):
     )
     return rows.scalar_one_or_none() or block
 
-  async def reset(self, profile: int) -> None:
+  async def reset(self, profile: int, resolvers: list[str]) -> None:
     await self._session.execute(
       text("""
       DELETE FROM inkcre_internal.semantic_index_targets t USING inkcre.embedding_profiles p
       WHERE t.profile=p.id AND p.media AND p.id=:profile
+        AND EXISTS (
+          SELECT FROM inkcre.blocks b WHERE b.id=t.block AND b.resolver=ANY(:resolvers)
+        )
     """),
-      {"profile": profile},
+      {"profile": profile, "resolvers": resolvers},
     )
 
   async def reuse(

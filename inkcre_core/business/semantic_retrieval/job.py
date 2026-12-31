@@ -75,8 +75,9 @@ async def schedule_automatic_semantic_maintenance(
   from inkcre_core.business.media_retrieval.maintenance import kinds
 
   async with media_uow() as repo:
-    await repo.discover(kinds())
-    pending = await repo.pending()
+    readers = kinds()
+    await repo.discover(readers)
+    pending = await repo.pending(media_resolvers=list(readers))
   eligible = [p for p in pending if await SemanticRetrievalManager.can_maintain(p)]
   if not eligible:
     return False

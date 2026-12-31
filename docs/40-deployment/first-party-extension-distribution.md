@@ -124,7 +124,7 @@ Python Host SDK 0.3.25 提供 [`finish_in_thread`](../../inkcre_core/utils/threa
 
 已安装且与已导入代码一致时，启用、停用和再启用可以在当前解释器完成。扩展持有的连接和后台任务应在 `on_start_async` 与 `on_close` 中管理。服务运行中挂载 HTTP 路由不会重新执行应用的 ASGI 启动流程。
 
-[热停用](../../tests/test_extension_participation_lifecycle_races.py)先拒绝本机新收到的扩展 HTTP 请求、采集、回填、扩展 Job 与来源搜索，再等待已经接纳的工作。扩展通过 Runtime 注册的 FastAPI 路由在启动尚未确认、停用等待期间返回 503，撤回后返回 404。请求会用原实例完成响应和 FastAPI 后台任务。扩展自行创建的后台任务仍由扩展负责。若等待超出 Peer HTTP 超时预算，管理请求返回冲突，原实例继续接单。安装改写了共享环境时仍需要切换解释器。
+[热停用](../../tests/test_extension_participation_lifecycle_races.py)先拒绝本机新收到的扩展 HTTP 请求、采集、回填、扩展 Job、来源搜索和[媒体取材](../30-unit-tdd/media-retrieval.md#启用和停用)，再等待已经接纳的工作。扩展通过 Runtime 注册的 FastAPI 路由在启动尚未确认、停用等待期间返回 503，撤回后返回 404。请求会用原实例完成响应和 FastAPI 后台任务。扩展自行创建的后台任务仍由扩展负责。若等待超出 Peer HTTP 超时预算，管理请求返回冲突，原实例继续接单。安装改写了共享环境时仍需要切换解释器。
 
 若状态里出现 `Could not configure the Peer Extension Registry`，依次检查当前 Peer 的 `extension_registry_url`、部署配置 `extension.registry` 和进程的 `EXTENSION_REGISTRY_URL`。三者按此顺序取第一个已设置的值，地址只填协议、主机和可选端口，例如 `https://registry.example.org`。修正后，已安装的扩展可以再次发起启用。缺少安装包时，重新执行环境准备。冷启动的准备和加载阶段各自按需读取一次配置，注册表配置错误不会阻止选自 GitHub 的扩展独立恢复。
 

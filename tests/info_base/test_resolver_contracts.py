@@ -30,6 +30,7 @@ async def test_method_contract_follows_loaded_class(monkeypatch):
   class Second(First, rso_type="test.second.v1"):
     local_methods = First.local_methods | {"get_label"}
 
+  assert lookup(key, "read_media") is None
   assert lookup(key, "get_label") is not None
   assert lookup(Second.__rsotype__, "get_label") is None
 

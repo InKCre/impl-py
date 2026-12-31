@@ -33,6 +33,7 @@ from .contracts import (
   UnknownDraftResolverError,
   UnknownResolverError,
   UnknownResolverMethodError,
+  UnsupportedResolverCapability,
   ResolverMethodInputError,
 )
 
@@ -131,6 +132,8 @@ class _BoundRead(ResolverMethodContract):
   async def invoke(self, block: BlockModel, arguments: Mapping[str, object]) -> object:
     validated = self.validate(arguments)
     resolver = self.owner(block)
+    if self.name == "read_media" and self.owner.media_kind:
+      return await resolver.media_input()
     value = getattr(resolver, self.name)(
       **{field: getattr(validated, field) for field in self.input_model.model_fields}
     )
@@ -387,6 +390,13 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
   vector_index: typing.ClassVar[bool] = True
   media_kind: typing.ClassVar[str | None] = None
 
+  async def media_input(self) -> tuple[str, bytes] | None:
+    """A media reader may need to fetch material that has never been stored."""
+    with execution_scope(type(self)) as active:
+      if not active:
+        raise UnsupportedResolverCapability(self.__rsotype__, "media acquisition here")
+      return await self.read_media()
+
   async def read_media(self) -> tuple[str, bytes] | None:
     """Return the original through the configured storage or source reader."""
     if not self.media_kind:
@@ -414,6 +424,8 @@ class Resolver(abc.ABC, typing.Generic[SolvedContentTV, RawContentTV]):
       complete = True
       for name, function in inspect.getmembers(cls, predicate=inspect.isfunction):
         if not name.startswith(("get_", "read_")) or name in cls.local_methods:
+          continue
+        if function is Resolver.read_media and not cls.media_kind:
           continue
         try:
           methods[name] = _read_contract(cls, name, function)
