@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+from app.database_contract.migration import get_repository_heads
 from scripts.automation.production_preflight import demo_route
 from tests.delivery.command_stubs import run_script, stub
 
@@ -65,6 +66,27 @@ def test_refuse_unexpected_database_or_busy_maintenance(patch):
     demo_route(inventory() | patch)
 
 
+def test_reviewed_maintenance_can_join_known_histories_only():
+  (target,) = get_repository_heads()
+  for current in ("31284f85c9aa", "a2972297d020", "d9234cb0e825"):
+    data = inventory(current, target)
+    with pytest.raises(ValueError, match="single forward path"):
+      demo_route(data)
+    assert demo_route(data, manual=True) == "maintenance"
+
+  assert demo_route(inventory(target, target), manual=True) == "maintenance"
+  for data in (
+    inventory("31284f85c9aa", "a2972297d020"),
+    inventory("31284f85", target),
+    inventory("unknown", target),
+    inventory(target, target) | {"active_jobs": [{"status": "running"}]},
+    inventory(target, target)
+    | {"peers": [{"id": str(uuid.uuid4()), "lease_active": True}]},
+  ):
+    with pytest.raises(ValueError):
+      demo_route(data, manual=True)
+
+
 @pytest.mark.parametrize(
   "mode,readiness,attempt,expected",
   [
@@ -74,17 +96,24 @@ def test_refuse_unexpected_database_or_busy_maintenance(patch):
     ("maintenance", "wrong_privileges", 1, None),
     ("maintenance", "wrong_revision", 1, None),
     ("maintenance", "ready", 2, None),
+    ("manual", "ready", 1, "maintenance"),
+    ("manual", "ready", 2, None),
   ],
 )
 async def test_plan_checks_the_installed_contract_only_for_maintenance(
   tmp_path, mode, readiness, attempt, expected
 ):
   stub(tmp_path / "heroku", '#!/bin/sh\ntest "$1" = config && echo "{}"\n')
-  stub(tmp_path / "docker", '#!/bin/sh\necho "$REPORT"\n')
+  stub(
+    tmp_path / "docker",
+    '#!/bin/sh\ncase " $* " in *" --env MANUAL_MAINTENANCE "*) echo "$REPORT";; esac\n',
+  )
   # Keep curl's real retry against the local 503, shortening only its first delay.
   shell = tmp_path / "bash_env"
   shell.write_text('curl() { command curl "$@" --retry-delay 0; }\n')
   data = inventory()
+  if mode == "manual":
+    data = inventory(target=get_repository_heads()[0])
   if mode == "regular":
     data["candidate_migration_heads"] = data["current_migration_heads"]
   reported_heads = data["current_migration_heads"]
@@ -127,9 +156,12 @@ async def test_plan_checks_the_installed_contract_only_for_maintenance(
         "CORE_IMAGE_DIGEST": "test",
         "WEB_URL": str(server.make_url("/")),
         "PLAN_DEMO_DELIVERY": "true",
+        "MANUAL_MAINTENANCE": "true" if mode == "manual" else "false",
         "GITHUB_RUN_ATTEMPT": str(attempt),
         "GITHUB_OUTPUT": str(output),
-        "REPORT": json.dumps({"inventory": data, "route": demo_route(data)}),
+        "REPORT": json.dumps(
+          {"inventory": data, "route": demo_route(data, manual=mode == "manual")}
+        ),
       },
     )
 

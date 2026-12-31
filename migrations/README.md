@@ -31,6 +31,8 @@ pdm run test:database --isolated tests/migrations
 
 `04647025001d` 接入主线的 `31284f85c9aa` 和 `a2972297d020`，自身没有 SQL 操作。从任一侧运行 `upgrade head` 只补缺少的一侧。前者增加 `inkcre.block_lexical_records.content_pending_at`，给版本仍然匹配的存储型 `core.file.v1` 记录标记待补正文。原文件名、原文和已有投影保留。启用了词法维护的 Peer 随后会读取这些文件的内容，可能产生存储流量。
 
+官方 Demo 的自动部署遇到这次合并会停止。先按[维护流程](../docs/40-deployment/database-contract.md)核对版本和写入端，再由维护人选择人工维护。
+
 回退到共同上游 `d9234cb0e825` 会撤销两侧的变化，去掉补检标记并恢复旧触发器。原文件和已有投影仍在。
 
 ### 自动词法维护的等待时间

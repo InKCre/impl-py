@@ -19,7 +19,11 @@ from inkcre_core.database_contract.constants import (
   INTERNAL_SCHEMA,
   PROTOCOL_SCHEMA,
 )
-from app.database_contract.migration import get_repository_heads, is_linear_upgrade
+from app.database_contract.migration import (
+  get_repository_heads,
+  get_repository_revisions,
+  is_linear_upgrade,
+)
 
 
 def _database_identity(value: str) -> tuple[str, int | None, str, str]:
@@ -264,7 +268,7 @@ def writer_conflicts(inventory: dict, core_peer_id: uuid.UUID) -> list[str]:
   return conflicts
 
 
-def demo_route(inventory: dict) -> str:
+def demo_route(inventory: dict, *, manual: bool = False) -> str:
   """Classify the actual database before comparing it to the new image's ACLs."""
   current = inventory["current_migration_heads"]
   target = inventory["candidate_migration_heads"]
@@ -273,10 +277,20 @@ def demo_route(inventory: dict) -> str:
     raise ValueError("refusing a non-production database")
   if len(current) != 1 or len(target) != 1:
     raise ValueError("expected exactly one installed and one candidate migration head")
-  if current == target:
+  if manual:
+    # The operator can apply both parents of a recorded merge. Only an exact
+    # ancestor of this artifact's sole head is a valid starting point.
+    if (
+      tuple(target) != get_repository_heads()
+      or current[0] not in get_repository_revisions()
+    ):
+      raise ValueError("maintenance requires a known revision and the artifact's sole head")
+  elif current == target:
     return "regular"
-  if not is_linear_upgrade(current[0], target[0]):
-    raise ValueError("unknown, divergent or non-linear migration history")
+  elif not is_linear_upgrade(current[0], target[0]):
+    raise ValueError(
+      "no single forward path; check the read-only inventory before manual maintenance"
+    )
   conflicts = writer_conflicts(inventory, uuid.UUID(inventory["core_peer_id"]))
   if conflicts:
     raise ValueError(", ".join(conflicts))
@@ -362,7 +376,9 @@ def main() -> int:
   }
   if os.environ.get("PLAN_DEMO_DELIVERY") == "true":
     try:
-      report["route"] = demo_route(inventory)
+      report["route"] = demo_route(
+        inventory, manual=os.environ.get("MANUAL_MAINTENANCE") == "true"
+      )
     except ValueError as error:
       print(f"Demo deployment blocked before shutdown: {error}", file=sys.stderr)
       return 1
