@@ -2,12 +2,14 @@
 
 import asyncio
 import base64
+import csv
 import os
 import re
 from dataclasses import replace
 from decimal import Decimal
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -16,8 +18,14 @@ from pyzipper import WZ_AES, AESZipFile
 
 from app.middleware import create_peer_jwt
 from app.settings import settings
-from extensions.accounting.bill_formats import BillError, parse_statement
-from extensions.accounting.bill_matching import Item, flow, reconcile
+from extensions.accounting.bill_formats import BillError, CCB_CORPORATE, parse_statement
+from extensions.accounting.bill_matching import (
+  Item,
+  bank_accounts,
+  flow,
+  manual_groups,
+  reconcile,
+)
 from extensions.mail.resolver import MailMimePartResolver
 from extensions.mail.schema import CanonicalMimePart
 from inkcre_core.business.info_base.files import store_file
@@ -36,6 +44,227 @@ BANK_B = "ccb_account_b_sample.xls"
 
 def _fixture(name: str) -> bytes:
   return (SAMPLES / name).read_bytes()
+
+
+def _corporate_detail(  # noqa: PLR0913
+  account, reference, day, debit, credit, balance, *, peer="", note=""
+):
+  return [
+    account,
+    "虚构企业",
+    f"{day} 12:30:00",
+    debit,
+    credit,
+    balance,
+    "人民币元",
+    "虚构交易对象",
+    peer,
+    "",
+    day,
+    "示例交易",
+    note,
+    reference,
+    *([""] * 24),
+  ]
+
+
+def _corporate_file(rows, start, end):
+  buf = StringIO(newline="")
+  writer = csv.writer(buf, quoting=csv.QUOTE_ALL)
+  writer.writerow(CCB_CORPORATE)
+  writer.writerows(rows)
+  debit = [Decimal(row[3]) for row in rows if Decimal(row[3])]
+  credit = [Decimal(row[4]) for row in rows if Decimal(row[4])]
+  writer.writerow(
+    [
+      f"本次查询时间:{start}-{end}",
+      f"借方发生额:{sum(debit):.2f}",
+      f"借方交易笔数:{len(debit)}",
+      f"贷方发生额:{sum(credit):.2f}",
+      f"贷方交易笔数:{len(credit)}",
+    ]
+  )
+  return buf.getvalue().encode()
+
+
+def test_corporate_statement_totals_period_and_stable_keys():
+  detail = [
+    _corporate_detail("00001", "49-AB1", "20251231", "5.00", "0.00", "95.00"),
+    _corporate_detail("00001", "50-AB2", "20260101", "5.00", "0.00", "90.00"),
+    _corporate_detail("00001", "51-null", "20260202", "0.00", "0.02", "90.02"),
+    _corporate_detail(
+      "00001", "52-AB4", "20260202", "0.01", "0.00", "90.01", note='示例套餐"收取"年费'
+    ),
+  ]
+  raw = _corporate_file(detail, "20250101", "20261230")
+  # The real exporter writes literal unescaped double quotes in a remark field.
+  raw = raw.replace('示例套餐""收取""年费'.encode(), '示例套餐"收取"年费'.encode())
+  statement = parse_statement(raw)
+  assert statement.format == "ccb_corporate_txt"
+  assert statement.bank_account == "00001"
+  assert (statement.start, statement.end) == ("2025-01-01", "2026-12-30")
+  assert [row.corporate_reference for row in statement.rows] == [
+    "49-AB1",
+    "50-AB2",
+    "51-null",
+    "52-AB4",
+  ]
+  assert statement.rows[-1].note == '示例套餐"收取"年费'
+  assert statement.opening_balance == "100.00" and statement.closing_balance == "90.01"
+  overlap = parse_statement(_corporate_file(detail[1:], "20260101", "20261230"))
+  assert overlap.rows == statement.rows[1:]
+  assert len({row.key for row in statement.rows}) == 4
+  empty = parse_statement(_corporate_file([], "20261201", "20261230"))
+  assert empty.bank_account == "" and not empty.rows
+  assert empty.opening_balance is None and empty.closing_balance is None
+  assert (empty.start, empty.end) == ("2026-12-01", "2026-12-30")
+
+  for original, replacement, error in [
+    ('"90.00"', '"90.01"', "余额链"),
+    ("借方交易笔数:3", "借方交易笔数:2", "借方交易笔数"),
+    ("20251231 12:30:00", "20251331 12:30:00", "日期"),
+    ('"人民币元"', '"美元"', "币种"),
+    ('"5.00"', '"5.00x"', "金额格式"),
+  ]:
+    with pytest.raises(BillError, match=error):
+      parse_statement(raw.replace(original.encode(), replacement.encode(), 1))
+  with pytest.raises(BillError):
+    parse_statement(raw.replace('"虚构企业"'.encode(), '"虚构"企业"'.encode(), 1))
+  with pytest.raises(BillError):
+    parse_statement(raw[: raw.rfind(b",")])
+
+
+def test_corporate_export_with_more_than_5000_rows():
+  details = [
+    _corporate_detail("00001", f"{n}-null", "20260101", "0.00", "1.00", f"{n}.00")
+    for n in range(1, 5002)
+  ]
+  statement = parse_statement(_corporate_file(details, "20260101", "20260131"))
+  assert len(statement.rows) == 5001
+  assert statement.opening_balance == "0.00" and statement.closing_balance == "5001.00"
+
+
+@pytest.mark.database
+def test_large_corporate_import_uses_core_file_bound(async_runner, monkeypatch):
+  async def exercise():
+    details = [
+      _corporate_detail("00001", f"{n}-null", "20260101", "0.00", "1.00", f"{n}.00")
+      for n in range(1, 5002)
+    ]
+    async with graph_uow() as uow:
+      file = await store_file(
+        uow,
+        _corporate_file(details, "20260101", "20260131"),
+        "大片虚构账单.txt",
+        "text/plain",
+      )
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {"建行账户(00001)": "1002"})
+      request = {"book": args["book"], "file": file.id}
+      receipt = await mcp.action(f"accounting_bill_import({request!r})")
+      assert receipt["added"] == 5001 and receipt["closing_balance"] == "5001.00"
+      summary = await _review_preview(mcp, {**args, "detail": False})
+      assert summary["total"] == 5001
+
+  async_runner.run(exercise())
+
+
+@pytest.mark.database
+def test_corporate_files_coverage_and_split_matches(async_runner, monkeypatch):
+  async def exercise(mcp):
+    mcp.grant(write=True)
+    outgoing = [
+      _corporate_detail(
+        "00001", "50-AB1", "20260201", "10.00", "0.00", "90.00", peer="00002"
+      ),
+      _corporate_detail(
+        "00001", "51-AB2", "20260202", "20.00", "0.00", "70.00", peer="00002"
+      ),
+    ]
+    incoming = [
+      _corporate_detail(
+        "00002", "10-AB1", "20260203", "0.00", "30.00", "30.00", peer="00001"
+      ),
+    ]
+    args = await _review_book(mcp, {"建行账户(00001)": "1002", "建行账户(00002)": "1003"})
+    book = args["book"]
+    async with graph_uow() as uow:
+      files = [
+        await store_file(uow, raw, f"示例{index}.txt", "text/plain")
+        for index, raw in enumerate(
+          [
+            _corporate_file(outgoing, "20260101", "20260331"),
+            _corporate_file(outgoing[1:], "20260202", "20260630"),
+            _corporate_file(incoming, "20260101", "20260331"),
+            _corporate_file([], "20260701", "20261230"),
+          ]
+        )
+      ]
+    inspect_args = {"book": book, "file": files[0].id, "expected_start": "2026-01-15"}
+    inspected = await mcp.query(f"accounting_bill_inspect({inspect_args!r})")
+    assert inspected["first_transaction_date"] == "2026-02-01" and inspected["warnings"]
+    assert not (await _review_preview(mcp, args))["rows"]
+
+    for file, added, duplicates in zip(files[:3], (2, 0, 1), (0, 1, 0), strict=True):
+      receipt = await mcp.action(
+        f"accounting_bill_import({{'book': {book}, 'file': {file.id}}})"
+      )
+      assert (receipt["added"], receipt["duplicates"]) == (added, duplicates)
+    repeated = await mcp.action(
+      f"accounting_bill_import({{'book': {book}, 'file': {files[0].id}}})"
+    )
+    assert repeated["added"] == 0 and repeated["duplicates"] == 2
+    empty_args = {"book": book, "file": files[3].id}
+    await mcp.action(f"accounting_bill_import({empty_args!r})", error=True)
+    empty_args["bank_account"] = "00001"
+    empty = await mcp.action(f"accounting_bill_import({empty_args!r})")
+    assert empty["bank_account_source"] == "provided" and empty["opening_balance"] is None
+
+    window = {"book": book, "start": "2026-01-01", "end": "2026-12-31"}
+    coverage = await mcp.query(f"accounting_bill_coverage({window!r})")
+    first, second = coverage["accounts"]
+    assert first["covered"] == [{"start": "2026-01-01", "end": "2026-12-30"}]
+    assert first["gaps"] == [{"start": "2026-12-31", "end": "2026-12-31"}]
+    assert second["gaps"] == [{"start": "2026-04-01", "end": "2026-12-31"}]
+    # An identical empty export can be explicitly assigned to another account.
+    empty_args["bank_account"] = "00002"
+    other_empty = await mcp.action(f"accounting_bill_import({empty_args!r})")
+    assert other_empty["bank_account"] == "00002"
+    empty_args.pop("bank_account")
+    await mcp.action(f"accounting_bill_import({empty_args!r})", error=True)
+
+    page = await _review_preview(mcp, args)
+    ids = {
+      item["corporate_reference"]: item["id"]
+      for row in page["rows"]
+      for item in row["items"]
+    }
+    one = ids["10-AB1"]
+    two = [ids["50-AB1"], ids["51-AB2"]]
+    for matches in ({one: two}, {identity: one for identity in two}):
+      selected = {**args, "matches": matches}
+      (group,) = (await _review_preview(mcp, selected))["rows"]
+      assert group["status"] == "ready"
+      assert "对应流水交易日期不同" in group["inferred"]
+      assert {item["id"] for item in group["items"]} == {one, *two}
+      assert sorted(line["value"] for line in group["proposal"]["lines"]) == [
+        "30.00",
+        "30.00",
+      ]
+    selected = {**args, "matches": {one: two}}
+    (draft,) = (
+      await _review_generate(mcp, selected, await _review_preview(mcp, selected))
+    )["drafts"]
+    assert set(draft["evidence"]) == {one, *two}
+    (reviewed,) = (await _review_preview(mcp, args))["rows"]
+    assert reviewed["status"] == "draft" and reviewed["voucher"] == draft["id"]
+
+  async def scenario():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      await exercise(mcp)
+
+  async_runner.run(scenario())
 
 
 def test_formats_validate_before_reconciling():
@@ -78,6 +307,32 @@ def test_formats_validate_before_reconciling():
   wrong_total = _fixture(ALIPAY).replace(b"7.50", b"7.51", 1)
   with pytest.raises(BillError, match="支出金额不符"):
     parse_statement(wrong_total)
+
+
+def test_manual_group_can_be_reconciled_twice_with_merchant_details():
+  statements = [
+    parse_statement(_fixture(name)) for name in (WECHAT, ALIPAY, MEITUAN, BANK_A, BANK_B)
+  ]
+  rows = [row for statement in statements for row in statement.rows]
+  items = [Item(index, row) for index, row in enumerate(rows, 1)]
+  coverage = [(s.bank_account, s.start, s.end) for s in statements if s.bank_account]
+  matched = next(
+    group
+    for group in reconcile(items, {}, coverage)
+    if group.details
+    and len(group.primary) == len(group.bank) == 1
+    and group.primary[0].row.source != "ccb"
+  )
+  pairs = {(matched.bank[0].id, matched.primary[0].id)}
+  explicit = manual_groups(
+    {item.id: item for item in items}, pairs, {}, {}, bank_accounts(coverage, {})
+  )
+  first = reconcile(items, {}, coverage, matches=explicit)
+  second = reconcile(items, {}, coverage, matches=explicit)
+  assert first == second
+  assert not explicit[0].details
+  reviewed = next(group for group in first if matched.primary[0] in group.primary)
+  assert reviewed.details == matched.details
 
 
 def test_bank_balance_chain_and_alipay_partial_refund():
@@ -230,7 +485,7 @@ async def _upload_alipay():
   api_app.include_router(core_router)
 
   raw = _fixture(ALIPAY)
-  name = "虚构支付宝账单.csv"
+  name = f"虚构支付宝账单-{uuid4()}.csv"
   headers = {"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
   async with httpx.AsyncClient(
     transport=httpx.ASGITransport(app=api_app), base_url="http://test"
@@ -349,6 +604,7 @@ async def _journey(mcp, caplog):
   assert password not in caplog.text and incorrect not in caplog.text
 
   async def prepare_book(name, files):
+    name = f"{name} {uuid4()}"
     result = await action(f"accounting_create_personal_book({{'name': {name!r}}})")
     book = result["id"]
     args = {"book": book}
@@ -524,7 +780,9 @@ async def _late_bank(mcp):
   async with graph_uow() as graph:
     platform = await store_file(graph, _fixture(WECHAT), "虚构平台明细")
     bank = await store_file(graph, _fixture(BANK_B), "虚构银行明细")
-  result = await action('accounting_create_personal_book({"name": "补导对账验收"})')
+  result = await action(
+    f'accounting_create_personal_book({{"name": "补导对账验收 {uuid4()}"}})'
+  )
   book = result["id"]
   chart = {
     row["code"]: row["id"]
@@ -788,8 +1046,6 @@ async def _seed_bill_rows(book, rows):
 
 
 async def _review_book(mcp, methods):
-  from uuid import uuid4
-
   arguments = {"name": f"审查复验 {uuid4()}"}
   book = (await mcp.action(f"accounting_create_personal_book({arguments!r})"))["id"]
   chart = {

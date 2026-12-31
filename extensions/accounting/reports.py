@@ -21,11 +21,16 @@ from .graph import Data, Graph, edge, require_node, resolver, row_id, view
 from .ledger import (
   Balance,
   Entry,
+  add_balance,
   add_party_totals,
   balances,
   chained_reversals,
+  draft_balances,
   entries,
   headers,
+  select_drafts,
+  voucher_activity,
+  voucher_scope,
 )
 from .monthly import SUMMARY, DateRange, cash_legs, period_coverage
 
@@ -147,6 +152,18 @@ class ReportDetails:
   flow_trace: list[FlowDetail] = field(default_factory=list)
   unclassified_count: int = 0
 
+  def add_cash(
+    self, entry: Entry, accounts: dict[int, Data], codes: set[str], *, trace: bool
+  ):
+    doc, lines, evidence = entry
+    for code, line, value in cash_contributions(lines, accounts, transfer=is_transfer(doc)):
+      if code not in codes:
+        code = None
+      self.flows[code] += value
+      self.unclassified_count += code is None
+      if trace:
+        self.flow_trace.append((doc, line, evidence, code, value))
+
 
 async def collect_details(
   graph: Graph,
@@ -206,26 +223,18 @@ async def collect_details(
       if party_ids:
         add_party_totals(data.parties, lines, party_ids)
       if any(first <= day <= last for first, last in cash_fallback.get((start, end), ())):
-        for code, line, value in cash_contributions(
-          lines, accounts, transfer=is_transfer(doc)
-        ):
-          if code not in codes:
-            code = None
-          data.flows[code] += value
-          data.unclassified_count += code is None
-          if trace:
-            data.flow_trace.append((doc, line, evidence, code, value))
+        data.add_cash((doc, lines, evidence), accounts, codes, trace=trace)
   return details, history
 
 
-async def build_report(  # noqa: PLR0913
-  graph: Graph,
+def build_report(  # noqa: PLR0913
   context: BookContext,
   definition: Data,
   key: str,
   span: tuple[str, str],
   history: list[Entry],
   details: ReportDetails,
+  summary: defaultdict[int, Balance],
   *,
   trace: bool = False,
 ) -> Data:
@@ -234,7 +243,6 @@ async def build_report(  # noqa: PLR0913
   settings = context.settings
   book = settings["id"]
   accounts = context.accounts
-  summary = await balances(graph, book, start, end, periods=context.periods)
   for identity in accounts:
     summary[identity]
   assets = sum(
@@ -425,7 +433,6 @@ async def build_report(  # noqa: PLR0913
     "end": end,
     "rows": rows,
     "checks": checks,
-    "can_issue": all(item["ok"] for item in checks),
     "reconciliation": {
       "assets": exact(assets),
       "liabilities": exact(liabilities),
@@ -558,8 +565,14 @@ def comparison_window(mode: str, start: str, end: str, fiscal_month: int, *, ann
   return "上年金额", date(year - 1, fiscal_month, 1).isoformat(), prior_end
 
 
-async def preview(
-  graph: Graph, book: int, identity: int, period: str, *, trace: bool = False
+async def preview(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  identity: int,
+  period: str,
+  *,
+  trace: bool = False,
+  include_drafts: bool = False,
 ):
   context = await load_book(graph, book, ids=(identity,))
   definition = view(require_node(context.nodes, identity, "report_definition", book).block)
@@ -579,48 +592,99 @@ async def preview(
     spans.append(compared[1:])
 
   details, history = await collect_details(graph, context, definition, spans, trace=trace)
-  report = await build_report(
-    graph, context, definition, period, span, history, details[span], trace=trace
-  )
-  if chained := await chained_reversals(graph, book, span[1]):
-    repair = "rebuild the monthly summary of each period listed"
-    report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
-    report["can_issue"] = False
-  if not mode:
-    return report
-  if mode == "fiscal-opening":
-    report["value_label"] = "期末余额"
-  elif annual:
-    report["value_label"] = "本年累计金额"
-  else:
-    report["value_label"] = "本季金额" if "-Q" in period else "本月金额"
-  if compared is None:
-    return report
-  label, first, last = compared
-  other = (
-    report
-    if (first, last) == span
-    else await build_report(
-      graph,
+  activity = await voucher_activity(graph, book, span[1])
+  selection = await select_drafts(graph, book, span[1]) if include_drafts else None
+
+  async def calculate(current: DateRange) -> Data:
+    data = details[current]
+    first, last = current
+    summary = await balances(graph, book, first, last, periods=context.periods)
+    posted = build_report(
       context,
       definition,
       period,
-      (first, last),
+      current,
       history,
-      details[first, last],
+      data,
+      summary,
+      trace=trace and selection is None,
+    )
+    if selection is None:
+      return posted
+    party_ids = party_accounts(definition, context.accounts)
+    codes = {code for row in definition["rows"] for code in row["cash_flows"]}
+    for entry in selection.included:
+      doc, lines, _ = entry
+      if doc["date"] > last:
+        continue
+      if party_ids:
+        add_party_totals(data.parties, lines, party_ids)
+      if definition["kind"] == "cash-flow" and doc["date"] >= first:
+        data.add_cash(entry, context.accounts, codes, trace=trace)
+    for identity, value in draft_balances(selection.included, first, last).items():
+      add_balance(summary[identity], value)
+    trial = build_report(
+      context,
+      definition,
+      period,
+      current,
+      history + selection.included,
+      data,
+      summary,
       trace=trace,
     )
-  )
-  totals = {row["key"]: row["value"] for row in other["rows"]}
-  for row in report["rows"]:
-    row["comparison"] = totals[row["key"]]
-  report["comparison"] = {"label": label, "start": first, "end": last}
-  if trace:
-    report["comparison_trace"] = other["trace"]
-  if other is not report:
-    report["checks"].extend({**item, "scope": "comparison"} for item in other["checks"])
-    report["can_issue"] = report["can_issue"] and other["can_issue"]
+    for row, base in zip(trial["rows"], posted["rows"], strict=True):
+      row["draft_difference"] = exact(Fraction(row["value"]) - Fraction(base["value"]))
+    return trial
+
+  report = await calculate(span)
+  report["scope"] = voucher_scope(activity, context.periods, *span, selection)
+  if chained := await chained_reversals(graph, book, span[1]):
+    repair = "rebuild the monthly summary of each period listed"
+    report["checks"].append(check("chained_reversals", 0, problems=chained, message=repair))
+  if mode == "fiscal-opening":
+    report["value_label"] = "期末余额"
+  elif mode and annual:
+    report["value_label"] = "本年累计金额"
+  elif mode:
+    report["value_label"] = "本季金额" if "-Q" in period else "本月金额"
+  if compared is not None:
+    label, first, last = compared
+    other = report if (first, last) == span else await calculate((first, last))
+    totals = {row["key"]: row for row in other["rows"]}
+    for row in report["rows"]:
+      compared_row = totals[row["key"]]
+      row["comparison"] = compared_row["value"]
+      if selection is not None:
+        row["comparison_draft_difference"] = compared_row["draft_difference"]
+    report["comparison"] = {"label": label, "start": first, "end": last}
+    report["comparison_scope"] = voucher_scope(
+      activity, context.periods, first, last, selection
+    )
+    if trace:
+      report["comparison_trace"] = other["trace"]
+    if other is not report:
+      report["checks"].extend({**item, "scope": "comparison"} for item in other["checks"])
+  set_readiness(report)
   return report
+
+
+def set_readiness(report: Data) -> None:
+  scope = report["scope"]
+  opening, current = scope["opening"], scope["period"]
+  reconciliation_ok = all(item["ok"] for item in report["checks"])
+  blockers = []
+  if not reconciliation_ok:
+    blockers.append("reconciliation_failed")
+  if not (opening["posted"] or current["posted"]):
+    blockers.append("no_posted_activity")
+  if any(counts[state] for counts in (opening, current) for state in ("draft", "held")):
+    blockers.append("unresolved_drafts")
+  if scope["basis"] == "posted_with_drafts":
+    blockers.append("draft_preview")
+  report["reconciliation_ok"] = reconciliation_ok
+  report["issue_blockers"] = blockers
+  report["can_issue"] = not blockers
 
 
 async def issued_report(graph: Graph, book: int, identity: int) -> Data:
@@ -659,7 +723,14 @@ async def issue_report(
 ) -> Data:
   report = await preview(graph, book, identity, period, trace=True)
   if not report["can_issue"]:
-    fail("report", "report checks must pass before issuing", 409, checks=report["checks"])
+    fail(
+      "report",
+      "report is not ready for issuing",
+      409,
+      checks=report["checks"],
+      issue_blockers=report["issue_blockers"],
+      scope=report["scope"],
+    )
   # REST can replay by Idempotency-Key. Programs instead name the issue they reviewed.
   if previous != "any":
     receipts = await issued_reports(graph, book, report["period"])

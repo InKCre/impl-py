@@ -26,7 +26,7 @@ def test_accounting_round_trips(async_runner):
     "income-statement": 8,
     "cash-flow": 8,
     "cash-flow-trace": 8,
-    "issue": 14,
+    "issue": 15,  # Includes the voucher coverage query.
   }
   assert two.keys() == limits.keys()
   for name, limit in limits.items():
@@ -174,6 +174,7 @@ async def measure():
           name="transfer",
         )
         assert transfer["kind"] == "profit_transfer"
+        await post(transfer)
         for kind in ("balance-sheet", "income-statement", "cash-flow"):
           path = f"{base}/reports/{definitions[kind]}"
           report = await call("GET", path + "?period=2026-03", name=kind)

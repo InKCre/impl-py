@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date
@@ -14,7 +14,7 @@ from inkcre_core.schemas.info_base.aggregation import (
 from .catalog import list_accounts, load_book
 from .domain import exact, fail, is_transfer, period_for, signed
 from .graph import Data, Graph, batches, edge, resolver, view
-from .monthly import SUMMARY, DateRange, period_coverage, period_documents
+from .monthly import SUMMARY, DateRange, accepts_postings, period_coverage, period_documents
 
 
 @dataclass
@@ -182,8 +182,14 @@ async def balances(  # noqa: PLR0913
   return result
 
 
-async def trial_balance(
-  graph: Graph, book: int, start: str | None, end: str | None, *, quantity: bool = True
+async def trial_balance(  # noqa: PLR0913
+  graph: Graph,
+  book: int,
+  start: str | None,
+  end: str | None,
+  *,
+  quantity: bool = True,
+  include_drafts: bool = False,
 ) -> Data:
   context = await load_book(graph, book)
   values = await balances(graph, book, start, end, periods=context.periods)
@@ -192,20 +198,68 @@ async def trial_balance(
     if quantity
     else None
   )
-  totals = Balance()
-  for value in values.values():
-    totals.opening += value.opening
-    totals.debit += value.debit
-    totals.credit += value.credit
+  selection = await select_drafts(graph, book, end) if include_drafts else None
+  additions = draft_balances(selection.included, start, end) if selection else None
+  quantity_additions = (
+    draft_balances(selection.included, start, end, amount="quantity")
+    if selection is not None and quantities is not None
+    else None
+  )
   rows = [
     {
       **account,
-      **values[account["id"]].json(),
-      **({"quantity": quantities[account["id"]].json()} if quantities is not None else {}),
+      **balance_preview(
+        values[account["id"]], additions[account["id"]] if additions is not None else None
+      ),
+      **(
+        {
+          "quantity": balance_preview(
+            quantities[account["id"]],
+            quantity_additions[account["id"]] if quantity_additions is not None else None,
+          )
+        }
+        if quantities is not None
+        else {}
+      ),
     }
     for account in context.accounts.values()
   ]
-  return {"rows": rows, "total": totals.json()}
+  scope = voucher_scope(
+    await voucher_activity(graph, book, end), context.periods, start, end, selection
+  )
+  return {
+    "rows": rows,
+    "total": balance_preview(
+      total_balance(values.values()),
+      total_balance(additions.values()) if additions is not None else None,
+    ),
+    "scope": scope,
+  }
+
+
+def total_balance(values: Collection[Balance]) -> Balance:
+  return Balance(
+    opening=sum((value.opening for value in values), Fraction()),
+    debit=sum((value.debit for value in values), Fraction()),
+    credit=sum((value.credit for value in values), Fraction()),
+  )
+
+
+def add_balance(value: Balance, other: Balance) -> None:
+  value.opening += other.opening
+  value.debit += other.debit
+  value.credit += other.credit
+  value.income_debit += other.income_debit
+  value.income_credit += other.income_credit
+
+
+def balance_preview(value: Balance, addition: Balance | None) -> Data:
+  if addition is None:
+    return value.json()
+  combined = Balance()
+  add_balance(combined, value)
+  add_balance(combined, addition)
+  return {**combined.json(), "draft_difference": addition.json()}
 
 
 async def headers(  # noqa: PLR0913
@@ -265,10 +319,142 @@ async def search_vouchers(  # noqa: PLR0913
     offset=offset,
     limit=limit,
   )
-  return {"rows": [view(row) for row in rows], "total": total}
+  docs = [view(row) for row in rows]
+  if not docs:
+    return {"rows": [], "total": total}
+  ids = [doc["id"] for doc in docs]
+  nodes = await graph.nodes(ids)
+  postings = await graph.postings(ids, nodes=nodes)
+  for doc in docs:
+    node = nodes[doc["id"]]
+    lines = postings[doc["id"]]
+    doc["currency_id"] = node.targets("currency")[0]
+    doc["evidence_count"] = len(node.targets("evidence"))
+    doc["party_ids"] = sorted(
+      {party for line in lines if (party := line["dimensions"].get("party"))}
+    )
+    for side in ("debit", "credit"):
+      doc[side] = exact(
+        sum((Fraction(line["value"]) for line in lines if line["side"] == side), Fraction())
+      )
+  return {"rows": docs, "total": total}
 
 
 type Entry = tuple[Data, list[Data], list[int]]
+type VoucherActivity = list[tuple[str, str, int]]
+
+
+@dataclass
+class DraftSelection:
+  included: list[Entry]
+  excluded: list[Data]
+
+
+async def voucher_activity(graph: Graph, book: int, end: str | None) -> VoucherActivity:
+  day = AggregateField(key="date")
+  rows = await graph.uow.relations.aggregate(
+    RelationAggregateQuery(
+      edges=(AggregateEdge("book", edge("book"), "out"),),
+      resolvers=(("root", resolver("transaction")),),
+      filters=(AggregateFilter(AggregateField("book"), "eq", book),)
+      + ((AggregateFilter(day, "lte", end),) if end is not None else ()),
+      group_by=(day, AggregateField(key="state")),
+    )
+  )
+  return [(str(row.key[0]), str(row.key[1]), row.count) for row in rows]
+
+
+def voucher_scope(
+  activity: VoucherActivity,
+  periods: dict[str, Data],
+  start: str | None,
+  end: str | None,
+  selection: DraftSelection | None,
+) -> Data:
+  """Quantify recorded coverage without claiming completeness of the source data."""
+  opening: Counter[str] = Counter()
+  current: Counter[str] = Counter()
+  for day, state, count in activity:
+    if end is not None and day > end:
+      continue
+    (opening if start is not None and day < start else current)[state] += count
+  result: Data = {
+    "basis": "posted_with_drafts" if selection is not None else "posted",
+    "start": start,
+    "end": end,
+    "opening": {state: opening[state] for state in ("posted", "draft", "held", "excluded")},
+    "period": {state: current[state] for state in ("posted", "draft", "held", "excluded")},
+    "opening_status": (
+      "unbounded"
+      if start is None
+      else "prior_posted_activity"
+      if opening["posted"]
+      else "no_prior_posted_activity"
+    ),
+    "period_closed": not accepts_postings(periods, period_for(end))
+    if end is not None
+    else None,
+    "locked_through": max(
+      (key for key, period in periods.items() if period["closed"]), default=None
+    ),
+  }
+  if selection is not None:
+    result["included_draft_ids"] = [
+      doc["id"] for doc, _, _ in selection.included if end is None or doc["date"] <= end
+    ]
+    result["excluded_drafts"] = [
+      doc for doc in selection.excluded if end is None or doc["date"] <= end
+    ]
+  return result
+
+
+async def select_drafts(graph: Graph, book: int, end: str | None) -> DraftSelection:
+  # Read the pending subset only. Posted balance calculations keep using monthly summaries.
+  fields = ("date", "kind", "original_kind")
+  pending = await graph.uow.blocks.incoming_json_fields(
+    book,
+    edge("book"),
+    resolver("transaction"),
+    filters=(("state", "eq", "draft"), ("date", "lte", end)),
+    fields=fields,
+  )
+  selection = DraftSelection([], [])
+  async for doc, lines, evidence in entries(graph, pending, evidence=True):
+    if not lines or any(
+      line.get("base_value") is None or line.get("quantity") is None for line in lines
+    ):
+      selection.excluded.append(
+        {"id": doc["id"], "date": doc["date"], "reason": "incomplete_amounts"}
+      )
+    else:
+      selection.included.append((doc, lines, evidence))
+  for state in ("held", "excluded"):
+    docs = await graph.uow.blocks.incoming_json_fields(
+      book,
+      edge("book"),
+      resolver("transaction"),
+      filters=(("state", "eq", state), ("date", "lte", end)),
+      fields=("date",),
+    )
+    selection.excluded.extend({**doc, "reason": state} for doc in docs)
+  return selection
+
+
+def draft_balances(
+  drafts: list[Entry], start: str | None, end: str | None, *, amount: str = "base_value"
+) -> defaultdict[int, Balance]:
+  result: defaultdict[int, Balance] = defaultdict(Balance)
+  for doc, lines, _ in drafts:
+    if end is not None and doc["date"] > end:
+      continue
+    for line in lines:
+      result[line["account_id"]].add(
+        line["side"],
+        Fraction(line[amount]),
+        opening=start is not None and doc["date"] < start,
+        transfer=amount != "base_value" or is_transfer(doc),
+      )
+  return result
 
 
 async def entries(
