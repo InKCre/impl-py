@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.6 - 2026-12-31
+
+### Fixed
+
+- 交互检索和后台索引的原件读取失败通过 source.read_failed 事件进入观测后端，默认日志设置下也能关联操作、对象和原因。 (#source-read-events)
+
+
 ## 0.40.5 - 2026-12-31
 
 ### Fixed

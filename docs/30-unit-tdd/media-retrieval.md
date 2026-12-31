@@ -61,7 +61,7 @@ hits(found) | hits(found).expand(direction="in")
 
 ### 原件读取诊断
 
-读取失败时，目标状态、维护作业和结构化日志使用同一原因码。日志可按 `operation=media.read`、`inkcre.retrieval.profile` 和 `inkcre.block.id` 关联，另有 `reason`、`error.type` 及适用时的 `http.response.status_code`。作业的诊断列表有长度限制，当前失败项可通过上述状态查询继续翻页。
+读取失败时，目标状态、维护作业和 `source.read_failed` 事件使用同一原因码。交互请求与后台作业都直接向观测后端发送该事件，无需开启普通应用日志或外发内容。事件可按 `operation=media.read`、`inkcre.retrieval.profile` 和 `inkcre.block.id` 关联，另有 `reason`、`error.type` 及适用时的 `http.response.status_code`。作业的诊断列表有长度限制，当前失败项可通过上述状态查询继续翻页。
 
 | 原因码 | 可确认的事实 |
 | --- | --- |

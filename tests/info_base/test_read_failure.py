@@ -3,6 +3,7 @@
 import socket
 import ssl
 from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -12,8 +13,8 @@ from inkcre_core.business.info_base.read_failure import (
   read_failure_reason,
   report_read_failure,
 )
-from inkcre_core.libs.obsrv.log_record import adapt_log_record
-from inkcre_core.libs.obsrv.runtime import _METADATA
+from inkcre_core.libs.obsrv import runtime
+from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.business.info_base.resolver import ResolverContentError
 from inkcre_core.business.info_base.storage import StorageContentTooLargeError
 from inkcre_core.business.info_base.storage.remote import (
@@ -65,20 +66,40 @@ def test_lexical_job_does_not_echo_arbitrary_input(reason):
   assert _diagnostics([entry], lexical=True)[0]["reason"] == "projection_failed"
 
 
-def test_diagnostic_metadata_survives_content_free_export(caplog):
-  error = aiohttp.ClientResponseError(
-    cast(aiohttp.RequestInfo, None), (), status=429, message=PRIVATE
-  )
-  report_read_failure("media.read", error, entity=("block", 42), profile=7)
-  (record,) = caplog.records
-  event = adapt_log_record(record)
-  assert event.attributes.keys() <= _METADATA
-  assert event.attributes == {
-    "operation": "media.read",
-    "reason": "http_429",
-    "error.type": "ClientResponseError",
-    "inkcre.block.id": 42,
-    "inkcre.retrieval.profile": 7,
-    "http.response.status_code": 429,
-  }
-  assert PRIVATE not in caplog.text + event.model_dump_json()
+@pytest.mark.parametrize("logging_enabled", [False, True])
+def test_read_failure_reaches_content_free_backend(
+  async_runner, monkeypatch, logging_enabled
+):
+  async def scenario():
+    backend = MagicMock(write=AsyncMock(), aclose=AsyncMock())
+    sink = runtime.ObservationRuntime(backend, selected="loki", peer_id="peer")
+    monkeypatch.setattr(runtime, "current_observability", lambda: sink)
+    sink.start()
+    token = ENABLE_LOG_BACKEND.set(logging_enabled)
+    trace = TRACE_ID.set("job.123" if logging_enabled else "interactive")
+    try:
+      error = aiohttp.ClientResponseError(
+        cast(aiohttp.RequestInfo, None), (), status=429, message=PRIVATE
+      )
+      report_read_failure("media.read", error, entity=("block", 42), profile=7)
+    finally:
+      TRACE_ID.reset(trace)
+      ENABLE_LOG_BACKEND.reset(token)
+      await sink.aclose()
+    backend.write.assert_awaited_once()
+    (event,) = backend.write.call_args.args[0]
+    assert event.kind == "event" and event.event_name == "source.read_failed"
+    assert event.trace_id == ("job.123" if logging_enabled else "interactive")
+    assert event.attributes == {
+      "inkcre.peer.id": "peer",
+      "operation": "media.read",
+      "outcome": "error",
+      "reason": "http_429",
+      "error.type": "ClientResponseError",
+      "inkcre.block.id": 42,
+      "inkcre.retrieval.profile": 7,
+      "http.response.status_code": 429,
+    }
+    assert PRIVATE not in event.model_dump_json()
+
+  async_runner.run(scenario())

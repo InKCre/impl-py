@@ -522,7 +522,7 @@ def test_cross_modal_features_are_composable_over_http_and_mcp(
 
 
 def test_source_http_backoff_tracks_current_pointer_and_status(
-  graph, async_runner, monkeypatch, caplog
+  graph, async_runner, monkeypatch
 ):
   import aiohttp
   from typing import cast
@@ -536,15 +536,15 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
       cast(aiohttp.RequestInfo, None), (), status=status, message="signed-url-hidden"
     )
 
-  # A broken log handler must not turn a missing file into an unclassified retry.
+  # A broken event recorder must not change the reason or the next retry.
   reported = []
 
-  def broken(record):
-    if getattr(record, "operation", None) == "media.read":
-      reported.append(record.reason)
-      raise RuntimeError("log backend is down")
+  def broken(name, attributes):
+    if name == "source.read_failed":
+      reported.append(attributes)
+      raise RuntimeError("event backend is down")
 
-  monkeypatch.setattr(caplog.handler, "emit", broken)
+  monkeypatch.setattr("inkcre_core.libs.obsrv.telemetry.record_event", broken)
   monkeypatch.setattr(ImageResolver, "read_media", missing)
   for status, reason, hours in (
     (404, "http_404", 1),
@@ -570,8 +570,10 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
       SemanticRetrievalManager.maintain(pid, EmbeddingMaintenanceOptions(scan_page_size=1))
     )
     assert result.failed == 1
-    assert result.diagnostics[0].reason == reason == reported[-1]
-    assert "signed-url-hidden" not in result.model_dump_json()
+    (event,) = reported
+    reported.clear()
+    assert result.diagnostics[0].reason == reason == event["reason"]
+    assert "signed-url-hidden" not in result.model_dump_json() + str(event)
     with TestSession() as db:
       remaining = db.connection().scalar(
         sqlalchemy.text("""
