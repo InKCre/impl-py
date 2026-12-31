@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,10 +15,10 @@ from app.business.sink.agent_query import (
   AgentQuerySink,
 )
 from inkcre_core.business.agent import AgentManager
-from inkcre_core.schemas.ai import AssistantMessage, ToolCall
+from inkcre_core.schemas.ai import AssistantMessage, NamedToolChoice, ToolCall
 from inkcre_core.schemas.job import JobModel
 from inkcre_core.schemas.sink import SinkModel
-from tests.agent.runtime import install_agent
+from tests.agent.runtime import install_agent, make_thread, script_model
 
 
 def _submit(key: str, answer: str) -> ToolCall:
@@ -33,7 +33,17 @@ def query():
   return sink, job, submit
 
 
-async def test_query_uses_last_success_in_declaration_order(monkeypatch, query):
+@pytest.mark.parametrize(
+  "choice, budget, expected",
+  [
+    ("auto", 1, "max_model_calls"),
+    ("required", 5, "completed"),
+    (NamedToolChoice(tool=SUBMIT_QUERY_RESULT_TOOL), 5, "completed"),
+  ],
+)
+async def test_query_uses_last_success_in_declaration_order(
+  monkeypatch, query, choice, budget, expected
+):
   sink, job, submit = query
   done = asyncio.Event()
 
@@ -44,17 +54,20 @@ async def test_query_uses_last_success_in_declaration_order(monkeypatch, query):
     done.set()
     return result
 
-  async def chat(cls, *args):
-    return AssistantMessage(
-      tool_calls=(_submit("first", "one"), _submit("second", "two"), _submit("bad", ""))
-    )
-
-  install_agent(monkeypatch, chat, tools=(replace(submit, handler=reverse),), budget=1)
+  reply = AssistantMessage(
+    tool_calls=(_submit("first", "one"), _submit("second", "two"), _submit("bad", ""))
+  )
+  thread = make_thread(
+    (replace(submit, handler=reverse),), budget=budget, tool_choice=choice
+  )
+  monkeypatch.setattr(AgentManager, "create_thread", AsyncMock(return_value=thread))
+  chat = script_model(monkeypatch, reply)
   monkeypatch.setattr(agent_query, "emit_event", Mock(side_effect=RuntimeError("offline")))
   await sink.execute(job, "question")
+  chat.assert_awaited_once()
   assert job.state == {
     "result": {"answer": "two", "references": []},
-    "termination": "max_model_calls",
+    "termination": expected,
   }
 
 
@@ -90,13 +103,22 @@ async def test_query_cancellation_keeps_only_closed_batches(monkeypatch, query, 
   )
 
 
-async def test_query_requires_a_successful_submission(monkeypatch, query):
+@pytest.mark.parametrize(
+  "configured,choice",
+  [(True, "auto"), (False, None), (True, "none"), (True, NamedToolChoice(tool="retrieve"))],
+)
+async def test_query_requires_a_successful_submission(
+  monkeypatch, query, configured, choice
+):
   sink, job, submit = query
-
-  async def chat(cls, *args):
-    return AssistantMessage(content="Not submitted")
-
-  install_agent(monkeypatch, chat, tools=(submit,))
-  with pytest.raises(AgentQueryResultMissingError):
+  thread = make_thread((submit,) if configured else (), tool_choice=choice)
+  monkeypatch.setattr(AgentManager, "create_thread", AsyncMock(return_value=thread))
+  chat = script_model(monkeypatch, AssistantMessage(content="Not submitted"))
+  with pytest.raises(AgentQueryResultMissingError, match="submit_query_result"):
     await sink.execute(job, "question")
-  assert job.state == {"termination": "completed"}
+  if choice == "auto":
+    chat.assert_awaited_once()
+    assert job.state == {"termination": "completed"}
+  else:
+    chat.assert_not_awaited()
+    assert job.state == {}

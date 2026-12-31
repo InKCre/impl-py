@@ -57,7 +57,6 @@ async def test_raw_media_is_sent_once_until_recompute(
   chat = script_model(
     monkeypatch,
     save_interpretation(block.id, "First reading"),
-    AssistantMessage(content="Saved."),
     AssistantMessage(content="NO_INTERPRETATION: Nothing more to add."),
   )
   report = await Media.interpret_missing_media()
@@ -68,7 +67,7 @@ async def test_raw_media_is_sent_once_until_recompute(
   await Media.interpret_local(block.id)
   await Media.interpret_local(block.id, recompute=True)
 
-  initial, _, revision = chat.await_args_list
+  initial, revision = chat.await_args_list
   text, part = initial.args[1][-1].content
   assert isinstance(part, part_type) and part.data == data
   context = json.loads(text.text)
@@ -124,7 +123,6 @@ async def test_video_channels_preserve_partial_coverage_and_only_send_supported_
   chat = script_model(
     monkeypatch,
     save_interpretation(block, "A clip"),
-    AssistantMessage(content="Saved."),
   )
   report = await Media.interpret_missing_media()
   assert report.interpreted == 1
@@ -173,9 +171,12 @@ async def test_automatic_interpretation_follows_up_once_and_only_defers_abstenti
   assert block.id
   chat = script_model(
     monkeypatch,
-    *(AssistantMessage(content=text) for text in replies if text is not None),
-    save_interpretation(block.id, "Saved"),
-    AssistantMessage(content="Done."),
+    *(
+      AssistantMessage(content=text)
+      if text is not None
+      else save_interpretation(block.id, "Saved")
+      for text in replies
+    ),
   )
   report = await Media.interpret_missing_media()
   assert report.selected == 1 and report.failed == report.unavailable == 0
@@ -184,7 +185,7 @@ async def test_automatic_interpretation_follows_up_once_and_only_defers_abstenti
     for message in chat.await_args_list[-1].args[1]
     if isinstance(message, UserMessage)
   ]
-  assert len(prompts) == len(replies)
+  assert chat.await_count == len(prompts) == len(replies)
   if len(prompts) == 2:
     (follow_up,) = prompts[1].content
     assert isinstance(follow_up, TextContentPart)

@@ -90,7 +90,10 @@ delete = sink.item_command("DELETE", "/sinks", "sink_id", "删除已禁用的 Si
 @click.option("--schema", is_flag=True, help="只查询当前启用实例的输入合同")
 @common
 def query(inv: Invocation, question, sink_id, timeout_seconds, schema):
-    """通过一个已启用的 Agent Query Sink 创建 Job。"""
+    """交给已启用的问答入口，用 job wait 或 job get 查看结果。
+
+    入口绑定的 Agent 需允许 submit_query_result。用 agent tools 查看工具。
+    """
     route = f"/sinks/{sink_id}/query"
     if schema:
         return inv.show(request_schema(inv.client, route, "POST"))

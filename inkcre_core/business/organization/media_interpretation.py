@@ -352,22 +352,21 @@ async def _run_agent(
   block_id = row_id(block)
   thread = await AgentManager.create_thread(agent)
   has_submit = any(tool.id == SUBMIT_GRAPH_TOOL for tool in thread.tools)
-  submitted = nudged = False
+  nudged = False
   abstained_reason: str | None = None
 
   def on_step(
     assistant: AssistantMessage, executions: tuple[ToolExecution, ...]
-  ) -> UserMessage | None:
-    nonlocal submitted, nudged, abstained_reason
-    if submitted:
-      return None
+  ) -> UserMessage | typing.Literal[TurnTermination.COMPLETED] | None:
+    nonlocal nudged, abstained_reason
     if assistant.tool_calls:
-      submitted = any(
+      if any(
         item.call.tool == SUBMIT_GRAPH_TOOL
         and isinstance(item.successful_input, SubmitGraphInput)
         and _submitted_interpretation(item.successful_input.graph, block_id, previous)
         for item in executions
-      )
+      ):
+        return TurnTermination.COMPLETED
     else:
       abstained_reason = _abstention_reason(assistant.content)
       if abstained_reason is None and has_submit and not nudged:
@@ -379,8 +378,6 @@ async def _run_agent(
     return None
 
   termination = await thread.start_turn(message, on_step_committed=on_step)
-  if submitted:
-    return "completed"
   if abstained_reason is not None:
     logger.info(
       "Media interpretation abstained",

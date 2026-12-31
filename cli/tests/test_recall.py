@@ -1,48 +1,49 @@
 import json
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 
-from click.testing import CliRunner
-
-from inkcre_cli.command import Invocation
-from inkcre_cli.main import cli
+import httpx
+from cli_harness import exchange, invoke
 
 
 class RecallTests(unittest.TestCase):
     def test_continue_one_ranking(self):
-        for mode in ["lexical", "semantic"]:
-            with (
-                self.subTest(mode=mode),
-                patch.object(Invocation, "client"),
-                patch.object(
-                    Invocation, "send", return_value={"matches": [], "next_cursor": "next"}
-                ) as send,
-            ):
-                result = CliRunner().invoke(
-                    cli,
-                    [
-                        "--json",
-                        "recall",
-                        "needle",
-                        "--mode",
-                        mode,
-                        "--cursor",
-                        "page",
-                        "--limit",
-                        "57",
-                    ],
-                    obj=Invocation(),
-                )
-                self.assertEqual(result.exit_code, 0, result.output)
-                body = send.call_args.kwargs["body"]
-                self.assertEqual(body["cursor"], "page")
-                self.assertEqual(body.get("options", body)["limit"], 57)
-                self.assertEqual(json.loads(result.output)[0]["next_cursor"], "next")
+        paths = json.loads((Path(__file__).parents[2] / "contracts/http/openapi.json").read_text())[
+            "paths"
+        ]
+        page = {"status": "found", "items": [{"entity": "block:27"}], "next_cursor": "next"}
+        for mode in ("lexical", "semantic"):
+            request, result = exchange(
+                ["recall", "needle", "--mode", mode, "--cursor", "page", "--limit", "57"], page
+            )
+            self.assertIn(request.method.lower(), paths[request.url.path])
+            self.assertEqual(
+                json.loads(request.content),
+                {"query": "needle", "features": [mode], "cursor": "page", "limit": 57},
+            )
+            self.assertEqual(result, [{"mode": mode, **page}])
 
-    def test_cursor_never_reused_across_modes(self):
-        result = CliRunner().invoke(
-            cli,
-            ["recall", "needle", "--mode", "lexical", "--mode", "semantic", "--cursor", "page"],
-            obj=Invocation(),
+    def test_rankings_keep_separate_options_cursors_and_failures(self):
+        args = ["recall", "needle", "--mode", "lexical", "--mode", "semantic", "--profile", "7"]
+        self.assertEqual(invoke([*args, "--cursor", "page"], self.fail).exit_code, 2)
+        sent = []
+        error = {"feature": "semantic", "code": "budget", "message": "no budget"}
+
+        def reply(request):
+            sent.append(json.loads(request.content))
+            if len(sent) == 1:
+                return httpx.Response(200, json={"status": "not_found", "items": []})
+            return httpx.Response(200, json={"status": "failed", "items": [], "errors": [error]})
+
+        result = invoke(args, reply)
+        self.assertEqual(
+            sent,
+            [
+                {"query": "needle", "features": ["lexical"]},
+                {"query": "needle", "features": ["semantic"], "profile": 7},
+            ],
         )
-        self.assertIn("使用 --cursor", result.output)
+        self.assertEqual(result.exit_code, 1)
+        first, second = json.loads(result.stdout)
+        self.assertEqual(first["status"], "not_found")
+        self.assertEqual(second["error"]["detail"], [error])

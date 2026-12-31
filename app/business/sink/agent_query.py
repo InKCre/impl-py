@@ -8,13 +8,14 @@ from app.business.extension.routing import ExtensionRouteMount
 
 from inkcre_core.database_contract import jobs as contracts
 from inkcre_core.database_contract.jobs import AgentQueryJobParameters
-from inkcre_core.business.agent import AgentManager, ToolExecution
+from inkcre_core.business.agent import AgentManager, ToolExecution, TurnTermination
 from inkcre_core.business.job import JobHandler, JobManager
 from app.middleware import require_peer_jwt
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.schemas.ai import (
   AssistantMessage,
   JSONValue,
+  NamedToolChoice,
   UserMessage,
 )
 from inkcre_core.schemas.job import JobModel
@@ -31,7 +32,9 @@ SUBMIT_QUERY_RESULT_TOOL = "submit_query_result"
 
 
 class AgentQueryConfig(pydantic.BaseModel, extra="forbid", frozen=True):
-  agent: int
+  agent: int = pydantic.Field(
+    description="Agent ID with tool calling and submit_query_result enabled."
+  )
 
 
 class AgentQueryReference(pydantic.BaseModel, extra="forbid", frozen=True):
@@ -56,8 +59,9 @@ class AgentQueryResultMissingError(RuntimeError):
 @AgentManager.tool(
   SUBMIT_QUERY_RESULT_TOOL,
   description=(
-    "Submit the answer to this information need and its supporting entities. "
-    "Cite entities with returned reasons and report whether a retrieval budget was reached."
+    "Submit a final Markdown answer with supporting Block or Relation IDs. "
+    "Cite evidence beside each claim and describe gaps or retrieval limits. "
+    "Finish checking the evidence before submitting."
   ),
   truncate_output=False,
 )
@@ -107,9 +111,20 @@ class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE
 
   async def execute(self, job: JobModel, query: str) -> None:
     thread = await AgentManager.create_thread(self.config.agent)
+    choice = thread.tool_choice
+    if (
+      not any(tool.id == SUBMIT_QUERY_RESULT_TOOL for tool in thread.tools)
+      or choice == "none"
+      or (isinstance(choice, NamedToolChoice) and choice.tool != SUBMIT_QUERY_RESULT_TOOL)
+    ):
+      raise AgentQueryResultMissingError(
+        f"Agent {self.config.agent} must allow submit_query_result in tools and tool_choice"
+      )
     result: dict[str, JSONValue] | None = None
 
-    def accept_result(_: AssistantMessage, executions: tuple[ToolExecution, ...]) -> None:
+    def accept_result(
+      _: AssistantMessage, executions: tuple[ToolExecution, ...]
+    ) -> typing.Literal[TurnTermination.COMPLETED] | None:
       nonlocal result
       for item in executions:
         if (
@@ -118,6 +133,10 @@ class AgentQuerySink(SinkBase[AgentQueryConfig], sink_type=AGENT_QUERY_SINK_TYPE
           and not item.result.is_error
         ):
           result = typing.cast(dict[str, JSONValue], item.result.content)
+      # A forced tool call cannot end the turn with a plain Assistant reply.
+      if result is not None and choice not in (None, "auto"):
+        return TurnTermination.COMPLETED
+      return None
 
     try:
       termination = await thread.start_turn(

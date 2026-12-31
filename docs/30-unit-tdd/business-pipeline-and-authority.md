@@ -42,7 +42,8 @@
 [Agent 线程](../../inkcre_core/business/agent/thread.py)由发起任务的代码持有。问答把结果交给 Job，整理和媒体解读把选中的事实交给图。任务结束后，Core 不再按线程 ID 缓存提示词、原件片段或工具输出。需要保留历史的 Python 调用方自行保存 `thread.snapshot`，其中可能有原文和私人数据。
 
 - 用 `await AgentManager.create_thread(agent_id)` 按当前配置启动，`await thread.start_turn(message)` 执行。要补充材料，等上一轮结束再调用 `start_turn`。中止用 `thread.abort()`。模型或工具吞掉取消异常时，仍要在下一次工具执行或历史更新前停下。
-- 业务代码需要判断一轮的结果时，向 `start_turn` 传入同步的 `on_step_committed`。一批并行工具全部返回后才按调用声明顺序交付。回调异常会终止任务。文本答复后，回调可返回一条 `UserMessage`，在当轮剩余额度内继续。媒体解读只在既没收到有效提交也没明确弃权时提醒一次。没有跨轮次的待发队列。
+- 业务代码需要判断一轮的结果时，向 `start_turn` 传入同步的 `on_step_committed`。一批并行工具全部返回后才按调用声明顺序交付。回调异常会终止任务。任务已完成时回调返回 `TurnTermination.COMPLETED`，无需模型再次确认。文本答复后，回调可返回一条 `UserMessage`，在当轮剩余额度内继续。媒体解读只在既没收到有效提交也没明确弃权时提醒一次。没有跨轮次的待发队列。
+- [一次问答的配置和取回](../../cli/README.md#把一次核对交给库内-agent)使用已启用的 `core.agent-query.v1`。执行时按同一份 Agent 配置检查和调用。缺少 `submit_query_result`、禁止调用或强制另一工具时，在发送问题前报错。要求每次调用工具的配置在首次有效提交的整批结束后完成。允许自由答复的配置可跨批修订。两者均按声明顺序取最后一次成功提交，普通文本不能替代提交。停止或失败时尽力保留已完成批次中的结果，仍须检查 Job 终态。进程崩溃、未结束的工具批次和最终写入失败都可能丢失结果。
 - 一轮的 `max_model_calls_per_turn` 限制线程直接发起的 `AIManager.chat` 调用次数。线程不再另请模型压缩上下文。工具内部的模型调用、供应商重试和词元用量另计。`context_window_tokens` 记录模型声明的窗口，不保证请求一定装得下。长任务可能被模型拒绝。优先缩小输入和工具返回范围，分开启动独立任务，或改用窗口更大的模型。
 - 工具默认保留首屏 8,000 个 Unicode 字符。超长时用 `read_tool_output` 和返回的 `next_offset` 续读。按顺序拼接 `content` 再解析 JSON，单页可以停在转义序列中间。`total_lines` 按保存文本中的实际换行计算，紧凑 JSON 算一行。旧分页仍从原来保存的文本读取，沿用旧的行数记录。
 - 保存用 `thread.snapshot.model_dump_json()`，读取用 `ThreadState.model_validate_json`。新任务只写一份消息，看 `state.messages`。旧快照仍以 `entries` 和 `leaf_id` 选择分支，恢复时沿用最后一次保存的摘要。`state.model_messages()` 可查看该分支送给模型的内容。旧树和 `tool_outputs` 可能包含其他分支。向模型提供分页必须经过 `thread.read_tool_output`，工具调用 ID 和输出 ID 都要匹配。

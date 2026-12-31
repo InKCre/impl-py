@@ -70,26 +70,19 @@ def recall(inv: Invocation, query, mode, limit, cursor, profile, min_score, enti
     _ = inv.client
     results = []
     for selected in dict.fromkeys(mode):
-        body = {"query": query}
-        if cursor is not None:
-            body["cursor"] = cursor
+        options = {"limit": limit, "cursor": cursor}
         if selected == "semantic":
-            options = {
-                key: value
-                for key, value in {
-                    "limit": limit,
-                    "min_score": min_score,
-                    "entity_types": entity_type or None,
-                }.items()
-                if value is not None
-            }
-            body.update({"profile": profile, "options": options})
-        elif limit is not None:
-            body["limit"] = limit
+            options.update(profile=profile, min_score=min_score, entity_types=entity_type or None)
+        body = {key: value for key, value in options.items() if value is not None}
         try:
             result = inv.send(
-                "POST", f"/retrieval/{selected}", params={"route_to_peer": peer}, body=body
+                "POST",
+                "/retrieval/features",
+                params={"route_to_peer": peer},
+                body={"query": query, "features": [selected], **body},
             )
+            if result["status"] == "failed":
+                raise CommandError(result["errors"])
             results.append({"mode": selected, **result})
         except CommandError as error:
             results.append({"mode": selected, "error": error.as_dict()})

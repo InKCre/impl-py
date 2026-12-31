@@ -41,7 +41,6 @@ from inkcre_core.business.organization_media import (
 )
 from inkcre_core.persistence.info_base.uow import graph_uow
 from inkcre_core.schemas.ai import (
-  AssistantMessage,
   OCRResult,
   TranscriptionResult,
   TranscriptionSegment,
@@ -201,7 +200,6 @@ async def test_media_textualization_interpretation_and_lexical_recall(
   chat = script_model(
     monkeypatch,
     save_interpretation(image.id, "orbital integration strategy"),
-    AssistantMessage(content="complete"),
   )
 
   # Indexing saved file facts must work even if the originals are offline.
@@ -251,9 +249,8 @@ async def test_media_textualization_interpretation_and_lexical_recall(
       "reason": "agent_not_locally_executable",
     }
   ]
-  initial, reply = chat.await_args_list
+  (initial,) = chat.await_args_list
   assert initial.args[0] == model_id
-  assert not reply.args[1][-1].results[0].is_error
   assert not children(audio.id, "interpretation")
   (saved,) = children(image.id, "interpretation")
   assert (await Lexical.maintain()).failed == 0

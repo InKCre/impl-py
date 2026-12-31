@@ -9,6 +9,7 @@ import inspect
 from itertools import count
 import json
 import time
+from typing import Literal
 import uuid
 
 import pydantic
@@ -55,7 +56,8 @@ logger = DiagnosticLogger("inkcre.agent.thread")
 
 
 type StepCommitted = Callable[
-  [AssistantMessage, tuple[ToolExecution, ...]], UserMessage | None
+  [AssistantMessage, tuple[ToolExecution, ...]],
+  UserMessage | Literal[TurnTermination.COMPLETED] | None,
 ]
 
 
@@ -171,8 +173,9 @@ class Thread:
   ) -> asyncio.Task[TurnTermination]:
     """Publish completed batches synchronously, before the next model request.
 
-    After a text reply the caller may request one more step within the same budget
-    by returning a follow-up message. A callback failure fails this turn.
+    Return TurnTermination.COMPLETED when the batch fulfilled the task, or a
+    UserMessage after a text reply to continue within the same budget.
+    A callback failure fails this turn.
     """
     if self.current_turn is not None and not self.current_turn.done():
       raise AgentTurnActiveError(f"Thread {self.id} has an active turn")
@@ -285,6 +288,8 @@ class Thread:
           else None
         )
         self._check_abort()
+        if follow_up is TurnTermination.COMPLETED:
+          return follow_up
         if not assistant.tool_calls:
           if follow_up is None:
             return TurnTermination.COMPLETED

@@ -160,8 +160,7 @@ async def test_video_interpretation_jobs_revisions_and_lexical_recall(
           {"from_block_id": previous, "to_block_id": -1, "content": "edited"}
         )
       return call(SUBMIT_GRAPH_TOOL, graph=graph)
-    assert result.tool_call_id.startswith("submit_graph-")
-    return AssistantMessage(content="Saved.")
+    pytest.fail(f"Unexpected model call after {result.tool_call_id}")
 
   async def transcribe(self, config, native_model_id, audio, **options):
     assert audio.mime_type in {"audio/mpeg", "audio/wav"} and audio.data
