@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.5 - 2026-12-31
+
+### Fixed
+
+- 原件读取失败保留 HTTP 状态以及网络、大小、格式等诊断。媒体索引状态支持按原因分页定位 Block 和重试时间，查询无需重读原件或调用模型。 (#source-diagnostics)
+
+
 ## 0.40.4 - 2026-12-31
 
 ### Fixed
