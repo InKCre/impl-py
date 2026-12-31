@@ -5,8 +5,6 @@ from collections.abc import Callable
 from contextvars import ContextVar
 import time
 
-from sqlalchemy import event
-
 from app.settings import Settings
 from inkcre_core.business.cron import CronManager
 from inkcre_core.business.job import JobManager
@@ -81,6 +79,8 @@ class DemandScheduler:
 
   def activity(self) -> None:
     """Piggyback recovery on actual use, without extending its hard deadline."""
+    if _SCANNING.get():
+      return
     now = self.clock()
     if now >= self.recover - _RECOVERY / 2:
       self.wake()
@@ -151,22 +151,11 @@ class DemandScheduler:
     return max(0.0, min([self.recover, *self.due.values()]) - self.clock())
 
   async def serve(self) -> None:
-    core = current_core()
-    engine = core.engine.sync_engine
-
-    def checkout(*_args) -> None:
-      if not _SCANNING.get():
-        self.activity()
-
-    with watch_changes(core, self.signal):
-      event.listen(engine, "checkout", checkout)
-      try:
-        while True:
-          self.changed.clear()
-          delay = await self.tick()
-          try:
-            await asyncio.wait_for(self.changed.wait(), timeout=delay)
-          except TimeoutError:
-            pass
-      finally:
-        event.remove(engine, "checkout", checkout)
+    with watch_changes(current_core(), self.signal, activity=self.activity):
+      while True:
+        self.changed.clear()
+        delay = await self.tick()
+        try:
+          await asyncio.wait_for(self.changed.wait(), timeout=delay)
+        except TimeoutError:
+          pass

@@ -118,6 +118,7 @@ class Core:
       self.engine = database
     self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
     self.on_transaction: Callable[[AsyncSession], None] | None = None
+    self.on_database_use: Callable[[], None] | None = None
     self.statement_sessions = (
       async_sessionmaker(
         self.engine.execution_options(isolation_level="AUTOCOMMIT"),

@@ -223,11 +223,14 @@ async def test_database_time_across_a_dst_fold(monkeypatch):
 
 
 @pytest.mark.database
-async def test_sleeping_worker_discovers_a_second_connection_and_drains(
+async def test_idle_worker_uses_local_business_reads_hints_and_deadlines(
   monkeypatch, empty_graph, job_execution
 ):
   from inkcre_core.business.lexical_retrieval.job import LEXICAL_MAINTAIN_JOB_TYPE
   from inkcre_core.business.info_base.resolver import register_core_resolvers
+  from inkcre_core.libs.obsrv.backends import PostgreSQLBackend
+  from inkcre_core.libs.obsrv.records import ObservationQuery
+  from inkcre_core.persistence.info_base.uow import graph_read_uow
   from inkcre_core.schemas.job import JobStatus
   from inkcre_core import Core
 
@@ -243,7 +246,8 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
     ),
     clock=lambda: now,
   )
-  other = Core(settings.database_url)
+  # Another Core can borrow our pool without signalling our worker.
+  other = Core(CORE.engine)
   original = runtime.tick
   settled = asyncio.Queue()
 
@@ -262,15 +266,33 @@ async def test_sleeping_worker_discovers_a_second_connection_and_drains(
       job = await JobManager.create(LEXICAL_MAINTAIN_JOB_TYPE, {})
     assert job.id
     assert not runtime.changed.is_set()
-    now = 1200.0
-    runtime.changed.set()
+    now = 601.0
+    backend = PostgreSQLBackend(CORE.sessions)
+    until = datetime.datetime.now(datetime.timezone.utc)
+    await backend.query(
+      ObservationQuery(since=until - datetime.timedelta(minutes=1), until=until)
+    )
+    with other.bind():
+      pending = await JobManager.get(job.id)
+      assert pending and pending.status == JobStatus.PENDING
+    assert runtime.recover == 1200 and not runtime.changed.is_set()
 
     async def finished(job_id):
-      while (row := await JobManager.get(job_id)) and not row.status.terminal:
-        await asyncio.sleep(0.01)
-      assert row and row.status == JobStatus.FINISHED
+      with other.bind():
+        while (row := await JobManager.get(job_id)) and not row.status.terminal:
+          await asyncio.sleep(0.01)
+        assert row and row.status == JobStatus.FINISHED
 
+    async with graph_read_uow() as graph:
+      await graph.blocks.get(1)
     await asyncio.wait_for(finished(job.id), timeout=5)
+
+    with other.bind():
+      silent = await JobManager.create(LEXICAL_MAINTAIN_JOB_TYPE, {})
+    assert silent.id
+    now += 1200
+    runtime.changed.set()
+    await asyncio.wait_for(finished(silent.id), timeout=5)
     with other.bind():
       hinted = await JobManager.create(LEXICAL_MAINTAIN_JOB_TYPE, {})
     assert hinted.id
