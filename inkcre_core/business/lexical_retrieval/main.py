@@ -302,9 +302,7 @@ class LexicalRetrievalManager:
         except _ProjectionUnavailable as error:
           report.record(block_id, "unavailable", str(error))
         except Exception as error:
-          reason = report_read_failure(
-            logger, "lexical.project", error, entity=("block", block_id)
-          )
+          reason = report_read_failure("lexical.project", error, entity=("block", block_id))
           report.record(block_id, "failed", reason or type(error).__name__)
         finally:
           # A candidate page holds every Block until it is fully consumed.
@@ -378,7 +376,7 @@ class LexicalRetrievalManager:
           context="lexical", materialize_missing=True
         )
       except Exception as error:
-        report_read_failure(logger, "lexical.extract", error, entity=("block", block_id))
+        report_read_failure("lexical.extract", error, entity=("block", block_id))
 
   @classmethod
   async def _project(

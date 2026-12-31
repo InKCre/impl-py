@@ -1,7 +1,6 @@
 """Discover registered sources and maintain resumable, per-sample media evidence."""
 
 import asyncio
-import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -30,9 +29,6 @@ from .features import Sample, extract
 
 if TYPE_CHECKING:
   from inkcre_core.business.semantic_retrieval.main import _ReportBuilder
-
-
-logger = logging.getLogger(__name__)
 
 
 def kinds() -> dict[str, str]:
@@ -66,7 +62,7 @@ async def read_samples(block: int, profile: int) -> list[Sample]:
     media = await ResolverManager.get(blocks[0]).read_media()
   except Exception as error:
     reason = report_read_failure(
-      logger, "media.read", error, entity=("block", block), profile=profile
+      "media.read", error, entity=("block", block), profile=profile
     )
     raise MediaReadError(reason or ReadFailure.UNKNOWN) from None
   if not media:

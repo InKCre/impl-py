@@ -721,9 +721,7 @@ async def _interpret_missing_media(
         interpretation = await _latest_interpretation(block_id, uow)
     except Exception as error:
       failed += 1
-      reason = report_read_failure(
-        logger, "media.interpret", error, entity=("block", block_id)
-      )
+      reason = report_read_failure("media.interpret", error, entity=("block", block_id))
       reason = reason or type(error).__name__
       permanent = isinstance(error, ResolverContentError) or reason in DEFERRED_HTTP_REASONS
       diagnostic(block_id, modality, "failed", reason)

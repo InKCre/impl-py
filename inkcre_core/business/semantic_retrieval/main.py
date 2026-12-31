@@ -494,7 +494,6 @@ class SemanticRetrievalManager:
         return True
       except Exception as error:
         reason = report_read_failure(
-          logger,
           "semantic.project",
           error,
           profile=profile_id,
