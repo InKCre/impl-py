@@ -18,13 +18,6 @@ Two writers recommend the same study. Months later you want to cite it. Which cl
 
 The assistant can search by keyword or meaning, follow relationships and read the saved material. Semantic search requires [an embedding configuration](docs/30-unit-tdd/multilingual-search.md). Saving new conclusions requires a separate, authorized operation.
 
-<details>
-<summary>See a newsletter open in the InKCre web app</summary>
-
-![Python Weekly in InKCre, with the issue contents on the left and a selected recommendation on the right](extensions/mail/docs/global/images/newsletter-reading-desktop.png)
-
-</details>
-
 ## Start with data you already have
 
 **An old mailbox.** With the Mail extension and project dependencies installed, preview an EML file from the repository root. Replace the path with your own.
