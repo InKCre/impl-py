@@ -103,6 +103,8 @@ _METADATA = frozenset(
     "inkcre.tool_call.id",
     "inkcre.resolver.id",
     "inkcre.block.id",
+    "inkcre.relation.id",
+    "inkcre.retrieval.profile",
     "inkcre.peer.target_id",
     "error.type",
     "reason",

@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from inkcre_core.business.media_retrieval.search import MediaSearchError, coverage
 from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
 from inkcre_core.schemas.feature_retrieval import FEATURE_RETRIEVAL_CAPABILITY, FeatureQuery
-from inkcre_core.schemas.media_retrieval import MediaCoverage
+from inkcre_core.schemas.media_retrieval import MediaCoverage, MediaStatusRequest
 from inkcre_core.business.peer import PeerHTTPInbound
 from inkcre_core.business.semantic_retrieval import (
   SemanticRetrievalManager,
@@ -119,11 +119,10 @@ async def feature_search(
 
 @ROUTER.get("/retrieval/media/status")
 async def media_status(
-  profile: int | None = fastapi.Query(default=None, gt=0),
-  block: int | None = fastapi.Query(default=None, gt=0),
+  request: typing.Annotated[MediaStatusRequest, fastapi.Query()],
 ) -> MediaCoverage:
   try:
-    return await coverage(profile, block)
+    return await coverage(**request.model_dump())
   except MediaSearchError as error:
     raise fastapi.HTTPException(422, str(error)) from None
 

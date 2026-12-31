@@ -12,7 +12,9 @@ from sqlalchemy.exc import NoResultFound
 
 from app.business.peer import PeerHTTPInbound
 from app.middleware import require_peer_jwt
+from inkcre_core.business.info_base.resolver.contracts import ResolverContentError
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
+from inkcre_core.business.info_base.storage.remote import StorageRequestError
 from inkcre_core.business.info_base.storage import (
   StorageManager,
   StorageContentTooLargeError,
@@ -117,16 +119,16 @@ async def _fetch_media(urls: tuple[str, ...], resolver: str) -> bytes:
         if response.status >= 400:
           response.raise_for_status()
         if response.status != 200:
-          raise fastapi.HTTPException(502, "X CDN did not return a complete media file")
+          raise StorageRequestError("GET", response.status)
         try:
           body = await read_response_bytes(response, DEFAULT_MAX_RESPONSE_BYTES)
         except StorageContentTooLargeError:
           continue
         expected = _IMAGE_MIME_TYPES if resolver == _IMAGE_RESOLVER else {"video/mp4"}
         if detect_media_type(body) not in expected:
-          raise fastapi.HTTPException(502, "X CDN response has an unsupported media format")
+          raise ResolverContentError(resolver, "unsupported X CDN media format")
         return body
-  raise fastapi.HTTPException(413, "X media exceeds the download size limit")
+  raise StorageContentTooLargeError("X media exceeds the download size limit")
 
 
 async def _read_media(
@@ -179,6 +181,16 @@ async def save_captured_media(
 
   try:
     content = await _fetch_media(urls, resolver)
+  except StorageContentTooLargeError as error:
+    raise fastapi.HTTPException(413, "X media exceeds the download size limit") from error
+  except ResolverContentError as error:
+    raise fastapi.HTTPException(
+      502, "X CDN response has an unsupported media format"
+    ) from error
+  except StorageRequestError as error:
+    raise fastapi.HTTPException(
+      502, "X CDN did not return a complete media file"
+    ) from error
   except TimeoutError as error:
     raise fastapi.HTTPException(504, "X CDN request timed out") from error
   except aiohttp.ClientError as error:

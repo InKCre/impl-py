@@ -565,6 +565,10 @@ def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
             assert (await call("media_index_status", profile=media_profile))[
               "profile"
             ] == media_profile
+            failures = await call(
+              "media_index_status", profile=media_profile, reason="source_timeout", limit=1
+            )
+            assert failures["matching"] == []
             invalid_media = await client.call_tool(
               "query",
               {

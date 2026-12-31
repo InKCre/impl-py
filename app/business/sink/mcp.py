@@ -832,7 +832,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       name="media_index_status",
       description=(
         "Inspect media coverage without calling AI. Pass block to see the archived "
-        "original and frame or sound window states. Rejected frames keep local evidence."
+        "original and frame or sound window states. Rejected frames keep local evidence. "
+        "Or pass a failure reason from targets to list matching blocks and retry times. "
+        "Continue with after_block=next_after_block, keeping the same profile and reason."
       ),
       structured_output=False,
       annotations=ToolAnnotations(
@@ -842,7 +844,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
     async def media_status(ctx: Context) -> CallToolResult:
       try:
         body = MediaStatusRequest.model_validate(_wire_arguments(ctx))
-        status = await coverage(body.profile, body.block)
+        status = await coverage(**body.model_dump())
       except pydantic.ValidationError as error:
         validation_reason(error)
         return _tool_error("invalid_arguments", "Invalid media status parameters")

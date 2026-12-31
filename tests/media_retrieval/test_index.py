@@ -542,7 +542,9 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
     (404, "http_404", 24),
     (403, "http_403", 1),
     (403, "http_403", 24),
-    (503, "source_failed", 1),
+    (401, "http_401", 1),
+    (429, "http_429", 1),
+    (503, "http_503", 1),
     (410, "http_410", 1),
     (410, "http_410", 24),
   ):
@@ -576,3 +578,54 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
     )
     db.commit()
   assert async_runner.run(coverage(pid, block)).targets == {"not_indexed": 1}
+
+
+def test_failure_details_do_not_require_known_ids_or_a_second_read(
+  graph, async_runner, monkeypatch, caplog
+):
+  from run import api_app, settings
+
+  pid, _, ids = graph
+  calls = []
+
+  async def timeout(self):
+    calls.append(1)
+    raise TimeoutError("private-signed-pointer")
+
+  monkeypatch.setattr(ImageResolver, "read_media", timeout)
+  report = async_runner.run(
+    SemanticRetrievalManager.maintain(
+      pid, EmbeddingMaintenanceOptions(scan_page_size=2, diagnostic_limit=1)
+    )
+  )
+  assert report.failed == 2 and report.diagnostics[0].reason == "source_timeout"
+  assert "private-signed-pointer" not in caplog.text
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  client = TestClient(
+    api_app, headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  )
+  params = {"profile": pid, "reason": "source_timeout", "limit": 1}
+  path = "/retrieval/media/status"
+  page = client.get(path, params=params).json()
+  assert page["targets"]["source_timeout"] == 2
+  assert page["matching"][0]["block"] == page["next_after_block"] == ids[0]
+  assert page["matching"][0]["retry_at"]
+  last = client.get(path, params={**params, "after_block": ids[0]}).json()
+  assert [item["block"] for item in last["matching"]] == [ids[1]]
+  assert not last.get("next_after_block")
+  assert len(calls) == 2
+  assert client.get(path, params={"after_block": ids[0]}).status_code == 422
+  assert client.get(path, params={**params, "block": ids[0]}).status_code == 422
+  for features in (["shape"], ["words", "shape"]):
+    response = client.post(
+      "/retrieval/features",
+      json={
+        "profile": pid,
+        "reference": {"block": ids[0]},
+        "features": features,
+        **({"query": "sea"} if "words" in features else {}),
+      },
+    )
+    assert response.status_code == 200
+    assert "source_timeout" in response.json()["errors"][0]["message"]
+    assert "private-signed-pointer" not in response.text

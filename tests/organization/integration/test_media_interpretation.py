@@ -537,7 +537,8 @@ def test_media_job_scan_advances_past_failed_first_batch(
       "ValueError",
     ]
     assert "http_403" in caplog.text and "http_404" in caplog.text
-    assert "ValueError: corrupt image" in caplog.text
+    assert any(r.__dict__.get("error.type") == "ValueError" for r in caplog.records)
+    assert "corrupt image" not in caplog.text
     assert "secret-value" not in json.dumps(first) + caplog.text
     assert "media.invalid" not in json.dumps(first) + caplog.text
 

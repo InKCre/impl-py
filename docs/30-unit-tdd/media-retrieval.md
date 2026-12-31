@@ -55,7 +55,26 @@ hits(found) | hits(found).expand(direction="in")
 
 ## 查看缺口
 
-`GET /retrieval/media/status?profile=7&block=42` 对应 MCP 的 `media_index_status({"profile":7,"block":42})`。省略 `block` 查整套索引。提供块 ID 时返回解析到的原件和 `positions` 中的各采样位置。状态查询不会发起模型请求。
+`GET /retrieval/media/status?profile=7&block=42` 对应 MCP 的 `media_index_status({"profile":7,"block":42})`。省略 `block` 查整套索引。提供块 ID 时返回解析到的原件和 `positions` 中的各采样位置。状态查询只读已有记录，不下载原件，也不发起模型请求。
+
+要定位失败项，先从 `targets` 选择实际出现的原因，再用 `media_index_status({"profile":7,"reason":"http_403"})` 或 `GET /retrieval/media/status?profile=7&reason=http_403`。保持 `profile` 和 `reason`，把返回的 `next_after_block` 作为下一页的 `after_block`，直到没有下一页。每页默认 20 项，`limit` 可选 1 至 100。列表按原件 Block ID 升序排列，反映各页查询时的当前状态，已恢复的项会退出列表。`matching` 中的 `retry_at` 是计划重试时间，处理中的项只标 `processing`，不会把租约到期时间当成重试时间。按 `block` 查采样位置和按 `reason` 列出目标是两种独立查询。
+
+### 原件读取诊断
+
+读取失败时，目标状态、维护作业和结构化日志使用同一原因码。日志可按 `operation=media.read`、`inkcre.retrieval.profile` 和 `inkcre.block.id` 关联，另有 `reason`、`error.type` 及适用时的 `http.response.status_code`。作业的诊断列表有长度限制，当前失败项可通过上述状态查询继续翻页。
+
+| 原因码 | 可确认的事实 |
+| --- | --- |
+| `http_401`、`http_403` | 服务端要求认证或拒绝请求。仅凭 403 无法区分签名过期、访问策略或账号权限。 |
+| `http_404`、`http_410` | 服务端报告未找到或资源已移除。404 本身不能证明原件永久丢失。 |
+| `http_429`、`http_503` 等 | 来源返回的实际 HTTP 状态。与模型调用阶段的限流分开记录。 |
+| `source_dns`、`source_tls`、`source_connection`、`source_timeout` | 域名解析、TLS 校验或握手、连接错误、超时。 |
+| `source_payload`、`source_redirect`、`source_invalid_url` | 响应体传输错误、重定向次数过多、地址无效。 |
+| `source_too_large`、`source_invalid_content` | 读取超出大小上限、内容未通过格式检查。后续解码器失败另记为 `decode_failed`。 |
+| `source_not_found`、`source_permission` | 读取端明确报告对象缺失或权限错误。 |
+| `source_failed` | 历史笼统记录或未识别的错误。没有原始证据时不推断具体原因。 |
+
+新诊断不存储原始异常消息、签名地址和响应体。历史目标在下次正常处理时更新。用 Block 作查询参照时，如需读取原件且读取失败，特征错误消息也会携带原因码。
 
 - `targets` 按材料计数。`not_indexed` 表示尚无目标，`pending` 等待处理，`processing` 正在处理，`partial` 等待续作。`unavailable` 表示没有适用材料，`source_failed` 表示一般原件读取失败，`decode_failed` 表示内容无法解码。
 - X 视频索引与保存共用下载规则。优先选码率最高的可信 MP4，声明大小或流式读取超过 64 MiB 时依次尝试较小版本。请求共用 30 秒时限。访问被拒、重定向和格式不符时不会遍历其他版本。
