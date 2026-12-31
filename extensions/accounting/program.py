@@ -693,7 +693,9 @@ or ignore for bulk decisions. Use transfer_accounts for the other funding accoun
 unresolved transfer. For mixed payments use matches with the actual bank debit and map
 the Alipay balance account.
 After user review, pass the same summary arguments and token to accounting_bill_generate.
-Each call processes up to 300 groups. Use next_token with the same arguments to continue.
+Each call applies decisions only to the matching groups it processes (up to 300).
+Use next_token with the same arguments to continue. Detail mode applies only the page.
+Later evidence links leave the existing voucher memo unchanged.
 Generate drafts by default. With explicit approval to post the reviewed drafts, pass
 post=True to generate and post together. Alternatively, post saved drafts with
 accounting_bill_post by start/end or voucher IDs, up to 500 at a time. Use status="all"
@@ -719,7 +721,9 @@ def for_books(allowed: frozenset[int]) -> ExtensionProgram:
     "Accounting for the books granted to this Sink.",
     "Use accounting_books({}) for the available books, accounting_accounts for "
     "account IDs and accounting_vouchers then accounting_voucher for entries and "
-    "evidence IDs. Existing references do not grant access to their targets. "
+    "evidence IDs. To check later merchant details, use accounting_bill_preview "
+    'with this book, rows set to the evidence IDs, detail=True and status="all". '
+    "Existing references do not grant access to their targets. "
     "General search, graph navigation, direct Block reads, opening books and "
     "importing files are unavailable. Use strings for amounts and YYYY-MM-DD for dates.",
     _functions(allowed),

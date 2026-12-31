@@ -33,6 +33,7 @@ from .bill_matching import (
   flow,
   ignored,
   manual_groups,
+  payment_matches,
   reconcile,
 )
 from .domain import (
@@ -229,19 +230,6 @@ def _match_pairs(body: PreviewBody) -> set[tuple[int, int]]:
     for bank, value in body.matches.items()
     for provider in (value if isinstance(value, list) else [value])
   }
-
-
-def _match_restore(pairs: set[tuple[int, int]], restore: set[int]) -> set[int]:
-  restored = set(restore)
-  # Restoring any constituent revokes the reviewed split/combined match as a whole.
-  while (
-    linked := {
-      identity for pair in pairs if restored.intersection(pair) for identity in pair
-    }
-    - restored
-  ):
-    restored.update(linked)
-  return restored
 
 
 async def _bill_file(graph: Graph, identity: int) -> BlockModel:
@@ -743,51 +731,87 @@ async def _existing(graph: Graph, documents: dict[int, Data]) -> Existing:
 
 
 class _Decisions:
-  """Apply this review's changes to saved evidence. Restoring keeps funding."""
+  """Use all evidence to reconcile. Save a choice only with a reviewed group."""
 
   def __init__(self, book: Node, body: Preview):
-    restore = set(body.restore)
-    self.saved_ignored = set(book.targets("bill_ignore"))
-    self.omitted = (self.saved_ignored - restore) | set(body.ignore)
-    self.independent = (set(book.targets("bill_independent")) - restore) | set(
-      body.independent
-    )
-    self.links = {
-      (link.content, link.to_block_id): row_id(link)
-      for link in book.links
-      if link.content in (edge("bill_ignore"), edge("bill_independent"))
-      or link.content.startswith((edge(MATCH), edge(DISTINCT)))
-    }
     self.funding = dict(book.tagged(FUNDING))
+    self._add: defaultdict[int, set[tuple[int, str]]] = defaultdict(set)
+    self._remove: defaultdict[int, set[int]] = defaultdict(set)
+    restore = set(body.restore)
 
-    def pairs(prefix: str) -> list[tuple[int, int, int]]:
-      return [
-        (int(label.removeprefix(edge(prefix))), target, relation)
-        for (label, target), relation in self.links.items()
-        if label.startswith(edge(prefix))
-      ]
+    def singles(label: str) -> dict[int, int]:
+      return {
+        link.to_block_id: row_id(link) for link in book.links if link.content == edge(label)
+      }
 
-    self.saved_matches = {(a, b): link for a, b, link in pairs(MATCH)}
-    self.requested = _match_pairs(body)
-    removed = _match_restore(set(self.saved_matches), restore)
-    self.matches = self.requested | {
-      (a, b) for a, b in self.saved_matches if a not in body.matches and a not in removed
-    }
+    self._ignored = singles("bill_ignore")
+    self._independent = singles("bill_independent")
+    for saved in (self._ignored, self._independent):
+      for identity in restore & saved.keys():
+        self._remove[identity].add(saved[identity])
+    self.omitted = (self._ignored.keys() - restore) | set(body.ignore)
+    self.independent = (self._independent.keys() - restore) | set(body.independent)
+
+    def pairs(prefix: str) -> dict[tuple[int, int], int]:
+      return {
+        (int(source), link.to_block_id): row_id(link)
+        for source, link in book.tagged(prefix)
+      }
+
+    saved = pairs(MATCH)
+    requested = _match_pairs(body)
+    self.matches = requested.copy()
+    for bank, provider in requested - saved.keys():
+      self._add[bank].add((provider, f"{MATCH}{bank}"))
+    for payment in payment_matches(saved.keys()):
+      members = {i for pair in payment for i in pair}
+      remaining = payment - requested
+      if not restore.isdisjoint(members):
+        # A split can appear on separate pages after undo. Reviewing any
+        # part of this payment commits the same undo, once.
+        removed = {saved[pair] for pair in remaining}
+        for identity in members:
+          self._remove[identity].update(removed)
+        continue
+      for pair in remaining:
+        bank, _ = pair
+        if bank in body.matches:
+          self._remove[bank].add(saved[pair])
+        else:
+          self.matches.add(pair)
+
     self.distinct: defaultdict[int, set[int]] = defaultdict(set)
-    separate = pairs(DISTINCT)
-    for a, b, _ in separate:
+    different = pairs(DISTINCT)
+    confirmed = {
+      (min(a, b), max(a, b)) for a, peers in body.separate_from.items() for b in peers
+    }
+    for (a, b), link in different.items():
       if restore.isdisjoint((a, b)):
         self.distinct[a].add(b)
         self.distinct[b].add(a)
+      elif (a, b) not in confirmed and (b, a) not in confirmed:
+        for identity in (a, b):
+          self._remove[identity].add(link)
+    for a, b in confirmed:
+      if (a, b) not in different and (b, a) not in different:
+        for identity in (a, b):
+          self._add[identity].add((b, f"{DISTINCT}{a}"))
 
-    # Either endpoint can restore a pair, including a link outside this view.
-    self.restored: defaultdict[int, set[int]] = defaultdict(set)
-    for (_, target), link in self.links.items():
-      if target in restore:
-        self.restored[target].add(link)
-    for source, _, link in separate:
-      if source in restore:
-        self.restored[source].add(link)
+  def changes(self, row: Data) -> tuple[set[tuple[int, str]], set[int]]:
+    ids = [item["id"] for item in row["items"]]
+    add = {pair for i in ids for pair in self._add.get(i, ())}
+    remove = {link for i in ids for link in self._remove.get(i, ())}
+    if row["confirmed_ignore"] and row["status"] == "ignored":
+      saved, label = self._ignored, "bill_ignore"
+    elif row["confirmed_independent"] and row["status"] in {"ready", "draft", "posted"}:
+      saved, label = self._independent, "bill_independent"
+    else:
+      return add, remove
+    if ids[0] in saved:
+      remove.discard(saved[ids[0]])
+    else:
+      add.add((ids[0], label))
+    return add, remove
 
 
 def _counts_as(row: Data, filtering: str) -> bool:
@@ -1328,10 +1352,7 @@ async def plan(graph: Graph, body: Preview, *, batch_size: int | None = None) ->
     actionable = (
       row
       for row in matching_rows()
-      if row["status"] == "ready"
-      or row["attachments"]
-      or (row["confirmed_ignore"] and row["items"][0]["id"] not in decisions.saved_ignored)
-      or any(item["id"] in decisions.restored for item in row["items"])
+      if row["status"] == "ready" or row["attachments"] or any(decisions.changes(row))
     )
     page = [row for i, row in enumerate(actionable) if i <= batch_size]
   else:
@@ -1407,62 +1428,20 @@ async def generate(graph: Graph, body: Generate) -> Data:
     fail("token", "预览内容已变，请重新预览", 409)
   review = result.review
   context, decisions = review.accounts.book, review.decisions
-  if body.detail:
-    page = result.rows
-    included = {item["id"] for row in page for item in row["items"]}
-  else:
-    page = result.rows[: body.batch_size]
-    included = {item.id for group in review.groups for item in group.items}
+  page = result.rows if body.detail else result.rows[: body.batch_size]
   recorded = []
   batch = journal.PostingBatch(context)
   links = []
-  replaced = {
-    link for key in decisions.restored.keys() & included for link in decisions.restored[key]
-  }
-  restored = _match_restore(set(decisions.saved_matches), set(body.restore) & included)
-  for pair, relation in decisions.saved_matches.items():
-    bank, _ = pair
-    if bank in restored or (
-      bank in included and bank in body.matches and pair not in decisions.requested
-    ):
-      replaced.add(relation)
-
-  def confirm(label: str, target: int) -> None:
-    previous = decisions.links.get((edge(label), target))
-    if previous is None or previous in replaced:
-      links.append((body.book, target, label))
-
-  for source, target in sorted(decisions.requested):
-    if source in included or target in included:
-      confirm(f"{MATCH}{source}", target)
-  for source, peers in body.separate_from.items():
-    for target in peers:
-      if source in included or target in included:
-        confirm(f"{DISTINCT}{source}", target)
+  additions = set()
+  replaced = set()
   linked = set()
   for row in page:
-    identity = row["items"][0]["id"]
-    if row["confirmed_independent"] and row["status"] in {"ready", "draft", "posted"}:
-      confirm("bill_independent", identity)
-    if row["confirmed_ignore"] and row["status"] == "ignored":
-      confirm("bill_ignore", identity)
+    add, remove = decisions.changes(row)
+    additions.update(add)
+    replaced.update(remove)
     for owner, evidence in row["attachments"].items():
       links.extend((owner, item, "evidence") for item in evidence)
       linked.add(owner)
-      header = review.existing.documents[owner]
-      names = [
-        item["name"]
-        for item in row["items"]
-        if item["id"] in evidence
-        and item["name"]
-        and item["source"] != "ccb"
-        and item["name"] not in header["memo"]
-      ]
-      if names:
-        batch.updates[owner] = header
-        header["memo"] = "；".join(filter(None, [header["memo"], *dict.fromkeys(names)]))[
-          :4000
-        ]
     if row["status"] == "ready":
       for identity in row["proposal"]["evidence"]:
         target = review.funding_accounts.get(identity)
@@ -1480,6 +1459,7 @@ async def generate(graph: Graph, body: Generate) -> Data:
       if body.post:
         batch.record(doc)
       recorded.append(doc)
+  links.extend((body.book, target, label) for target, label in sorted(additions))
   if replaced:
     await graph.uow.relations.delete_many(replaced)
   await batch.save(graph, recorded, links=links)

@@ -2,7 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -233,6 +233,26 @@ def _manual_compatible(
   )
 
 
+def payment_matches(pairs: Collection[tuple[int, int]]) -> Iterator[set[tuple[int, int]]]:
+  """All pairs sharing a statement row describe one indivisible payment."""
+  by_row: defaultdict[int, set[tuple[int, int]]] = defaultdict(set)
+  for pair in pairs:
+    for row in pair:
+      by_row[row].add(pair)
+
+  for bank, _ in sorted(pairs):
+    if bank not in by_row:
+      continue
+    payment = set()
+    pending = {bank}
+    while pending:
+      for pair in by_row.pop(pending.pop(), ()):
+        if pair not in payment:
+          payment.add(pair)
+          pending.update(pair)
+    yield payment
+
+
 def manual_groups(
   items: dict[int, Item],
   pairs: set[tuple[int, int]],
@@ -240,28 +260,14 @@ def manual_groups(
   funding: dict[int, int],
   accounts: set[str],
 ) -> list[Group]:
-  by_bank: defaultdict[int, set[int]] = defaultdict(set)
-  by_provider: defaultdict[int, set[int]] = defaultdict(set)
-  for bank, provider in pairs:
-    by_bank[bank].add(provider)
-    by_provider[provider].add(bank)
-  if (
-    by_bank.keys() & by_provider.keys()
-    or (by_bank.keys() | by_provider.keys()) - items.keys()
-  ):
-    raise ValueError("指定的证据重复或不属于本账簿")
-  if any(
-    len(by_bank[bank]) > 1 and len(by_provider[provider]) > 1 for bank, provider in pairs
-  ):
-    raise ValueError("请指定一对一、一对多或多对一的对应流水")
   result = []
-  remaining = set(by_bank)
-  for bank in sorted(by_bank):
-    if bank not in remaining:
-      continue
-    providers = by_bank[bank]
-    banks = set().union(*(by_provider[provider] for provider in providers))
-    remaining.difference_update(banks)
+  for payment in payment_matches(pairs):
+    banks = {bank for bank, _ in payment}
+    providers = {provider for _, provider in payment}
+    if banks & providers or (banks | providers) - items.keys():
+      raise ValueError("指定的证据重复或不属于本账簿")
+    if len(banks) > 1 and len(providers) > 1:
+      raise ValueError("请指定一对一、一对多或多对一的对应流水")
     bank_items = sorted(
       (items[identity] for identity in banks), key=lambda item: item.order
     )

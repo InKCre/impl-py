@@ -274,6 +274,15 @@ async def test_corporate_files_coverage_and_split_matches(mcp):
   (reviewed,) = (await _review_preview(mcp, args))["rows"]
   assert reviewed["status"] == "draft" and reviewed["voucher"] == draft["id"]
 
+  # After undo the two partial debits fall on separate pages. Committing
+  # either debit must withdraw the whole match without duplicating the draft.
+  undo = {**args, "restore": [two[0]], "rows": [two[1]]}
+  await _review_generate(mcp, undo)
+  assert len((await _review_preview(mcp, args))["rows"]) > 1
+  assert not (await _review_generate(mcp, selected))["drafts"]
+  (restored,) = (await _review_preview(mcp, args))["rows"]
+  assert restored["voucher"] == draft["id"]
+
 
 def test_formats_validate_before_reconciling():
   statements = [
@@ -1274,9 +1283,13 @@ async def test_bill_order_preserves_funds_and_classification(mcp):
   (candidate,) = pending["rows"]
   assert candidate["status"] == "pending"
   assert candidate["duplicates"][0]["row"] == merchant_id
-  assert candidate["duplicates"][0]["vouchers"]
+  (tx,) = candidate["duplicates"][0]["vouchers"]
+  before = await mcp.query("accounting_voucher", book=book, tx=tx)
   await _seed_bill_rows(book, platforms[:-1])
   assert await finish(args) == closing
+  after = await mcp.query("accounting_voucher", book=book, tx=tx)
+  assert set(after.pop("evidence")) > set(before.pop("evidence"))
+  assert after == before
   for code, rows in [("1002", banks_a), ("1003", banks_b)]:
     assert Decimal(closing[code]) == sum(flow(row) for row in rows)
   assert Decimal(closing["1005"]) == Decimal("-27")
@@ -1456,27 +1469,40 @@ async def test_mixed_payment_does_not_reuse_a_booked_bank_line(mcp, posted):
 
 @pytest.mark.database
 async def test_summary_token_covers_unseen_rows_and_continues(mcp):
-  order = sample(WECHAT, "示例商户-退款", "3.00")
-
+  order = sample(WECHAT, "商户消费", "15.00")
+  debit = sample(BANK_A, "消费", "15.00")
+  all_rows = await _review_book(mcp, {order.method: "1002", debit.method: "1002"})
+  book = all_rows["book"]
+  ids = await _seed_bill_rows(
+    book, [replace(row, number=str(i)) for row in (order, debit) for i in range(4)]
+  )
   args = {
-    **await _review_book(mcp, {"零钱": "1004"}),
+    **all_rows,
     "detail": False,
     "status": "ready",
+    "matches": dict(zip(ids[4:], ids[:4], strict=True)),
   }
-  await _seed_bill_rows(args["book"], [replace(order, number=str(n)) for n in range(3)])
+  empty = {**args, "status": "posted"}
+  assert (await _review_generate(mcp, empty))["generated"] == 0
+  assert not any(
+    "用户指定流水" in row["inferred"]
+    for row in (await _review_preview(mcp, all_rows))["rows"]
+  )
   review = await _review_preview(mcp, args)
-  await _seed_bill_rows(args["book"], [replace(order, number="未复核的第四行")])
+  await _seed_bill_rows(book, [replace(order, number="未复核的行", mixed=True)])
   stale = {**args, "token": review["token"], "batch_size": 1}
   error = await mcp.action("accounting_bill_generate", **stale, error=True)
   assert "预览内容已变" in error["message"]
   fresh = await _review_preview(mcp, args)
   token = fresh["token"]
-  for size, remaining in [(2, True), (2, False)]:
+  for saved in (2, 4):
     batch = {**args, "token": token, "batch_size": 2, "post": True}
     applied = await mcp.action("accounting_bill_generate", **batch)
-    assert applied["generated"] == applied["posted"] == size
+    assert applied["generated"] == applied["posted"] == 2
+    page = await _review_preview(mcp, all_rows)
+    assert sum("用户指定流水" in row["inferred"] for row in page["rows"]) == saved
     token = applied["next_token"]
-    assert bool(token) == remaining
+    assert bool(token) == (saved < 4)
 
 
 @pytest.mark.database
