@@ -75,16 +75,20 @@ async def collected_references(block_id: int) -> dict[str, int]:
     return await _linked(uow, block_id)
 
 
-async def _shared_originals(
-  uow: GraphUnitOfWork, urls: set[str]
-) -> dict[str, materials.Original]:
-  """Reuse a previously resolved URL without copying another author's context."""
+async def _archive(uow: GraphUnitOfWork, urls: set[str]) -> materials.Archive:
+  """Only a saved webpage is reusable by URL. Native names may change hands."""
   edges = await uow.relations.find_json_field_many(REFERENCE_PREFIX, "url", urls)
-  result = {}
+  targets = await uow.blocks.metadata({edge.to_block_id for edge in edges})
+  archive: materials.Archive = {}
   for edge in edges:
     data = json.loads(edge.content)
-    result[data["url"]] = edge.to_block_id, data["final_url"]
-  return result
+    url = data["url"]
+    target = targets.get(edge.to_block_id)
+    if target and target.resolver == "core.text.v1":
+      archive[url] = target.id, data["final_url"]
+    else:
+      archive.setdefault(url, None)
+  return archive
 
 
 async def _publish(
@@ -112,10 +116,10 @@ async def _publish(
       await uow.blocks.acquire_transaction_lock(
         {f"organization.reference:{url}" for url in pages}
       )
-      shared = await _shared_originals(uow, set(pages))
-      for url in shared:
-        del pages[url]
-      targets.update(shared)
+      for url, original in (await _archive(uow, set(pages))).items():
+        if original is not None:
+          targets[url] = original
+          del pages[url]
       targets.update(await materials.store_webpages(pages, uow))
     links = []
     for url, (original, final_url) in targets.items():
@@ -155,12 +159,12 @@ async def expand_references(
   slots = asyncio.Semaphore(3)
 
   async def resolve(
-    url: str, shared: dict[str, materials.Original]
+    url: str, archive: materials.Archive
   ) -> tuple[str, materials.Target | None]:
     async with slots:
       try:
-        target = shared.get(url) or await materials.resolve_reference(
-          url, source_id=source_id
+        target = await materials.resolve_reference(
+          url, source_id=source_id, archive=archive
         )
         return url, target
       except materials.UnsupportedReference as exc:
@@ -174,10 +178,10 @@ async def expand_references(
   # Bound buffered page bodies even for an unbounded manual selection.
   for batch in batched(missing, 30):
     async with graph_read_uow() as uow:
-      shared = await _shared_originals(uow, set(batch)) if source_id is None else {}
+      archive = await _archive(uow, set(batch)) if source_id is None else {}
     # Keep request order in the report, but publish before the slowest request finishes.
     async with asyncio.TaskGroup() as group:
-      pending = {group.create_task(resolve(url, shared)) for url in batch}
+      pending = {group.create_task(resolve(url, archive)) for url in batch}
       while pending:
         done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         results = dict(t.result() for t in done)

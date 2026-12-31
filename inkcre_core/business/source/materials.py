@@ -17,9 +17,13 @@ class UnsupportedReference(ValueError):
 
 type Original = tuple[int, str]
 type Target = Original | Webpage
+# A known link without a public copy must not trigger an anonymous fetch.
+type Archive = dict[str, Original | None]
 
 
-async def resolve_reference(url: str, *, source_id: int | None) -> Target:
+async def resolve_reference(
+  url: str, *, source_id: int | None, archive: Archive | None = None
+) -> Target:
   """Never choose a credentialed account implicitly, even for a recognized URL."""
   if source_id is not None:
     target = await SourceManager.get_source_ins(source_id)
@@ -35,6 +39,11 @@ async def resolve_reference(url: str, *, source_id: int | None) -> Target:
     with execution_scope(owner) as active:
       if active and (known := await owner.find_reference(url)) is not None:
         return known, url
+
+  if archive is not None and url in archive:
+    if (page := archive[url]) is None:
+      raise UnsupportedReference("unresolved_native_reference")
+    return page
 
   host = urlsplit(url).hostname or ""
   if host in {"youtu.be", "youtube.com"} or host.endswith(".youtube.com"):

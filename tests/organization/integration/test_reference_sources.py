@@ -73,29 +73,31 @@ async def test_twitter_to_github_without_star_membership(
   config = {"github_token": "fixture"}
   source = await SourceManager.create(source_type, config=config)
   assert source.id is not None
+
+  def post_form(post_id: str):
+    return BlockForm(
+      resolver=POST_RESOLVER,
+      content=json.dumps(
+        {
+          "id": post_id,
+          "authorId": "456",
+          "createdAt": "2026-01-01T00:00:00Z",
+          "text": {
+            "text": "A B",
+            "entities": [
+              {"type": "url", "range": [0, 1], "expanded": first},
+              {"type": "url", "range": [2, 3], "expanded": second},
+            ],
+          },
+        }
+      ),
+    )
+
   async with graph_uow() as uow:
     known = await uow.blocks.create(
       GitHubRepositoryResolver.create_block(repository("Known"))
     )
-    post = await uow.blocks.create(
-      BlockForm(
-        resolver=POST_RESOLVER,
-        content=json.dumps(
-          {
-            "id": "123",
-            "authorId": "456",
-            "createdAt": "2026-01-01T00:00:00Z",
-            "text": {
-              "text": "A B",
-              "entities": [
-                {"type": "url", "range": [0, 1], "expanded": first},
-                {"type": "url", "range": [2, 3], "expanded": second},
-              ],
-            },
-          }
-        ),
-      )
-    )
+    post = await uow.blocks.create(post_form("123"))
     assert post.id and known.id
   assert [i["url"] for i in await expand_references(post.id)] == [first, second]
   (reused,) = await expand_references(post.id, collect=True, urls=[first])
@@ -125,6 +127,23 @@ async def test_twitter_to_github_without_star_membership(
   assert await stars.Source(source.id).fetch_reference(renamed) == fetched
   assert await stars.Source.find_reference(second) is None
   assert await stars.Source.find_reference(renamed) == fetched
+
+  # The same URL on a different post is not evidence of the same repository.
+  async with graph_uow() as uow:
+    later = await uow.blocks.create(post_form("124"))
+    assert later.id
+  (unknown,) = await expand_references(later.id, collect=True, urls=[second])
+  assert unknown["status"] == "unsupported"
+  async with graph_uow() as uow:
+    replacement = await uow.blocks.create(
+      GitHubRepositoryResolver.create_block(repository("New"))
+    )
+  (current,) = await expand_references(later.id, collect=True, urls=[second])
+  assert current["original"] == replacement.id != fetched
+  assert await expand_references(post.id, collect=True) == [reused, result]
+  public.assert_not_awaited()
+  assert len(github_requests) == 2
+
   async with graph_uow() as uow:
     await uow.blocks.create(GitHubRepositoryResolver.create_block(repository("Renamed")))
   with pytest.raises(ValueError, match="Multiple"):
