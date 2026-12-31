@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.4 - 2026-12-31
+
+### Fixed
+
+- 修正 MP4 动图被识别为音频的问题，媒体索引对重复的 HTTP 403、404 和 410 延长重试间隔并保留既有样本。 (#media-source-recovery)
+
+
 ## 0.40.3 - 2026-12-31
 
 ### Fixed

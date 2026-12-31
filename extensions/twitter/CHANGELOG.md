@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.2 - 2026-12-31
+
+### Fixed
+
+- X 视频读取和保存按码率降序选择符合下载大小限制的版本，超限时继续尝试较小版本。 (#media-variants)
+
+
 ## 0.9.1 - 2026-12-29
 
 ### Fixed
