@@ -100,10 +100,11 @@ class RelationService:
     if from_block.resolver in excluded_resolvers or to_block.resolver in excluded_resolvers:
       return None
 
-    from inkcre_core.business.info_base.resolver import ResolverManager
+    from inkcre_core.business.info_base.labels import read_labels
 
-    subject = await ResolverManager.get(from_block).get_label(refresh=refresh)
-    value = await ResolverManager.get(to_block).get_label(refresh=refresh)
+    labels = await read_labels(endpoints.values(), required=True, refresh=refresh)
+    subject = labels.get(relation.from_, "")
+    value = labels.get(relation.to_, "")
     if not subject.strip() or not value.strip():
       return None
     return f"subject:\n{subject}\nproperty:\n{relation.content}\nvalue:\n{value}"

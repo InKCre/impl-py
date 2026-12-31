@@ -866,6 +866,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
         "Exact resolver.eq/storage.eq filters exclude Relations before ranking. For names "
         "use filters and labels_only=true without query or features. Indexed labels are "
         "previews, null if missing or stale. Empty lexical hits include index coverage. "
+        "content_pending_count counts current file entries still awaiting content. "
         "For all evidence of a grouped hit, start a lexical-only query with the same text, "
         "evidence_for=target Block ID and no filters, then page normally. "
         "Lexical source_scopes add live reads. Check each source_results entry for error, "

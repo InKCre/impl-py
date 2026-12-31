@@ -558,10 +558,15 @@ class SemanticRetrievalManager:
   ) -> str:
     try:
       if entity_type == "block":
-        resolver = ResolverManager.get(typing.cast(BlockModel, entity))
+        resolver_block = typing.cast(BlockModel, entity)
+        resolver = ResolverManager.get(resolver_block)
         if not resolver.vector_index:
           raise _ProjectionUnavailable("vector_index_disabled")
-        text = await resolver.get_text()
+        try:
+          text = await resolver.get_text()
+        finally:
+          # The candidate and its page outlive this projection.
+          resolver_block.release_hydrated_content()
       else:
         text = await RelationService.get_text(
           typing.cast(RelationModel, entity),

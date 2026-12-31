@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable
 import logging
 from typing import Literal
 
-from inkcre_core.business.info_base.resolver import ResolverManager
+from inkcre_core.business.info_base.labels import read_labels
 from inkcre_core.business.info_base.services import get_entity_records
 from inkcre_core.business.retrieval import split_ref
 from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
@@ -103,10 +103,11 @@ class _ModelDecisions:
 async def _decision_input(query: str, node: int, candidates: list[Edge]) -> DecisionInput:
   identities = dict.fromkeys([node, *(edge.neighbor for edge in candidates)])
   blocks, _ = await get_entity_records(identities.keys(), ())
+  labels = await read_labels((blocks[i] for i in identities), required=True)
   nodes: dict[int, DecisionNode] = {}
   for identity in identities:
     ref = f"block:{identity}"
-    label = await ResolverManager.get(blocks[identity]).get_label()
+    label = labels.get(identity)
     nodes[identity] = DecisionNode(entity=ref, label=label or ref)
   return DecisionInput(
     query=query,

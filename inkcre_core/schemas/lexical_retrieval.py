@@ -102,6 +102,10 @@ class BlockLexicalRecordModel(sqlmodel.SQLModel, table=True):
     default=None,
     sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
   )
+  content_pending_at: datetime.datetime | None = sqlmodel.Field(
+    default=None,
+    sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
+  )
   shallow_projection_at: datetime.datetime | None = sqlmodel.Field(
     default=None,
     sa_column=sqlalchemy.Column(sqlalchemy.TIMESTAMP(timezone=True), nullable=True),
@@ -206,6 +210,7 @@ class LexicalProjectionCoverage(pydantic.BaseModel):
   total: int
   missing_count: int
   stale_count: int
+  content_pending_count: int = pydantic.Field(default=0, exclude_if=lambda n: not n)
 
   @pydantic.computed_field
   @property
