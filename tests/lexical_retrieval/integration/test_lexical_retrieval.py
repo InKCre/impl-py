@@ -64,8 +64,13 @@ async def test_original_filename_and_body_find_the_same_block():
       )
     )
   assert original.id is not None
-  report = await LexicalRetrievalManager.maintain(materialize_missing=False)
-  assert report.indexed == 1
+  from app.core import CORE
+  from inkcre_core.persistence.changes import watch_changes
+
+  signals = []
+  with watch_changes(CORE, signals.append):
+    report = await LexicalRetrievalManager.maintain(materialize_missing=False)
+  assert report.indexed == 1 and signals == ["semantic"]
   for term in ("观测报表", "stellar wind"):
     result = await LexicalRetrievalManager.retrieve_local(term)
     (hit,) = result.matches
@@ -185,58 +190,47 @@ async def _finish_automatic_batch(job_id: int) -> JobModel:
       await asyncio.sleep(0.01)
 
 
-async def test_automatic_sweep_resumes_past_unavailable_blocks_and_wraps(
-  job_execution,
-):
-  unavailable = seed_block_ids(
-    [BlockForm(resolver="unknown.lexical.v1", content="not indexable")] * 101
-  )
-  first_unavailable = unavailable[0]
+async def test_automatic_index_follows_the_loaded_resolvers(job_execution, monkeypatch):
+  from inkcre_core.business.info_base.resolver import ResolverManager
 
-  block = await BlockService.create(
-    BlockForm(resolver="core.text.v1", content="ordinary lexical sweep example")
-  )
-  assert not (await LexicalRetrievalManager.retrieve_local("ordinary lexical")).matches
-  assert (await LexicalRetrievalManager.projection_coverage()).missing
-  pending = [
-    job
-    for job in await asyncio.gather(
-      lexical_job.schedule_automatic_lexical_maintenance(),
-      lexical_job.schedule_automatic_lexical_maintenance(),
+  kind = "unknown.lexical.v1"
+  seed_block_ids([BlockForm(resolver=kind, content="late registration")] * 101)
+  storage = await StorageManager.get_storage_async(-4)
+  assert isinstance(storage, WritableStorage)
+  async with graph_uow() as uow:
+    pointer = await storage.create_content(b"once a year", uow.storage)
+    await uow.blocks.create(
+      BlockForm(
+        storage=-4, resolver=kind, content=FileMetadata(filename="report.txt").wrap(pointer)
+      )
     )
-    if job is not None
-  ]
-  assert len(pending) == 1 and pending[0].id is not None
-  first = await _finish_automatic_batch(pending[0].id)
-  assert first.state["unavailable"] == 100
-  assert first.state["next_after_block"] == unavailable[99]
+  item = seed_block_id("ordinary lexical sweep")
+  schedule = lexical_job.schedule_automatic_lexical_maintenance
+  jobs = [job for job in await asyncio.gather(schedule(), schedule()) if job]
+  assert len(jobs) == 1 and jobs[0].id is not None
+  first = await _finish_automatic_batch(jobs[0].id)
+  assert first.state["unavailable"] == first.state["indexed"] == 1
+  assert await lexical_job.maintain_index(60) is None
+  assert (await LexicalRetrievalManager.retrieve_local("ordinary lexical")).matches
+  assert (await LexicalRetrievalManager.retrieve_local("report.txt")).matches
+  assert not (await LexicalRetrievalManager.retrieve_local("once a year")).matches
 
-  followup = await lexical_job.schedule_automatic_lexical_maintenance()
-  assert followup is not None and followup.id is not None
-  finished = await _finish_automatic_batch(followup.id)
-  assert finished.state["next_after_block"] is None
-  assert finished.state["indexed"] == finished.state["unavailable"] == 1
-  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-  indexed = await LexicalRetrievalManager.retrieve_local("ordinary lexical sweep")
-  assert [match.block.id for match in indexed.matches] == [block.id]
-
-  assert block.id is not None
-  await BlockService.edit_block(block.id, content="edited ordinary lexical response")
-  await BlockService.edit_block(
-    first_unavailable, resolver="core.text.v1", content="recoverable lexical text"
+  await BlockService.edit_block(item, content="edited ordinary")
+  assert await LexicalRetrievalManager.projection_coverage() == LexicalProjectionCoverage(
+    total=103, missing_count=101, stale_count=1, content_pending_count=1
   )
-  assert await LexicalRetrievalManager.projection_coverage() == (
-    LexicalProjectionCoverage(total=102, missing_count=101, stale_count=1)
+  registry = ResolverManager.RESOLVER_CLS
+  monkeypatch.setitem(registry, kind, registry["core.text.v1"])
+  for expected in (100, 3):
+    job = await schedule()
+    assert job and job.id is not None
+    assert (await _finish_automatic_batch(job.id)).state["indexed"] == expected
+    assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
+  assert await schedule() is None
+  assert (await LexicalRetrievalManager.retrieve_local("once a year")).matches
+  assert await LexicalRetrievalManager.projection_coverage() == LexicalProjectionCoverage(
+    total=103, missing_count=0, stale_count=0
   )
-  restarted = await lexical_job.schedule_automatic_lexical_maintenance()
-  assert restarted is not None and restarted.id is not None
-  await _finish_automatic_batch(restarted.id)
-  updated = await lexical_job.schedule_automatic_lexical_maintenance()
-  assert updated is not None and updated.id is not None
-  await _finish_automatic_batch(updated.id)
-  assert (await LexicalRetrievalManager.retrieve_local("edited ordinary")).matches
-  assert (await LexicalRetrievalManager.retrieve_local("recoverable lexical")).matches
-  assert not (await LexicalRetrievalManager.projection_coverage()).stale
 
 
 async def test_automatic_retry_only_defers_unchanged_http_denials(
@@ -245,50 +239,49 @@ async def test_automatic_retry_only_defers_unchanged_http_denials(
   from aiohttp import ClientResponseError, RequestInfo
   from inkcre_core.schemas.info_base.query import BlockQueryFilters
 
-  blocked = seed_block_id("initial projection")
-  status = 403
+  blocked = seed_block_ids(["closed"] * 21)
+  temporary = seed_block_id("temporary")
+  reads = []
   project = LexicalRetrievalManager._project
 
-  async def project_with_denial(block):
-    if block.id == blocked:
+  async def read(block):
+    if block.id in blocked or block.content == "temporary":
+      reads.append(block.id)
+      status = 503 if block.id == temporary else (403, 404, 410)[block.id % 3]
       raise ClientResponseError(cast(RequestInfo, None), (), status=status)
     return await project(block)
 
-  monkeypatch.setattr(
-    LexicalRetrievalManager, "_project", staticmethod(project_with_denial)
-  )
-  monkeypatch.setattr(lexical_job, "_SWEEP_RETRY_DELAY", datetime.timedelta())
+  monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(read))
 
   async def sweep():
-    scheduled = await lexical_job.schedule_automatic_lexical_maintenance()
-    assert scheduled is not None and scheduled.id is not None
-    return (await _finish_automatic_batch(scheduled.id)).state
+    job = await lexical_job.schedule_automatic_lexical_maintenance()
+    assert job and job.id is not None
+    return (await _finish_automatic_batch(job.id)).state
 
-  assert (await sweep())["diagnostics"] == [
-    {"block": blocked, "outcome": "failed", "reason": "http_403"}
-  ]
-  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-  fresh = await BlockService.create(
-    BlockForm(resolver="core.text.v1", content="fresh item")
-  )
+  failed = await sweep()
+  assert failed["failed"] == 22 > len(failed["diagnostics"])
+  assert 270 < (await lexical_job.maintain_index(60) or 0) <= 300
+  reads.clear()
+  fresh = seed_block_id("fresh item")
+  assert (await sweep())["indexed"] == 1 and not reads
+  await BlockService.edit_block(blocked[0], content="edited origin")
+  assert (await sweep())["failed"] == 1 and reads == blocked[:1]
+  with TestSession.begin() as db:
+    db.connection().execute(
+      sqlalchemy.text("""
+      UPDATE inkcre_internal.lexical_retries
+      SET due_at=statement_timestamp() WHERE block=:id
+    """),
+      {"id": temporary},
+    )
+  assert (await sweep())["diagnostics"][0]["reason"] == "http_503"
+  await BlockService.edit_block(temporary, content="retried")
   assert (await sweep())["indexed"] == 1
-  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-  await BlockService.edit_block(blocked, content="edited origin")
-  assert (await sweep())["failed"] == 1
-  assert await lexical_job.schedule_automatic_lexical_maintenance() is None
-  with monkeypatch.context() as patch:
-    patch.setattr(lexical_job, "_EXTERNAL_RETRY_DELAY", datetime.timedelta())
-    status = 503
-    assert (await sweep())["diagnostics"][0]["reason"] == "http_503"
-  assert (await sweep())["failed"] == 1
-
-  assert fresh.id is not None
-  await BlockService.edit_block(fresh.id, content="new name")
+  assert 21560 < (await lexical_job.maintain_index(60) or 0) <= 21600
+  await BlockService.edit_block(fresh, content="new name")
   filters = BlockQueryFilters.model_validate({"resolver": {"eq": "core.text.v1"}})
-  assert await LexicalRetrievalManager.label_page(filters, limit=10, after=None) == [
-    {"id": blocked, "label": None},
-    {"id": fresh.id, "label": None},
-  ]
+  labels = await LexicalRetrievalManager.label_page(filters, limit=30, after=None)
+  assert [r["id"] for r in labels if r["label"] is None] == [*blocked, fresh]
 
 
 async def test_obsolete_projection_does_not_overwrite_concurrent_edit(monkeypatch):

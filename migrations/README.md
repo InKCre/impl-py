@@ -33,6 +33,14 @@ pdm run test:database --isolated tests/migrations
 
 回退到共同上游 `d9234cb0e825` 会撤销两侧的变化，去掉补检标记并恢复旧触发器。原文件和已有投影仍在。
 
+### 自动词法维护的等待时间
+
+`0ea079712272` 新建 `inkcre_internal.lexical_retries`。每份需要等待的资料至多一行，只有块编号、版本时间和下次尝试时间。缺解释器的存储型资料用它记下已检查过文件名。成功补齐或删除资料后清理。没有历史回填或新触发器。
+
+在[维护窗口](../docs/40-deployment/database-contract.md)内一并迁移、给 Core 角色同步表权限，并更新内置任务目录。目录包括语义维护任务的 `automatic` 参数。只执行 Alembic 不会完成授权和目录同步，最后用 `pdm run db:ready` 核对。旧 Peer 不遵守新等待时间，升级时请先停旧写入端。
+
+回退到 `04647025001d` 会移除等待记录。文件、已有索引与待补正文标记保留，下次维护可能提前再读文件。回到旧程序还需要按相应版本恢复内置任务目录和权限。
+
 ## 选择数据库连接
 
 Core 和 Alembic 都默认读取当前目录的 `.env`。指定 `INKCRE_ENV_FILE` 可切换文件，设为空字符串可禁用文件。进程变量优先于文件中的**同名变量**。Core 使用 `DATABASE_URL`。迁移、初始化和数据库维护命令优先使用 `MIGRATION_DATABASE_URL`，未提供时才使用 `DATABASE_URL`。

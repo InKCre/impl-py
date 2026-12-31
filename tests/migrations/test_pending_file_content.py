@@ -38,7 +38,18 @@ def test_pending_file_names_survive_upgrade_and_rollback(historical_database):
     """)
     )
   command.upgrade(config, "head")
+  with engine.begin() as db:
+    db.execute(
+      sa.text("""
+      INSERT INTO inkcre_internal.lexical_retries (block,version,due_at)
+      SELECT id,updated_at,now()+interval '6 hours' FROM inkcre.blocks WHERE id=10
+    """)
+    )
+  command.downgrade(config, "04647025001d")
   with engine.connect() as db:
+    assert (
+      db.scalar(sa.text("SELECT to_regclass('inkcre_internal.lexical_retries')")) is None
+    )
     assert db.execute(
       sa.text("""
       SELECT block FROM inkcre.block_lexical_records WHERE content_pending_at = updated_at

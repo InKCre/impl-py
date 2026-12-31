@@ -18,6 +18,7 @@ from inkcre_core.persistence.lexical_retrieval.uow import (
   store_projections,
 )
 from inkcre_core.schemas.info_base.block import BlockModel
+from inkcre_core.schemas.info_base.read_failure import DEFERRED_HTTP_REASONS
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
   LexicalBlockRef,
@@ -198,7 +199,7 @@ class LexicalRetrievalManager:
     options: LexicalMaintenanceOptions | None = None,
     *,
     materialize_missing: bool = False,
-    projection_timeout: float | None = None,
+    automatic: bool = False,
   ) -> LexicalMaintenanceReport:
     """Index existing evidence. Older callers can still request a read-only sweep."""
     if materialize_missing:
@@ -206,7 +207,7 @@ class LexicalRetrievalManager:
     return await cls._maintain(
       options or LexicalMaintenanceOptions(),
       rebuild_cutoff=None,
-      projection_timeout=projection_timeout,
+      automatic=automatic,
     )
 
   @classmethod
@@ -229,7 +230,7 @@ class LexicalRetrievalManager:
     options: LexicalMaintenanceOptions,
     *,
     rebuild_cutoff: datetime.datetime | None,
-    projection_timeout: float | None = None,
+    automatic: bool = False,
   ) -> LexicalMaintenanceReport:
     issues = ProjectionIssues[int](options.diagnostic_limit)
     indexed = deferred = 0
@@ -241,35 +242,37 @@ class LexicalRetrievalManager:
           cursor,
           min(options.scan_page_size, options.max_records - processed),
           rebuild_cutoff,
+          resolvers=tuple(ResolverManager.RESOLVER_CLS) if automatic else None,
         )
-      cursor = next_cursor
+      if not automatic:
+        cursor = next_cursor
       projections: list[LexicalProjection] = []
       filenames: list[LexicalProjection] = []
+      retries: list[tuple[int, datetime.datetime, int]] = []
       for block in blocks:
         block_id = typing.cast(int, block.id)
         processed += 1
         try:
-          async with asyncio.timeout(projection_timeout):
+          async with asyncio.timeout(5 if automatic else None):
             projections.append(await cls._project(block))
           continue
         except ProjectionUnavailable as error:
-          issues.record(block_id, "unavailable", str(error))
+          reason = str(error)
+          issues.record(block_id, "unavailable", reason)
         except Exception as error:
           reason = report_read_failure("lexical.project", error, entity=("block", block_id))
           issues.record(block_id, "failed", reason or type(error).__name__)
         finally:
           # A candidate page holds every Block until it is fully consumed.
           block.release_hydrated_content()
+        if automatic:
+          delay = 6 * 3600 if reason in DEFERRED_HTTP_REASONS else 300
+          if reason == "unknown_resolver":
+            delay = 0
+          retries.append((block_id, block.updated_at, delay))
         if filename := block.filename:
           filenames.append(
             LexicalProjection(block_id, block.updated_at, filename, None, False)
-          )
-      if filenames:
-        try:
-          await store_projections(filenames, rebuild_cutoff=None, content_pending=True)
-        except Exception:
-          logger.exception(
-            "File name indexing failed", extra={"batch_size": len(filenames)}
           )
       if projections:
         try:
@@ -284,9 +287,25 @@ class LexicalRetrievalManager:
           )
           for projection in projections:
             issues.record(projection.block, "failed", type(error).__name__)
+            if automatic:
+              retries.append((projection.block, projection.block_updated_at, 300))
         else:
           indexed += written
           deferred += len(projections) - written
+      if filenames:
+        try:
+          await store_projections(filenames, rebuild_cutoff=None, content_pending=True)
+        except Exception:
+          if automatic:
+            # Missing readers become dormant only after their public names
+            # were saved. A database failure uses the job retry instead.
+            raise
+          logger.exception(
+            "File name indexing failed", extra={"batch_size": len(filenames)}
+          )
+      if retries:
+        async with lexical_uow() as repository:
+          await repository.defer(retries)
       if exhausted:
         cursor = None
         break
@@ -299,7 +318,7 @@ class LexicalRetrievalManager:
         LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
         for block, outcome, reason in issues.samples
       ),
-      next_after_block=cursor,
+      next_after_block=None if automatic else cursor,
       rebuild_cutoff=rebuild_cutoff,
     )
 
