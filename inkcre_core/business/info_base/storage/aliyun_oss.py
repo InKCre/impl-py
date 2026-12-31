@@ -18,7 +18,7 @@ from .http import (
   StorageContentTooLargeError,
   read_response_bytes,
 )
-from .remote import StorageRequestError
+from .remote import RemoteObjectNotFound, StorageRequestError
 
 
 BUCKET_PATTERN = r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"
@@ -64,7 +64,7 @@ class AliyunOSSStorage(
   async def get_raw_content(self, block_content: str) -> bytes:
     async with self._request("GET", block_content) as response:
       if response.status == 404:
-        raise LookupError(f"OSS storage object {block_content} not found")
+        raise RemoteObjectNotFound("OSS storage object not found")
       if response.status != 200:
         raise StorageRequestError("OSS GET", response.status)
       return await read_response_bytes(response, self._config.max_bytes)

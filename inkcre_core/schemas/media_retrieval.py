@@ -4,12 +4,17 @@ from dataclasses import dataclass
 from inkcre_core.schemas.info_base.main import Vector
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+from pydantic import (
+  AwareDatetime,
+  BaseModel,
+  ConfigDict,
+  Field,
+  PositiveInt,
+  model_validator,
+)
 
+from inkcre_core.schemas.pagination import DEFAULT_SEARCH_LIMIT, SearchLimit
 from inkcre_core.schemas.retrieval import EvidenceTarget
-
-
-MEDIA_SOURCE_FAILURES = ("source_failed", "http_403", "http_404", "http_410")
 
 
 class Region(BaseModel):
@@ -66,6 +71,27 @@ class MediaStatusRequest(BaseModel):
   model_config = ConfigDict(extra="forbid")
   profile: PositiveInt | None = None
   block: PositiveInt | None = None
+  reason: str | None = Field(
+    default=None,
+    pattern=r"^[a-z][a-z0-9_]{0,63}$",
+    description="List blocks with this failure reason from targets. No media is fetched.",
+  )
+  after_block: PositiveInt | None = None
+  limit: SearchLimit = DEFAULT_SEARCH_LIMIT
+
+  @model_validator(mode="after")
+  def validate_scope(self) -> Self:
+    if self.block is not None and self.reason is not None:
+      raise ValueError("Choose a block or a reason")
+    if self.after_block is not None and self.reason is None:
+      raise ValueError("after_block requires a reason")
+    return self
+
+
+class MediaTargetStatus(BaseModel):
+  block: int
+  retry_at: AwareDatetime | None
+  processing: bool
 
 
 class MediaSampleStatus(BaseModel):
@@ -81,6 +107,8 @@ class MediaCoverage(BaseModel):
   targets: dict[str, int]
   samples: dict[str, int]
   duplicates: int
+  matching: list[MediaTargetStatus] | None = None
+  next_after_block: int | None = None
 
 
 @dataclass(frozen=True)

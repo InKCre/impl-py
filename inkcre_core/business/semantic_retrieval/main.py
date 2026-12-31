@@ -16,6 +16,7 @@ from inkcre_core.business.ai.segmentation import passages
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.info_base.read_failure import report_read_failure
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -492,11 +493,14 @@ class SemanticRetrievalManager:
         report.record(entity_type, entity_id, "unavailable", str(error))
         return True
       except Exception as error:
-        logger.exception(
-          "Semantic projection failed",
-          extra={"entity_type": entity_type, "entity": entity_id},
+        reason = report_read_failure(
+          logger,
+          "semantic.project",
+          error,
+          profile=profile_id,
+          entity=(entity_type, entity_id),
         )
-        report.record(entity_type, entity_id, "failed", type(error).__name__)
+        report.record(entity_type, entity_id, "failed", reason or type(error).__name__)
         return True
       batch.append(_Candidate(entity_type, entity_id, entity, text))
       if (

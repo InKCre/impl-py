@@ -738,6 +738,7 @@ def test_filename_survives_a_failed_read_and_content_recovers_automatically(
 
   report = automatic()
   assert report.failed == report.indexed == 1
+  assert report.diagnostics[0].reason == "source_timeout"
   assert coverage().content_pending_count == 1
   assert ids("观测报表") == [file.id]
   assert not ids("private")

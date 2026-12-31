@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from typing import cast
 
 import aiohttp
-import fastapi
 import pytest
 
 from extensions.twitter import media_storage
@@ -74,9 +73,8 @@ def test_over_limit_variant_falls_back_only_on_size(async_runner, monkeypatch, d
   assert requests == [HIGH, LOW]
   requests.clear()
   bodies[LOW] = bodies[HIGH]
-  with pytest.raises(fastapi.HTTPException) as error:
+  with pytest.raises(media_storage.StorageContentTooLargeError):
     fetch()
-  assert error.value.status_code == 413
   assert requests == [HIGH, LOW]
   requests.clear()
   status = 403

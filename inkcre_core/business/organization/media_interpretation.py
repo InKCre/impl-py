@@ -4,7 +4,6 @@ import logging
 import typing
 
 
-import aiohttp
 import pydantic
 
 from inkcre_core.database_contract import jobs as contracts
@@ -20,6 +19,8 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
 )
+from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.schemas.info_base.read_failure import DEFERRED_HTTP_REASONS
 from inkcre_core.business.info_base.resolver import (
   Resolver,
   ResolverContentError,
@@ -82,7 +83,6 @@ _DIAGNOSTIC_LIMIT = 20
 _RELATION_LIMIT = 20
 _INTERPRETATION = "interpretation"
 DEFERRED_RELATION_PREFIX = "media_interpretation:deferred:v1:"
-_PERMANENT_HTTP_STATUSES = frozenset({403, 404, 410})
 _NO_INTERPRETATION_PREFIX = "NO_INTERPRETATION:"
 _ABSTENTION_GUIDANCE = (
   "If the evidence is insufficient or too unreliable to support a valuable "
@@ -721,16 +721,11 @@ async def _interpret_missing_media(
         interpretation = await _latest_interpretation(block_id, uow)
     except Exception as error:
       failed += 1
-      reason = type(error).__name__
-      permanent = isinstance(error, ResolverContentError)
-      if isinstance(error, aiohttp.ClientResponseError):
-        # aiohttp's exception text can include a signed media URL.
-        if error.status:
-          reason = f"http_{error.status}"
-          permanent = error.status in _PERMANENT_HTTP_STATUSES
-        logger.warning("Media interpretation failed: %s", reason, extra={"block": block_id})
-      else:
-        logger.exception("Media interpretation failed", extra={"block": block_id})
+      reason = report_read_failure(
+        logger, "media.interpret", error, entity=("block", block_id)
+      )
+      reason = reason or type(error).__name__
+      permanent = isinstance(error, ResolverContentError) or reason in DEFERRED_HTTP_REASONS
       diagnostic(block_id, modality, "failed", reason)
       if permanent:
         await _record_deferred(
