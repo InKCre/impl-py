@@ -431,9 +431,6 @@ class ExtensionHost:
     if running is not None and running.phase != "active":
       raise ExtensionStateConflictError(f"{name} is stopping")
 
-  async def list(self) -> tuple[InstalledExtension, ...]:
-    return await self.store.list()
-
   async def get(self, name: str) -> InstalledExtension:
     validate_coordinate(name)
     state = await self.store.get(name)

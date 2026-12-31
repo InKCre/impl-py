@@ -27,7 +27,7 @@ from app.business.sink import SinkManager
 from app.business.sink.mcp import MCPSink
 from app.business.sink.skill import SKILL_URI
 from app.core import CoreMiddleware
-from app.routes import retrieval
+from app.routes import extension, retrieval, sink as sink_routes, source
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.ai.contracts import AIDialectAdapter
 from inkcre_core.business.deployment_config import DeploymentConfigService
@@ -652,7 +652,8 @@ async def _mounted_sink(core, caplog):
   app = fastapi.FastAPI(lifespan=lifespan)
   app.add_middleware(LoggingMiddleware)
   app.add_middleware(CoreMiddleware, core=core)
-  app.include_router(retrieval.ROUTER)
+  for module in (extension, retrieval, sink_routes, source):
+    app.include_router(module.ROUTER)
   config = uvicorn.Config(app, log_level="error", lifespan="on")
   transport_logger = logging.getLogger("uvicorn.error")
   transport_logger.addHandler(caplog.handler)
@@ -715,6 +716,7 @@ async def _check_system_resources(client, events, peer: _Peer, sink_id, local_so
   read = partial(call_tool, client, "system_resources")
   sources = await read(collection="sources")
   assert [row["id"] for row in sources["results"]] == [peer.source_id, local_source_id]
+  assert all("state" not in row and "config" not in row for row in sources["results"])
   (telegram,) = (await read(collection="sources", id=str(peer.source_id)))["results"]
   assert telegram["config"] == {"bound_user_id": 17}
   assert telegram["state"] == {"bot_id": 91, "last_update_id": 200}
@@ -1043,9 +1045,20 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       anchor = await SourceManager.ensure_block_async(test_source, uow)
 
     async with _mounted_sink(core, caplog) as http:
-      sink = await SinkManager.create("core.mcp.v1", config={"pat": pat})
-      assert sink.id is not None
-      sink_id = sink.id
+      created = await http.post(
+        "/sinks", json={"type": "core.mcp.v1", "config": {"pat": pat}}
+      )
+      assert created.status_code == 201 and pat not in created.text
+      sink_id = created.json()["id"]
+      for path, key, secret in (
+        ("extensions", "test/telegram", peer.source_secret),
+        ("sources", peer.source_id, peer.source_secret),
+        ("sinks", sink_id, pat),
+      ):
+        inventory = await http.get(f"/{path}")
+        assert inventory.status_code == 200 and secret not in inventory.text
+        detail = await http.get(f"/{path}/{key}")
+        assert detail.status_code == 200 and secret in detail.text
       url = str(http.base_url.join(f"/sinks/{sink_id}/mcp"))
       auth = {"Authorization": f"Bearer {pat}"}
       assert (await http.post(url, headers=auth, json={})).status_code == 404

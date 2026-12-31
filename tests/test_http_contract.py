@@ -214,9 +214,9 @@ def test_patch_errors_identify_only_the_submitted_field() -> None:
     assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
 
 
-def test_failing_subtitle_config_never_exposes_credentials():
+def test_invalid_legacy_and_malformed_configs_do_not_echo_credentials():
   import pydantic
-  from app.routes.deployment_config import ROUTER
+  from app.routes import deployment_config, extension, sink, source
   from inkcre_core.business.info_base.resolver.video import (
     VIDEO_RESOLVER_CONFIG_KEY,
     VIDEO_RESOLVER_CONFIG_SCHEMA,
@@ -231,8 +231,18 @@ def test_failing_subtitle_config_never_exposes_credentials():
     assert credentials["api_key"] not in str(error.value)
     assert credentials["password"] not in str(error.value)
   app = FastAPI()
-  app.include_router(ROUTER)
+  for module in (deployment_config, extension, source, sink):
+    app.include_router(module.ROUTER)
   client = TestClient(app)
+  for method, path in (
+    ("POST", "/sources"),
+    ("POST", "/sinks"),
+    ("PUT", "/extensions/test/example/config"),
+  ):
+    response = client.request(method, path, json=[credentials])
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body"]
+    assert credentials["api_key"] not in response.text
   for body in (
     {"value": invalid},
     {

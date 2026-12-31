@@ -56,12 +56,17 @@ async def test_config_resource_replace_patch_read_and_explicit_failures(client):
     created = await client.put(url, json={"schema": SCHEMA_ID, "value": {"name": "first"}})
     assert created.status_code == 201
     assert created.json()["schema"] == SCHEMA_ID
-    assert created.json()["value"] == {"name": "first", "enabled": True}
-    assert (await client.get(url)).json() == created.json()
+    assert "value" not in created.json()
+    assert (await client.get(url)).json() == {
+      **created.json(),
+      "value": {"name": "first", "enabled": True},
+    }
 
     patched = await client.patch(url, json={"name": "second"})
     assert patched.status_code == 200
-    assert patched.json()["value"] == {"name": "second", "enabled": True}
+    assert "value" not in patched.json()
+    assert (await client.get(url)).json()["value"] == {"name": "second", "enabled": True}
+    assert patched.json() in (await client.get("/configs")).json()["configs"]
     assert patched.json()["schema"] == SCHEMA_ID
 
     assert (await client.patch(f"{url}.missing", json={})).status_code == 404
@@ -132,7 +137,7 @@ async def test_retrieval_decision_model_config(client):
   with isolated_config(RETRIEVAL_CONFIG_KEY):
     response = await client.put(url, json={"schema": RETRIEVAL_CONFIG_SCHEMA, "value": {}})
     assert response.status_code == 201
-    assert response.json()["value"] == {"decision_model": ""}
+    assert (await client.get(url)).json()["value"] == {"decision_model": ""}
     for invalid in (None, 15, "-15", "other", "9223372036854775808"):
       assert (await client.patch(url, json={"decision_model": invalid})).status_code == 422
     updated = await client.patch(url, json={"decision_model": "15"})

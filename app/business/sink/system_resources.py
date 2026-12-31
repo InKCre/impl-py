@@ -5,6 +5,7 @@ import uuid
 
 import pydantic
 
+from app.business import inventory
 from app.business.extension import EXTENSION_HOST
 from app.business.extension.state import ExtensionStateService, PeerExtension
 from inkcre_core.business.agent import AgentManager
@@ -91,16 +92,15 @@ def _ints(value: object, *keys: str) -> dict:
   return {key: value[key] for key in keys if type(value.get(key)) is int}
 
 
-_source_record = _record("type", "nickname", "storage", "block")
 _cron_record = _record(
   "schedule", "enabled", "job_type", "job_timeout_seconds", "last_job", "last_scheduled_for"
 )
 
 
-def _source(row: SourceModel) -> dict:
-  result = _source_record(row)
+def _source(row: SourceModel | inventory.SourceInfo) -> dict:
+  result = inventory.SourceInfo.model_validate(row).model_dump(mode="json")
   result["registered_locally"] = SourceManager.has_source_type(row.type)
-  if row.type == _TELEGRAM_SOURCE:
+  if isinstance(row, SourceModel) and row.type == _TELEGRAM_SOURCE:
     config = _ints(row.config, "bound_user_id")
     if type(row.config.get("download_attachments")) is bool:
       config["download_attachments"] = row.config["download_attachments"]
@@ -217,13 +217,12 @@ def _cron(row: CronModel) -> dict:
   }
 
 
-_sink_record = _fields("id", "type", "nickname", "enabled")
 _selection = _fields("peer_id", "distribution", "version", "enabled")
 
 
-def _sink(row: SinkModel) -> dict:
+def _sink(row: SinkModel | inventory.SinkInfo) -> dict:
   return {
-    **_sink_record(row),
+    **inventory.SinkInfo.model_validate(row).model_dump(mode="json"),
     "running_locally": row.id is not None and SinkManager.get_running(row.id) is not None,
   }
 
@@ -279,9 +278,9 @@ def _reader[Key: (int, uuid.UUID), Row](
 
 _read_peers = _reader(PeerManager.get_with_lease, PeerManager.list_with_leases, _peer)
 _NUMERIC_READERS: dict[str, _Reader[int]] = {
-  "sources": _reader(SourceManager.get, SourceManager.list_sources, _source),
+  "sources": _reader(SourceManager.get, inventory.sources, _source),
   "crons": _reader(CronManager.get, CronManager.list_crons, _cron),
-  "sinks": _reader(SinkManager.get, SinkManager.page, _sink),
+  "sinks": _reader(SinkManager.get, inventory.sinks, _sink),
   "jobs": _reader(JobManager.get, JobManager.list_jobs, job_view),
   "agents": _reader(
     AgentManager.get_definition,

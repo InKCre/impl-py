@@ -4,6 +4,10 @@
 
 使用已获准的部署连接。从命令行自身的帮助获取当前版本的操作。先确认选中的环境再发出写入。
 
+用 `inkcre-cli extension list` 查看扩展名和别名。确实需要核对配置时，用 `inkcre-cli extension config get <namespace/name>`。`source`、`sink`、`peer` 和 `config` 也可以先 `list` 再按标识 `get`。详情可能含明文凭据，请勿直接粘贴到工单或日志。
+
+清单和写入回执由服务端生成。升级到支持精简清单的 Core 后，脚本要从单项详情读取配置。连接旧版 Core 时，即使只执行 `list`，输出也可能包含密钥。
+
 用 `inkcre-cli recall 关键词 --mode lexical --limit 50 --json` 读取一页。把结果中的 `next_cursor` 用作下一次的 `--cursor`，保持检索词、模式、执行 Peer 和筛选条件一致。首次查询可以同时选两种模式，后续按各自的游标分别查询。老版 Core 可能只返回首批结果且不提供游标。
 
 用 `inkcre-cli extension upgrade <namespace/name> --version <版本>` 升级已选择的 Extension。版本与来源已一致时直接返回。原来启用的 Extension 会短暂停用，命令会等到新版本运行。原来未启用时只更新选择。

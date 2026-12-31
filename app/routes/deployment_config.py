@@ -1,9 +1,8 @@
 __all__ = ["ROUTER"]
 
 import fastapi
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
 
+from app.business import inventory
 from inkcre_core.business.deployment_config import (
   DeploymentConfigManager,
   DeploymentConfigService,
@@ -15,38 +14,25 @@ from inkcre_core.schemas.deployment_config import (
   DeploymentConfigReplaceForm,
   DeploymentConfigView,
 )
-from .validation import PageLimit, deleted, found, http_error, page, request_input
+from .validation import (
+  ConfigRoute,
+  PageLimit,
+  deleted,
+  found,
+  http_error,
+  page,
+  request_input,
+)
 
 
-class _ConfigRoute(APIRoute):
-  def get_route_handler(self):
-    handle = super().get_route_handler()
-
-    async def without_config_input(request: fastapi.Request) -> fastapi.Response:
-      try:
-        return await handle(request)
-      except RequestValidationError as error:
-        # Dynamic config and request-envelope errors can both carry credentials.
-        raise RequestValidationError(
-          [
-            {key: value for key, value in detail.items() if key not in ("input", "ctx")}
-            for detail in error.errors()
-          ]
-        ) from None
-
-    return without_config_input
-
-
-ROUTER = fastapi.APIRouter(tags=["config"], route_class=_ConfigRoute)
+ROUTER = fastapi.APIRouter(route_class=ConfigRoute, tags=["config"])
 
 
 @ROUTER.get("/configs")
 async def list_configs(
   limit: PageLimit = None, cursor: str | None = None
 ) -> dict[str, object]:
-  return page(
-    "configs", await DeploymentConfigService.list_configs(limit=limit, cursor=cursor)
-  )
+  return page("configs", await inventory.configs(limit, cursor))
 
 
 @ROUTER.get("/config-schemas")
@@ -69,7 +55,7 @@ async def get_config(key: DeploymentConfigKey) -> DeploymentConfigView:
   )
 
 
-@ROUTER.put("/configs/{key}", response_model_by_alias=True)
+@ROUTER.put("/configs/{key}", response_model=inventory.ConfigInfo)
 async def replace_config(
   key: DeploymentConfigKey,
   body: DeploymentConfigReplaceForm,
@@ -83,7 +69,7 @@ async def replace_config(
   return result
 
 
-@ROUTER.patch("/configs/{key}", response_model_by_alias=True)
+@ROUTER.patch("/configs/{key}", response_model=inventory.ConfigInfo)
 async def patch_config(
   key: DeploymentConfigKey,
   body: dict[str, object] = fastapi.Body(...),

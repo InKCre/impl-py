@@ -13,12 +13,6 @@ from inkcre_core.schemas.peer import PeerModel
 
 
 class ExtensionRepository(Repository):
-  async def list(self) -> tuple[ExtensionModel, ...]:
-    rows = await self._session.scalars(
-      sqlmodel.select(ExtensionModel).order_by(ExtensionModel.name)
-    )
-    return tuple(rows)
-
   async def peer_extensions(
     self,
     peer_id: uuid.UUID,

@@ -23,7 +23,7 @@ def list_sinks(inv: Invocation):
     inv.show(inv.send("GET", "/sinks"))
 
 
-get = sink.item_command("GET", "/sinks", "sink_id", "读取一个 Sink 实例。")
+get = sink.item_command("GET", "/sinks", "sink_id", "读取 Sink 及配置，可能含密钥。")
 
 
 create = create_command("sink", "创建 Sink；JSON 包含 nickname 与该 type 的 config。")
@@ -39,7 +39,7 @@ def config():
 @click.argument("sink_id", type=int)
 @common
 def get_config(inv: Invocation, sink_id):
-    """读取当前 config。"""
+    """读取当前配置，可能含密钥。"""
     inv.show(inv.send("GET", f"/sinks/{sink_id}")["config"])
 
 

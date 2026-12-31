@@ -3,6 +3,8 @@ from contextlib import contextmanager
 import typing
 
 import fastapi
+
+from app.business import inventory
 from fastapi.responses import JSONResponse
 
 from app.business.extension import (
@@ -12,7 +14,6 @@ from app.business.extension import (
 )
 from app.business.extension.errors import ExtensionHostError, ExtensionNotInstalledError
 from app.business.peer.routes import peer_capability
-from inkcre_core.utils.pagination import name_page
 from inkcre_core.business.peer import PeerManager
 from inkcre_core.schemas.extension import (
   DisableExtensionCommand,
@@ -27,10 +28,10 @@ from inkcre_core.schemas.extension import (
 from inkcre_core.schemas.peer import PeerRef
 
 from .peer import peer_errors
-from .validation import PageLimit, page, request_input
+from .validation import ConfigRoute, PageLimit, page, request_input
 
 
-ROUTER = fastapi.APIRouter(tags=["extension"])
+ROUTER = fastapi.APIRouter(route_class=ConfigRoute, tags=["extension"])
 MANAGEMENT_PATH = "/extension-management/v2"
 
 
@@ -65,10 +66,7 @@ async def _manage_extension(
 async def list_extensions(
   limit: PageLimit = None, cursor: str | None = None
 ) -> dict[str, object]:
-  return page(
-    "extensions",
-    name_page(await EXTENSION_HOST.list(), limit, cursor, lambda row: row.name),
-  )
+  return page("extensions", await inventory.extensions(limit, cursor))
 
 
 @ROUTER.get("/extensions/{namespace}/{name}")
@@ -114,7 +112,7 @@ async def unselect_extension(
   )
 
 
-@ROUTER.put("/extensions/{namespace}/{name}/config")
+@ROUTER.put("/extensions/{namespace}/{name}/config", response_model=inventory.ExtensionInfo)
 async def update_extension_config(
   namespace: str,
   name: str,
@@ -128,7 +126,9 @@ async def update_extension_config(
     )
 
 
-@ROUTER.patch("/extensions/{namespace}/{name}/config")
+@ROUTER.patch(
+  "/extensions/{namespace}/{name}/config", response_model=inventory.ExtensionInfo
+)
 async def patch_extension_config(
   namespace: str, name: str, body: dict[str, object] = fastapi.Body(...)
 ) -> InstalledExtension:

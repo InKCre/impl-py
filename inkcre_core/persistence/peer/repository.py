@@ -1,6 +1,7 @@
 import datetime
 
 import sqlalchemy
+from sqlalchemy.orm import load_only
 from sqlalchemy.dialects.postgresql import JSONB, insert
 import sqlmodel
 
@@ -9,6 +10,18 @@ from inkcre_core.database_contract import PROTOCOL_SCHEMA
 from inkcre_core.schemas.ai import JSONValue
 from inkcre_core.schemas.peer import PeerModel, PeerRef
 from inkcre_core.utils.pagination import keyset_page
+
+
+PEER_LIST_FIELDS = {
+  "id",
+  "name",
+  "application_version",
+  "labels",
+  "capabilities",
+  "lease_expires_at",
+  "created_at",
+  "updated_at",
+}
 
 
 def _capabilities_fingerprint() -> sqlalchemy.ColumnElement[bytes]:
@@ -81,11 +94,21 @@ class PeerRepository(Repository):
     )
     if peer_id is not None:
       statement = statement.where(PeerModel.id == peer_id)
+    else:
+      statement = statement.options(
+        load_only(*(getattr(PeerModel, field) for field in PEER_LIST_FIELDS))
+      )
     statement = seek_page(statement, sqlmodel.col(PeerModel.id), cursor, limit)
     rows = list((await self._session.execute(statement)).all())
     rows, next_cursor = keyset_page(rows, limit, lambda item: item[0].id)
     return [
-      {**row.model_dump(mode="json"), "lease_active": active} for row, active in rows
+      {
+        **row.model_dump(
+          mode="json", include=PEER_LIST_FIELDS if peer_id is None else None
+        ),
+        "lease_active": active,
+      }
+      for row, active in rows
     ], next_cursor
 
   async def save(self, peer: PeerModel) -> None:

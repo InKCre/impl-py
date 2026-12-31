@@ -9,11 +9,11 @@ def config():
     """远端 deployment 配置，与本机 connection 文件分开。"""
 
 
-list_configs = config.list_command(
-    "/configs", "列出保存的 deployment config，不要求 schema 已加载。"
-)
+list_configs = config.list_command("/configs", "列出部署配置的键、类型和时间，无需加载 schema。")
 
-get = config.item_command("GET", "/configs", "key", "读取配置的实际 schema/value。", key_type=str)
+get = config.item_command(
+    "GET", "/configs", "key", "读取实际 schema 和值，可能含密钥。", key_type=str
+)
 
 schemas = config.list_command(
     "/config-schemas",

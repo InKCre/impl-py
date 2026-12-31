@@ -5,6 +5,7 @@ import contextlib
 
 import fastapi
 import fastapi.exceptions
+from fastapi.routing import APIRoute
 import jsonschema  # pyrefly: ignore[untyped-import]
 import pydantic
 import psycopg.errors
@@ -15,6 +16,33 @@ from inkcre_core.schemas.pagination import InvalidCursor
 
 
 PageLimit = Annotated[int | None, fastapi.Query(gt=0)]
+
+
+class ConfigRoute(APIRoute):
+  def get_route_handler(self):
+    handle = super().get_route_handler()
+
+    async def without_config_input(request: fastapi.Request) -> fastapi.Response:
+      try:
+        return await handle(request)
+      except fastapi.exceptions.RequestValidationError as error:
+        # Errors in the envelope and in a dynamic schema can contain a full credential.
+        raise fastapi.exceptions.RequestValidationError(
+          [_config_issue(issue) for issue in error.errors()]
+        ) from None
+
+    return without_config_input
+
+
+def _config_issue(issue: dict) -> dict:
+  kind = issue["type"]
+  # Both JSON Schema and custom validators can interpolate the rejected value.
+  message = (
+    "Invalid configuration value"
+    if kind in {"json_schema", "value_error", "assertion_error"}
+    else issue["msg"]
+  )
+  return {"type": kind, "loc": issue["loc"], "msg": message}
 
 
 def page(

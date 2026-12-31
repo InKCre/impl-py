@@ -19,9 +19,9 @@ types = source.list_command(
     key="type_id",
 )
 
-list_sources = source.list_command("/sources", "列出 Source 配置。")
+list_sources = source.list_command("/sources", "列出来源、关联存储和资料块。")
 
-get = source.item_command("GET", "/sources", "source_id", "读取 Source 记录。")
+get = source.item_command("GET", "/sources", "source_id", "读取来源及配置，可能含密钥。")
 
 
 create = create_command(

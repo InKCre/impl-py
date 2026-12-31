@@ -22,7 +22,7 @@ def extension():
     """管理 Peer 的 Extension 选择、配置和启停；发布由 Extension 交付流程负责。"""
 
 
-@extension.command("list", help="列出共享 Extension 身份与配置；Peer 运行状态见 status。")
+@extension.command("list", help="列出扩展名和别名。Peer 运行状态见 status。")
 @paging
 @async_http
 async def list_extensions(
@@ -36,7 +36,7 @@ async def list_extensions(
 @common
 @async_http
 async def get(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
-    """读取共享 Extension 身份与配置；不代表任一 Peer 已启用。"""
+    """读取共享扩展及配置，可能含密钥。启用状态见 status。"""
     inv.show(await control(client, "GET", route(coordinate)))
 
 
@@ -187,7 +187,7 @@ def config():
 @common
 @async_http
 async def get_config(inv: Invocation, client: AsyncCoreRESTClient, coordinate):
-    """从安装记录读取 config；不调用业务 schema 验证。"""
+    """直接读取已保存配置，可能含密钥。"""
     inv.show((await control(client, "GET", route(coordinate)))["config"])
 
 

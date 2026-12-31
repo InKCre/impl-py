@@ -1,5 +1,7 @@
 import fastapi
 
+from app.business import inventory
+
 from inkcre_core.business.job import JobManager
 from inkcre_core.business.source import SOURCE_BACKFILL_JOB_TYPE, SOURCE_COLLECT_JOB_TYPE
 from inkcre_core.business.source.main import (
@@ -17,6 +19,7 @@ from inkcre_core.schemas.source import (
 
 from .job import JobReceipt
 from .validation import (
+  ConfigRoute,
   PageLimit,
   database_write,
   deleted,
@@ -27,7 +30,7 @@ from .validation import (
 )
 
 
-ROUTER = fastapi.APIRouter(tags=["source"])
+ROUTER = fastapi.APIRouter(route_class=ConfigRoute, tags=["source"])
 
 
 @ROUTER.get("/source-types")
@@ -46,7 +49,7 @@ async def get_source_type(type_: str) -> SourceTypesModel:
 async def list_sources(
   limit: PageLimit = None, cursor: int | None = None
 ) -> dict[str, object]:
-  return page("sources", await SourceManager.list_sources(limit=limit, cursor=cursor))
+  return page("sources", await inventory.sources(limit=limit, cursor=cursor))
 
 
 @ROUTER.get("/sources/{source_id}")
@@ -54,7 +57,7 @@ async def get_source(source_id: int) -> SourceModel:
   return found(await SourceManager.get(source_id), f"Source {source_id} not found")
 
 
-@ROUTER.post("/sources", status_code=201)
+@ROUTER.post("/sources", status_code=201, response_model=inventory.SourceInfo)
 async def create_source(
   body: SourceCreateForm, request: fastapi.Request, response: fastapi.Response
 ) -> SourceModel:
@@ -64,7 +67,7 @@ async def create_source(
   return source
 
 
-@ROUTER.patch("/sources/{source_id}")
+@ROUTER.patch("/sources/{source_id}", response_model=inventory.SourceInfo)
 async def update_source(source_id: int, body: SourceUpdateForm) -> SourceModel:
   with http_error(404, SourceNotFoundError), database_write(), request_input():
     return await SourceManager.update(source_id, body)

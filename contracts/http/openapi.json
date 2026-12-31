@@ -924,7 +924,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InstalledExtension"
+                  "$ref": "#/components/schemas/ExtensionInfo"
                 }
               }
             }
@@ -985,7 +985,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InstalledExtension"
+                  "$ref": "#/components/schemas/ExtensionInfo"
                 }
               }
             }
@@ -1338,7 +1338,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceModel"
+                  "$ref": "#/components/schemas/SourceInfo"
                 }
               }
             }
@@ -1430,7 +1430,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceModel"
+                  "$ref": "#/components/schemas/SourceInfo"
                 }
               }
             }
@@ -3986,7 +3986,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeploymentConfigView"
+                  "$ref": "#/components/schemas/ConfigInfo"
                 }
               }
             }
@@ -4038,7 +4038,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DeploymentConfigView"
+                  "$ref": "#/components/schemas/ConfigInfo"
                 }
               }
             }
@@ -4279,7 +4279,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/SinkModel"
+                    "$ref": "#/components/schemas/SinkInfo"
                   },
                   "type": "array",
                   "title": "Response List Sinks Sinks Get"
@@ -4311,7 +4311,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4440,7 +4440,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4482,7 +4482,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -4524,7 +4524,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SinkModel"
+                  "$ref": "#/components/schemas/SinkInfo"
                 }
               }
             }
@@ -5098,6 +5098,36 @@
         ],
         "title": "ChatCapability"
       },
+      "ConfigInfo": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "schema": {
+            "type": "string",
+            "title": "Schema"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "schema",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ConfigInfo"
+      },
       "ConnectedComponentsResult": {
         "properties": {
           "components": {
@@ -5531,6 +5561,31 @@
           "id"
         ],
         "title": "EntityReference"
+      },
+      "ExtensionInfo": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "nickname"
+        ],
+        "title": "ExtensionInfo"
       },
       "ExtensionPeerStatus": {
         "properties": {
@@ -7637,6 +7692,45 @@
         ],
         "title": "SinkCreateForm"
       },
+      "SinkInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          },
+          "enabled": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "title": "Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "nickname",
+          "enabled"
+        ],
+        "title": "SinkInfo"
+      },
       "SinkModel": {
         "properties": {
           "id": {
@@ -7748,6 +7842,72 @@
           "type"
         ],
         "title": "SourceCreateForm"
+      },
+      "SourceInfo": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "nickname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nickname"
+          },
+          "storage": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage"
+          },
+          "block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Block"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "nickname",
+          "storage",
+          "block",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SourceInfo"
       },
       "SourceModel": {
         "properties": {

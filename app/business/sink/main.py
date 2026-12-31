@@ -5,6 +5,7 @@ import typing
 
 import fastapi
 
+from app.business import inventory
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.persistence.sink.repository import SinkRepository
 from inkcre_core.persistence.sink.uow import sink_uow
@@ -75,18 +76,6 @@ class SinkManager:
   async def get_type(cls, sink_type: SinkTypeID) -> SinkTypeModel | None:
     async with sink_uow() as repository:
       return await repository.get_type(sink_type)
-
-  @classmethod
-  async def list(cls) -> tuple[SinkModel, ...]:
-    async with sink_uow() as repository:
-      return await repository.list()
-
-  @classmethod
-  async def page(
-    cls, *, limit: int, cursor: int | None
-  ) -> tuple[typing.Sequence[SinkModel], int | None]:
-    async with sink_uow() as repository:
-      return await repository.page(limit, cursor)
 
   @classmethod
   async def get(cls, sink_id: SinkID) -> SinkModel:
@@ -162,8 +151,9 @@ class SinkManager:
   async def startup(cls, app: fastapi.FastAPI, peer: PeerRef) -> None:
     cls._app = app
     await cls.sync_sink_types()
-    for sink in await cls.list():
-      if sink.id is None or peer not in sink.enabled:
+    sinks, _ = await inventory.sinks()
+    for sink in sinks:
+      if peer not in sink.enabled:
         continue
       try:
         async with cls._lock(sink.id):

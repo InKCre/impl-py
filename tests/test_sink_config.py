@@ -6,6 +6,7 @@ import fastapi
 import pydantic
 import pytest
 
+from app.business import inventory
 from app.business.sink import MCPSink, SinkManager
 
 
@@ -30,7 +31,11 @@ async def test_sink_restores_valid_changes_but_honors_later_disable(monkeypatch)
       await SinkManager.update_config(sink.id, {"pat": ""})
     assert running.config.pat == "new"
     assert (await SinkManager.get(sink.id)).config == changed.config
-    monkeypatch.setattr(SinkManager, "list", AsyncMock(return_value=(old,)))
+    monkeypatch.setattr(
+      inventory,
+      "sinks",
+      AsyncMock(return_value=([inventory.SinkInfo.model_validate(old)], None)),
+    )
     await asyncio.create_task(SinkManager.shutdown())
     await SinkManager.startup(app, peer)
     running = SinkManager.get_running(sink.id)

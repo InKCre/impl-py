@@ -22,7 +22,7 @@ list_peers = peer.list_command(
 @click.argument("peer_id", default="self")
 @common
 def get(inv: Invocation, peer_id):
-    """读取 UUID 或内置别名 self 所指向的接入 Peer。"""
+    """按 UUID 读取 Peer 及配置，可能含密钥。self 指接入 Peer。"""
     inv.show(inv.send("GET", "/peers/" + segment(peer_id)))
 
 

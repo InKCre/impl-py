@@ -106,10 +106,6 @@ class ExtensionStateService:
   def _extension(model: ExtensionModel) -> InstalledExtension:
     return InstalledExtension.model_validate(model, from_attributes=True)
 
-  async def list(self) -> tuple[InstalledExtension, ...]:
-    async with extension_read() as repository:
-      return tuple(self._extension(row) for row in await repository.list())
-
   async def peer_extensions(
     self,
     peer_id: uuid.UUID,
