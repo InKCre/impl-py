@@ -120,7 +120,11 @@ def _file_form(
 
 
 async def read_file(
-  graph: GraphUnitOfWork, block: BlockModel, *, max_bytes: int = MAX_FILE_BYTES
+  graph: GraphUnitOfWork,
+  block: BlockModel,
+  *,
+  max_bytes: int = MAX_FILE_BYTES,
+  refresh: bool = False,
 ) -> bytes:
   if not _is_core_file(block):
     raise FileError("Expected a storage-backed Core file block", reason="missing_file")
@@ -131,7 +135,7 @@ async def read_file(
     pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
     raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=max_bytes)
   else:
-    raw = await block.get_hydrated_content()
+    raw = await block.get_hydrated_content(refresh=refresh)
   if not isinstance(raw, bytes) or len(raw) > max_bytes:
     raise FileError(f"File is unavailable as bytes or exceeds {max_bytes} bytes")
   return raw

@@ -11,9 +11,8 @@ from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT
 from inkcre_core.schemas.info_base.block import BlockModel
-from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
-from inkcre_core.persistence.info_base.filters import block_predicates, safe_jsonb
+from inkcre_core.persistence.info_base.filters import block_predicates
 from inkcre_core.schemas.lexical_retrieval import (
   BlockLexicalRecordModel,
   LexicalProjection,
@@ -121,10 +120,17 @@ class LexicalRepository(Repository):
         hit, hit.c.id.label("target"), sqlalchemy.literal(0).label("priority")
       ).cte(name)
     owner = aliased(BlockModel, name="owner")
-    edge = col(RelationModel.content)
-    fields = safe_jsonb(edge)
+    binding = sqlalchemy.table(
+      "feature_bindings",
+      sqlalchemy.column("owner", sqlalchemy.Integer),
+      sqlalchemy.column("part", sqlalchemy.Integer),
+      sqlalchemy.column("role", sqlalchemy.Text),
+      sqlalchemy.column("fields", JSONB),
+      schema="inkcre_internal",
+    )
+    fields = binding.c.fields
     # The common relation points from a readable representation to the original.
-    preferences = [(edge == "core.representation.original", 1)]
+    preferences = [(binding.c.role == "core.representation.original", 1)]
     for resolver, parts in rules.items():
       for part, (pattern, preference) in parts.items():
         preferences.append(
@@ -144,8 +150,8 @@ class LexicalRepository(Repository):
         sqlalchemy.case(*preferences).label("priority"),
       )
       .select_from(hit)
-      .join(RelationModel, col(RelationModel.to_block_id) == hit.c.id)
-      .join(owner, col(owner.id) == col(RelationModel.from_block_id))
+      .join(binding, binding.c.part == hit.c.id)
+      .join(owner, col(owner.id) == binding.c.owner)
       .subquery()
     )
     unique = (

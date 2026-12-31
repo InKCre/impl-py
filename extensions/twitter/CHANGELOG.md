@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.1 - 2026-12-29
+
+### Fixed
+
+- 修复 X 返回 Available 时远程预览被跳过的问题。扩展启动时清理旧记录中的错误标记，保留真实不可用原因。媒体检索可以直接读取可用的照片和视频。 (#media-availability)
+
+
 ## 0.9.0 - 2026-12-20
 
 ### Added

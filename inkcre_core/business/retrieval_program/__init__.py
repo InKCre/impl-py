@@ -49,7 +49,7 @@ FINALIZER = "inkcre_finish__"
 CALL_PREFIX = f"{FINALIZER}(("
 _LOCATION = re.compile(rf"(?m)^{re.escape(SCRIPT_NAME)}:(\d+):(\d+):")
 STUB = script_api() + f"\ndef {FINALIZER}(result: object) -> object: ...\n"
-SESSION_VERSION = f"{MONTY_VERSION}:4"
+SESSION_VERSION = f"{MONTY_VERSION}:5"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 COMPRESSED_SNAPSHOT = b"InKCre-zlib\0"
 

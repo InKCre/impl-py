@@ -1,6 +1,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import cache
 from importlib.resources import files
 import json
 
@@ -20,7 +21,7 @@ from .domain import (
   fail,
   issue,
 )
-from .graph import Data, Graph, Node, content, require_node, resolver, row_id, view
+from .graph import Data, Graph, Node, content, edge, require_node, resolver, row_id, view
 
 
 def templates() -> dict[str, Data]:
@@ -29,6 +30,30 @@ def templates() -> dict[str, Data]:
     for resource in files(__package__).joinpath("templates").iterdir()
     if resource.name.endswith(".json")
   }
+
+
+@cache
+def template_open_items() -> frozenset[tuple[str, str, str]]:
+  """Suggest template defaults for older charts. Never infer or change their rules."""
+  return frozenset(
+    (row["code"], row["name"], row["category"])
+    for template in templates().values()
+    for row in template["accounts"]
+    if row.get("open_items")
+  )
+
+
+def is_counterparty_account(account: Data, *, has_party: bool = False) -> bool:
+  """Recognize accounts relevant to party balances independently of settlement."""
+  return (
+    account["category"] in {"asset", "liability"}
+    and not account["cash"]
+    and (
+      account["open_items"]
+      or has_party
+      or (account["code"], account["name"], account["category"]) in template_open_items()
+    )
+  )
 
 
 async def add_commodity(graph: Graph, book: int, request: Commodity) -> Data:
@@ -189,7 +214,11 @@ async def patch_account(graph: Graph, book: int, body: AccountPatch, identity: i
       ),
     ) from error
   changed_role = next(
-    (field for field in ("category", "cash") if getattr(merged, field) != before[field]),
+    (
+      field
+      for field in ("category", "cash", "open_items")
+      if getattr(merged, field) != before[field]
+    ),
     None,
   )
   if changed_role and await account_activity(graph, book, identity):
@@ -198,8 +227,19 @@ async def patch_account(graph: Graph, book: int, body: AccountPatch, identity: i
   return next(row for row in await list_accounts(graph, book) if row["id"] == identity)
 
 
-async def definitions(graph: Graph, book: int) -> list[Data]:
-  return await graph.views(book, "report_definition")
+DEFINITION_FIELDS = ("id", "key", "name", "kind", "version", "origin", "comparison")
+
+
+async def definitions(graph: Graph, book: int, *, detail: bool = True) -> list[Data]:
+  if detail:
+    return await graph.views(book, "report_definition")
+  return await graph.uow.blocks.incoming_json_fields(
+    book,
+    edge("book"),
+    resolver("report_definition"),
+    filters=(),
+    fields=DEFINITION_FIELDS[1:],
+  )
 
 
 async def write_definition(

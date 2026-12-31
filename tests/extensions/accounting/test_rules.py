@@ -8,67 +8,14 @@ from pydantic import ValidationError
 import pytest
 
 from extensions.accounting import catalog, journal, settlements
-from extensions.accounting.domain import Book, Commodity, Definition, Problem
+from extensions.accounting.domain import Commodity, Definition, Problem
 from extensions.accounting.graph import Graph, content
 from extensions.accounting.program import PROGRAM
 from app.business.extension_program.contract import ProgramContext
 from inkcre_core.persistence.info_base.uow import graph_uow
 
 
-class Rest:
-  def __init__(self, client, book, accounts):
-    self.client, self.root, self.book = client, f"/books/{book}", book
-    self.accounts = accounts
-
-  async def __call__(self, method, path, body=None, *, status=200, **params):
-    response = await self.client.request(
-      method, self.root + path, json=body, params=params or None
-    )
-    assert response.status_code == status, response.text
-    return response.json()
-
-  def entry(self, day, debit, credit, value, **fields):
-    lines = [
-      {"account_id": self.accounts[name], "side": side, "value": value}
-      for name, side in ((debit, "debit"), (credit, "credit"))
-    ]
-    return {"date": day, "lines": lines, **fields}
-
-  async def post(self, *entry, party=None):
-    body = self.entry(*entry)
-    if party:
-      body["lines"][0]["dimensions"] = {"party": party}
-    draft = await self("POST", "/transactions", body)
-    return await self("POST", f"/transactions/{draft['id']}/post", {})
-
-  async def reverse(self, tx, *, status=200):
-    body = {"date": "2026-12-31", "reason": "更正"}
-    return await self("POST", f"/transactions/{tx}/reverse", body, status=status)
-
-  async def define(self, kind, rows):
-    body = {"key": uuid4().hex, "name": "自定义", "kind": kind, "rows": rows}
-    return (await self("POST", "/report-definitions", body))["id"]
-
-
-@pytest.fixture
-async def rest(accounting_api):
-  async with graph_uow() as uow:
-    graph = Graph(uow)
-    form = Book(name="规则", entity="规则", base_currency=Commodity(code="CNY"))
-    book = (await catalog.create_book(graph, form))["id"]
-    accounts = {}
-    for code, category, extra in (
-      ("cash", "asset", {"cash": True}),
-      ("receivable", "asset", {"open_items": True}),
-      ("income", "income", {}),
-      ("expense", "expense", {}),
-      ("retained", "equity", {}),
-    ):
-      body = {"code": code, "name": code, "category": category, **extra}
-      accounts[code] = (
-        await catalog.add_account(graph, book, catalog.Account.model_validate(body))
-      )["id"]
-  return Rest(accounting_api, book, accounts)
+from tests.extensions.accounting.rest import Rest
 
 
 async def period_profit(rest):
@@ -119,6 +66,7 @@ async def test_rebuilding_repairs_chains_recorded_before_the_rule(rest: Rest):
     "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
   )
   await rest("POST", f"/transactions/{transfer['id']}/post", {})
+  await rest.post("2026-11-01", "cash", "retained", "1")
   chains = []
   for source, times in ((transfer["id"], 3), (sale["id"], 2)):
     tx = (await rest.reverse(source))["id"]
@@ -328,3 +276,100 @@ def test_definitions_reject_rows_a_statement_cannot_calculate():
     Definition.model_validate(
       {"key": "d", "name": "d", "kind": "trial-balance", "rows": [row]}
     )
+
+
+@pytest.mark.database
+async def test_settlement_preflight_on_legacy_and_new_accounts(rest: Rest):
+  legacy = await rest(
+    "POST", "/accounts", {"code": "2241", "name": "其他应付款", "category": "liability"}
+  )
+  account = rest.accounts["liability"] = legacy["id"]
+  first = rest.entry("2026-03-05", "expense", "liability", "210.01")
+  draft = await rest("POST", "/transactions", first)
+  second = await rest(
+    "POST", "/transactions", rest.entry("2026-03-05", "cash", "income", "2.50")
+  )
+  path = f"/transactions/{draft['id']}"
+  result = await rest("GET", path + "/validation")
+  assert result["valid"] and not result["issues"]
+  (warning,) = result["warnings"]
+  assert (
+    warning["party_missing"] and warning["line"] == 2 and warning["account_id"] == account
+  )
+  batch = {"transactions": [second["id"], draft["id"]]}
+  assert (await rest("POST", "/transactions/validate", batch))[1] == result
+  await rest("PATCH", f"/accounts/{account}", {"open_items": True})
+  ok, blocked = await rest("POST", "/transactions/validate", batch)
+  assert ok["valid"] and not ok["warnings"] and not blocked["valid"]
+  assert blocked["issues"][0]["field"] == "dimensions.party"
+  await rest("POST", path + "/post", {}, status=422)
+  party = await rest("POST", "/parties", {"name": "示例往来方"})
+  first["lines"][1]["dimensions"] = {"party": party["id"]}
+  await rest("PUT", path, first)
+  updated = await rest("GET", path + "/validation")
+  assert updated["valid"] and updated["warnings"] == []
+  await rest("POST", path + "/post", {})
+  await rest("PATCH", f"/accounts/{account}", {"open_items": False}, status=409)
+  page = await rest("GET", "/transactions", state="posted")
+  (row,) = page["rows"]
+  assert row["debit"] == row["credit"] == "210.01"
+  assert row["party_ids"] == [party["id"]] and row["evidence_count"] == 0
+
+
+@pytest.mark.database
+async def test_party_balances_without_settlement_include_only_selected_drafts(rest: Rest):
+  account = (
+    await rest(
+      "POST",
+      "/accounts",
+      {"code": "2241", "name": "其他应付款", "category": "liability"},
+    )
+  )["id"]
+  rest.accounts["liability"] = account
+  party = (await rest("POST", "/parties", {"name": "合成往来方"}))["id"]
+  first = rest.entry("2026-03-05", "expense", "liability", "50")
+  first["lines"][1]["dimensions"] = {"party": party}
+  first["lines"][1]["value"] = "30"
+  first["lines"].append({"account_id": account, "side": "credit", "value": "20"})
+  initial = await rest("POST", "/transactions", first)
+  validation = await rest("GET", f"/transactions/{initial['id']}/validation")
+  assert validation["valid"] and not validation["issues"]
+  (warning,) = validation["warnings"]
+  assert warning["lines"] == [2, 3]
+  assert warning["line"] == 3 and warning["missing_party_lines"] == [3]
+  assert warning["account_code"] == "2241"
+  await rest("POST", f"/transactions/{initial['id']}/post", {})
+
+  second = rest.entry("2026-03-06", "expense", "liability", "10")
+  second["lines"][1]["dimensions"] = {"party": party}
+  draft = await rest("POST", "/transactions", second)
+  held = await rest("POST", "/transactions", second)
+  await rest(
+    "POST",
+    f"/transactions/{held['id']}/review",
+    {"state": "held", "reason": "测试暂缓", "actor": "审核"},
+  )
+  future = {**second, "date": "2026-04-01"}
+  await rest("POST", "/transactions", future)
+  path = "/ledgers/party-balances"
+  posted = await rest("GET", path, account=account, end="2026-03-31")
+  rows = {row["party_id"]: row for row in posted["rows"]}
+  assert rows[party]["balance"] == "-30"
+  assert rows[None]["balance"] == "-20" and rows[None]["party_missing"]
+  assert not rows[party]["open_items"]
+  assert rows[party]["party_name"] == "合成往来方"
+  assert posted["scope"]["basis"] == "posted"
+  preview = await rest("GET", path, end="2026-03-31", include_drafts=True)
+  rows = {row["party_id"]: row for row in preview["rows"]}
+  assert rows[party]["balance"] == "-40"
+  assert rows[party]["posted_balance"] == "-30"
+  assert rows[party]["draft_difference"] == "-10"
+  assert rows[None]["balance"] == "-20"
+  assert preview["scope"]["basis"] == "posted_with_drafts"
+  assert preview["scope"]["included_draft_ids"] == [draft["id"]]
+  assert preview["scope"]["excluded_drafts"] == [
+    {"id": held["id"], "date": "2026-03-06", "reason": "held"}
+  ]
+  filtered = await rest("GET", path, party=party)
+  assert [row["party_id"] for row in filtered["rows"]] == [party]
+  assert (await rest("GET", "/ledgers/open-items"))["rows"] == []

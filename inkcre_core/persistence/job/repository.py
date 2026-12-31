@@ -1,4 +1,4 @@
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import typing
 
 import sqlalchemy
@@ -27,6 +27,36 @@ class JobRepository(Repository):
 
   async def get_type(self, type_: str) -> JobTypeModel | None:
     return await self._session.get(JobTypeModel, type_)
+
+  async def recent_by_type(self, types: Sequence[str]) -> dict[str, list[JobModel]]:
+    """Return each installed type's latest, pending and running Jobs, newest first."""
+    latest = sqlalchemy.func.max(_JOBS.c.id)
+    ids = (
+      sqlalchemy.select(
+        _JOBS.c.type,
+        latest.label("latest"),
+        latest.filter(_JOBS.c.status == JobStatus.PENDING).label("pending"),
+        latest.filter(_JOBS.c.status == JobStatus.RUNNING).label("running"),
+      )
+      .where(_JOBS.c.type.in_(types))
+      .group_by(_JOBS.c.type)
+      .subquery()
+    )
+    type_id = sqlmodel.col(JobTypeModel.id)
+    statement = (
+      sqlalchemy.select(type_id, JobModel)
+      .select_from(JobTypeModel)
+      .outerjoin(ids, ids.c.type == type_id)
+      .outerjoin(JobModel, _JOBS.c.id.in_([ids.c.latest, ids.c.pending, ids.c.running]))
+      .where(type_id.in_(types))
+      .order_by(_JOBS.c.id.desc())
+    )
+    result: dict[str, list[JobModel]] = {}
+    for type_, job in await self._session.execute(statement):
+      jobs = result.setdefault(type_, [])
+      if job is not None:
+        jobs.append(job)
+    return result
 
   async def try_admission_lock(self, name: str) -> bool:
     return bool(
@@ -66,36 +96,6 @@ class JobRepository(Repository):
       statement = statement.where(parameters.contains({"source": source}))
     rows = list((await self._session.scalars(statement.limit(limit + 1))).all())
     return keyset_page(rows, limit, lambda row: row.id)
-
-  async def activity(self, types: Collection[str]) -> dict[str, list[JobModel]]:
-    """Installed types and their newest overall, pending and running jobs, newest first."""
-    kind = sqlmodel.col(JobTypeModel.id)
-    key = sqlmodel.col(JobModel.id)
-    status = sqlmodel.col(JobModel.status)
-    latest = (
-      sqlalchemy.select(key)
-      .where(sqlmodel.col(JobModel.type) == kind)
-      .order_by(key.desc())
-      .limit(1)
-      .correlate(JobTypeModel)
-    )
-    heads = (
-      latest.scalar_subquery(),
-      latest.where(status == JobStatus.PENDING).scalar_subquery(),
-      latest.where(status == JobStatus.RUNNING).scalar_subquery(),
-    )
-    statement = (
-      sqlalchemy.select(kind, sqlalchemy.Nullable(JobModel))
-      .outerjoin(JobModel, key.in_(heads))
-      .where(kind.in_(types))
-      .order_by(key.desc())
-    )
-    result: dict[str, list[JobModel]] = {}
-    for name, job in await self._session.execute(statement):
-      jobs = result.setdefault(name, [])
-      if job is not None:
-        jobs.append(job)
-    return result
 
   async def abort(self, job_id: int) -> JobModel | None:
     await self._session.execute(

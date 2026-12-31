@@ -16,7 +16,13 @@ from .graph import PREFIX, TYPES, Data, Graph, Node, content, resolver, row_id
 from .journal import read_voucher
 
 SIDES = {"debit": "借", "credit": "贷"}
-STATES = {"draft": "草稿", "posted": "已记账", "void": "作废"}
+STATES = {
+  "draft": "草稿",
+  "held": "暂缓",
+  "excluded": "已排除",
+  "posted": "已记账",
+  "void": "作废",
+}
 KINDS = {"profit_transfer": "结转损益"}
 
 
@@ -180,6 +186,18 @@ class VoucherResolver(RecordResolver, rso_type=resolver("transaction")):
     for title, key in (("原编号", "original_number"), ("作废原因", "void_reason")):
       if voucher.get(key):
         rows.append((title, voucher[key]))
+    for review in voucher.get("review_history", []):
+      rows.append(
+        (
+          "复核",
+          STATES[review["previous"]],
+          "→",
+          STATES[review["state"]],
+          review["reason"],
+          review["actor"],
+          review["at"],
+        )
+      )
     for title, direction in (("冲销", "out"), ("已被冲销", "in")):
       if link := links.get(("reverses", direction)):
         rows.append((title, link["label"], f"block:{link['id']}"))

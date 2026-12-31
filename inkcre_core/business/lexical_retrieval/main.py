@@ -12,13 +12,8 @@ from inkcre_core.business.info_base.resolver import (
   UnknownResolverError,
   UnsupportedResolverCapability,
 )
-from inkcre_core.business.retrieval_delegation import (
-  RetrievalDelegationError,
-  RetrievalCall,
-)
 from inkcre_core.business.retrieval import ProjectionIssues, ProjectionUnavailable
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
-from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -43,12 +38,10 @@ from inkcre_core.schemas.pagination import (
   SEARCH_PAGE_SIZE,
   RankWindow,
 )
-from inkcre_core.schemas.peer import PeerRef
 
 
 logger = DiagnosticLogger(__name__)
 
-LEXICAL_RETRIEVAL_CAPABILITY = "core.feature_retrieval.lexical.v1"
 _EXCERPT_LIMIT = 280
 
 
@@ -56,40 +49,8 @@ class LexicalRetrievalError(RuntimeError):
   pass
 
 
-class LexicalRetrievalDelegationError(RetrievalDelegationError, LexicalRetrievalError):
-  feature = "Lexical"
-
-
 class LexicalRetrievalManager:
-  """Sole owner of lexical records, maintenance, ranking, and delegation."""
-
-  peer_call = RetrievalCall(
-    LEXICAL_RETRIEVAL_CAPABILITY, "Lexical retrieval", LexicalRetrievalDelegationError
-  )
-
-  @classmethod
-  async def retrieve(
-    cls,
-    query: str,
-    limit: int = DEFAULT_SEARCH_LIMIT,
-    *,
-    filters: BlockQueryFilters | None = None,
-    route_to_peer: PeerRef | None = None,
-    cursor: str | None = None,
-  ) -> LexicalRetrievalResult:
-    request = LexicalRetrievalRequest(
-      query=query, limit=limit, filters=filters, cursor=cursor
-    )
-    return await cls.retrieve_request(request, route_to_peer=route_to_peer)
-
-  @classmethod
-  async def retrieve_request(
-    cls, request: LexicalRetrievalRequest, *, route_to_peer: PeerRef | None = None
-  ) -> LexicalRetrievalResult:
-    delegated = await cls.peer_call.delegate(request, route_to_peer, LexicalRetrievalResult)
-    if delegated is not None:
-      return delegated
-    return await cls._search(request.query, request.filters, request.window)
+  """Sole owner of lexical records, maintenance and ranking."""
 
   @classmethod
   async def retrieve_local(
@@ -100,7 +61,10 @@ class LexicalRetrievalManager:
     filters: BlockQueryFilters | None = None,
     cursor: str | None = None,
   ) -> LexicalRetrievalResult:
-    return await cls.retrieve(query, limit, filters=filters, cursor=cursor)
+    request = LexicalRetrievalRequest(
+      query=query, limit=limit, filters=filters, cursor=cursor
+    )
+    return await cls._search(request.query, request.filters, request.window)
 
   @classmethod
   async def _search(
@@ -151,36 +115,17 @@ class LexicalRetrievalManager:
     compact: bool = False,
     matches_limit: int = DEFAULT_MATCHES_LIMIT,
     rank_evidence: bool = False,
+    individual: bool = False,
     evidence_for: int | None = None,
     window: RankWindow | None = None,
   ) -> LexicalTargets:
     request = LexicalTargetsRequest(
       query=query, limit=limit, filters=filters, evidence_for=evidence_for
     )
-    return await cls.target_page(
-      request,
-      compact=compact,
-      matches_limit=matches_limit,
-      rank_evidence=rank_evidence,
-      window=window,
-    )
-
-  @classmethod
-  async def target_page(
-    cls,
-    request: LexicalTargetsRequest | FeatureQuery,
-    *,
-    compact: bool,
-    matches_limit: int,
-    rank_evidence: bool = False,
-    window: RankWindow | None = None,
-  ) -> LexicalTargets:
     window = window or request.window
-    filters = request.filters
     if not 1 <= matches_limit <= SEARCH_PAGE_SIZE:
       raise ValueError(f"matches_limit must be between 1 and {SEARCH_PAGE_SIZE}")
-    if filters and filters.has_conditions:
-      # Filtered search returns Blocks directly, each with at most one lexical record.
+    if individual or (filters and filters.has_conditions):
       raw = await cls._search(request.query, filters, window)
       return LexicalTargets(
         next_cursor=raw.next_cursor,
@@ -205,7 +150,7 @@ class LexicalRetrievalManager:
         compact=compact,
         matches_limit=matches_limit,
         rank_evidence=rank_evidence,
-        evidence_for=request.evidence_for,
+        evidence_for=evidence_for,
       )
     groups, cursor = window.grouped_page(rows, key=lambda row: row.owner.id)
     return LexicalTargets(

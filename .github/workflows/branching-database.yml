@@ -26,6 +26,10 @@ env:
 jobs:
   provision:
     name: Provision isolated branch
+    # Serialize the quota check and creation with other previews and maintenance.
+    concurrency:
+      group: production-application
+      queue: max
     if: >-
       github.event.action != 'closed' &&
       (contains(github.event.pull_request.labels.*.name, 'preview') ||
@@ -39,9 +43,11 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
-      - name: Set preview expiration
+      - name: Check branch capacity and set preview expiration
         id: expiration
-        run: bash scripts/automation/preview_database.sh expiration
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+        run: bash scripts/automation/preview_database.sh prepare
 
       - name: Create or reuse data-free branch
         id: neon

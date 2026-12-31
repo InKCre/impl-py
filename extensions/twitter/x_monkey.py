@@ -36,7 +36,7 @@ def export_record(kind: str, record: TwitterRecord) -> JsonValue:
   """Project native facts into the supported wire version, then validate that DTO."""
   model = WIRE_MODELS[kind]
   projected = model.model_validate(
-    record.model_dump(mode="json", exclude_unset=True), extra="ignore"
+    record.model_dump(mode="json", exclude_unset=True, exclude_none=True), extra="ignore"
   )
   return projected.model_dump(mode="json", exclude_unset=True)
 

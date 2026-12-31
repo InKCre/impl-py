@@ -91,7 +91,10 @@ class Services:
     if args[2] == "-c" and "current_user" in args[3]:
       assert "SET TRANSACTION READ ONLY" in args[3] and "CORE_RUNTIME_ROLE" in args[3]
       assert "runtime-secret" in owner and "owner-secret" not in owner
-      assert "PGOPTIONS" not in env, "Neon's pooler rejects startup options"
+      if self.case == "direct":
+        assert "statement_timeout" in env["PGOPTIONS"]
+      else:
+        assert "PGOPTIONS" not in env, "Neon's pooler rejects startup options"
       return "runtime-login", "wrong role" if self.case == "runtime-role" else "ok"
     assert "owner-secret" in owner and "statement_timeout" in env["PGOPTIONS"]
     if args[2] == "-c":
@@ -172,6 +175,8 @@ class Services:
 
   def heroku(self, action: str) -> str:
     if action == "config:get":
+      if self.case == "direct":
+        return "postgres://core:runtime-secret@db.example:11274/inkcre"
       url = "postgres://core:runtime-secret@ep-test-pooler.region.neon.tech/db"
       return url + "-other" if self.case == "wrong-db" else url
     current = self.releases[0]
@@ -275,6 +280,36 @@ def test_upgrade_orders_transfer_contract_and_recent_backup(services, capsys):
   out = capsys.readouterr().out
   assert "released v8" in out
   assert "heroku releases:rollback v7 --app example-app" in out
+
+
+def test_direct_postgres_checks_identity_and_reuses_verification(services, monkeypatch):
+  services.case = "direct"
+  target = "db.example:11274/inkcre"
+  monkeypatch.setenv("MIGRATION_DATABASE_URL", f"postgres://owner:owner-secret@{target}")
+  args = [
+    "0.30.0",
+    "--app",
+    "example-app",
+    "--state-dir",
+    str(services.state),
+    "--postgres-target",
+  ]
+  assert upgrade.main([*args, "other.example:11274/inkcre"]) == 1
+  assert "container:release" not in services.events
+  assert upgrade.main([*args, target]) == 0
+  assert upgrade.main([*args, target]) == 0
+  log = services.events
+  assert "runtime-login" in log
+  assert "project-endpoints" not in log and "backup" not in log
+  assert log.count("container:release") == 1
+  assert log.count("verify") == 2
+
+
+def test_direct_postgres_keeps_pooler_suffix():
+  assert (
+    upgrade.database_identity("postgres://user@db-pooler.example/test")[0]
+    == "db-pooler.example"
+  )
 
 
 def test_plan_runs_no_external_commands_and_creates_no_state(services, monkeypatch):

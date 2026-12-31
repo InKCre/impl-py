@@ -342,23 +342,27 @@ async def read_system_resources(
 
 
 async def lexical_job_status() -> dict:
-  activity, coverage = await asyncio.gather(
-    JobManager.activity(_LEXICAL_JOB_TYPES), LexicalRetrievalManager.projection_coverage()
+  operations = {**LEXICAL_JOB_TYPES, "automatic": LEXICAL_AUTO_MAINTAIN_JOB_TYPE}
+  jobs, coverage = await asyncio.gather(
+    JobManager.recent_by_type(tuple(operations.values())),
+    LexicalRetrievalManager.projection_coverage(),
   )
 
-  def by_operation(kind: str) -> dict:
-    jobs = activity.get(kind, ())
-    views = {job.status: job_view(job) for job in jobs}
+  def by_operation(job_type: str) -> dict:
+    rows = jobs.get(job_type, [])
     return {
-      "latest": views[jobs[0].status] if jobs else None,
-      "pending": views.get(JobStatus.PENDING),
-      "running": views.get(JobStatus.RUNNING),
-      "job_type_installed": kind in activity,
+      "latest": job_view(rows[0]) if rows else None,
+      "pending": next(
+        (job_view(row) for row in rows if row.status == JobStatus.PENDING), None
+      ),
+      "running": next(
+        (job_view(row) for row in rows if row.status == JobStatus.RUNNING), None
+      ),
+      "job_type_installed": job_type in jobs,
     }
 
   return {
-    **{operation: by_operation(kind) for operation, kind in LEXICAL_JOB_TYPES.items()},
-    "automatic": by_operation(LEXICAL_AUTO_MAINTAIN_JOB_TYPE),
+    **{name: by_operation(job_type) for name, job_type in operations.items()},
     "coverage": coverage.model_dump(mode="json"),
     "has_missing_or_stale_projection": coverage.missing or coverage.stale,
   }

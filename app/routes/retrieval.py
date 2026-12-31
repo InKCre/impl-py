@@ -1,44 +1,34 @@
-from datetime import datetime
 import typing
 
 import fastapi
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse, PlainTextResponse
-import pydantic
 
-from app.business.peer.routes import peer_capability
-from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
+from inkcre_core.business.media_retrieval.search import MediaSearchError, coverage
+from inkcre_core.business.feature_retrieval import FeatureResult, retrieve_features
+from inkcre_core.schemas.feature_retrieval import FEATURE_RETRIEVAL_CAPABILITY, FeatureQuery
+from inkcre_core.schemas.media_retrieval import MediaCoverage
+from inkcre_core.business.semantic_retrieval import (
+  SemanticRetrievalManager,
+)
 from inkcre_core.schemas.ai import EmbeddingProfileModel
-from inkcre_core.schemas.lexical_retrieval import (
-  LexicalRetrievalRequest,
-  LexicalRetrievalResult,
-  LexicalTargets,
-  LexicalTargetsRequest,
-)
-from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT, SearchCursor, SearchLimit
 from inkcre_core.schemas.peer import PeerRef
-from inkcre_core.schemas.semantic_retrieval import (
-  BlockSemanticRetrievalMatch,
-  SemanticRetrievalRequest,
-  SemanticRetrievalResult,
-)
 from inkcre_core.schemas.retrieval_program import (
   RETRIEVAL_PROGRAM_CAPABILITY,
-  PAGED_RETRIEVAL_PROGRAM_CAPABILITY,
   RetrievalProgramRequest,
   RetrievalProgramResult,
   ProgramDiagnostic,
   ProgramError,
   script_api,
 )
-
-from .peer import peer_errors
+from app.business.peer.routes import peer_capability
 from .validation import PageLimit, found, page, ranked_retrieval
+from .peer import peer_errors
+from inkcre_core.business.retrieval_delegation import feature_call
 
 
-ROUTER = fastapi.APIRouter()
+ROUTER = fastapi.APIRouter(tags=["retrieval"])
 
 
 class _ProgramRoute(APIRoute):
@@ -87,7 +77,7 @@ async def retrieval_program_help() -> str:
   response_model=RetrievalProgramResult,
   responses={status: {"model": ProgramDiagnostic} for status in (409, 410, 422, 429, 504)},
 )
-@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY, PAGED_RETRIEVAL_PROGRAM_CAPABILITY)
+@peer_capability(RETRIEVAL_PROGRAM_CAPABILITY)
 async def retrieve_program(
   body: RetrievalProgramRequest,
 ) -> RetrievalProgramResult | JSONResponse:
@@ -112,84 +102,28 @@ async def retrieve_program(
 ROUTER.include_router(_PROGRAM_ROUTER)
 
 
-@ROUTER.post("/retrieval/lexical", tags=["retrieval"])
-async def retrieve_lexical(
-  body: LexicalRetrievalRequest, route_to_peer: PeerRef | None = None
-) -> LexicalRetrievalResult:
-  with peer_errors(LexicalRetrievalManager.peer_call, route_to_peer), ranked_retrieval():
-    return await LexicalRetrievalManager.retrieve_request(body, route_to_peer=route_to_peer)
+@ROUTER.post("/retrieval/features", response_model_exclude_none=True)
+@peer_capability(FEATURE_RETRIEVAL_CAPABILITY)
+async def feature_search(
+  body: FeatureQuery, route_to_peer: PeerRef | None = None
+) -> FeatureResult:
+  """Rank by selected features. Only semantic search can dispatch a model request."""
+  with peer_errors(feature_call, route_to_peer), ranked_retrieval():
+    return await retrieve_features(body, route_to_peer=route_to_peer)
 
 
-@ROUTER.post("/lexical-retrieval", name="retrieve", tags=["lexical-retrieval"])
-@peer_capability(LexicalRetrievalManager.peer_call.capability)
-async def lexical_local(body: LexicalRetrievalRequest) -> LexicalRetrievalResult:
-  return await retrieve_lexical(body)
+@ROUTER.get("/retrieval/media/status")
+async def media_status(
+  profile: int | None = fastapi.Query(default=None, gt=0),
+  block: int | None = fastapi.Query(default=None, gt=0),
+) -> MediaCoverage:
+  try:
+    return await coverage(profile, block)
+  except MediaSearchError as error:
+    raise fastapi.HTTPException(422, str(error)) from None
 
 
-@ROUTER.post("/lexical-retrieval/targets", tags=["lexical-retrieval"])
-@peer_capability("core.feature_retrieval.lexical.targets.v1")
-async def retrieve_targets(
-  body: LexicalTargetsRequest,
-  compact: bool = False,
-  matches_limit: typing.Annotated[SearchLimit, fastapi.Query()] = DEFAULT_MATCHES_LIMIT,
-) -> LexicalTargets:
-  """With compact=true, only matches[].block becomes {id, resolver}. Targets remain full."""
-  with ranked_retrieval():
-    return await LexicalRetrievalManager.target_page(
-      body, compact=compact, matches_limit=matches_limit
-    )
-
-
-@ROUTER.post("/retrieval/semantic", tags=["retrieval"])
-async def retrieve_semantic(
-  body: SemanticRetrievalRequest, route_to_peer: PeerRef | None = None
-) -> SemanticRetrievalResult:
-  with peer_errors(SemanticRetrievalManager.peer_call, route_to_peer), ranked_retrieval():
-    return await SemanticRetrievalManager.retrieve_request(
-      body, route_to_peer=route_to_peer
-    )
-
-
-# core.semantic_retrieval.v1 consumers require the original endpoint names.
-class PeerRelationV1(pydantic.BaseModel):
-  id: int | None
-  from_block_id: int = pydantic.Field(serialization_alias="from_")
-  to_block_id: int = pydantic.Field(serialization_alias="to_")
-  content: str
-  updated_at: datetime
-
-
-class PeerRelationMatchV1(pydantic.BaseModel):
-  type: typing.Literal["relation"]
-  entity: PeerRelationV1
-  score: float = pydantic.Field(ge=-1, le=1)
-
-
-class PeerSemanticResultV1(pydantic.BaseModel):
-  profile: int
-  metric: typing.Literal["cosine"]
-  next_cursor: SearchCursor | None = None
-  matches: tuple[
-    typing.Annotated[
-      BlockSemanticRetrievalMatch | PeerRelationMatchV1,
-      pydantic.Field(discriminator="type"),
-    ],
-    ...,
-  ]
-
-
-@ROUTER.post(
-  "/semantic-retrieval",
-  name="retrieve",
-  tags=["semantic-retrieval"],
-  response_model=PeerSemanticResultV1,
-)
-@peer_capability(SemanticRetrievalManager.peer_call.capability)
-async def semantic_local(body: SemanticRetrievalRequest) -> SemanticRetrievalResult:
-  return await retrieve_semantic(body)
-
-
-@ROUTER.get("/embedding-profiles", tags=["retrieval"])
+@ROUTER.get("/embedding-profiles")
 async def list_embedding_profiles(
   limit: PageLimit = None, cursor: int | None = None
 ) -> dict[str, object]:
@@ -198,7 +132,7 @@ async def list_embedding_profiles(
   )
 
 
-@ROUTER.get("/embedding-profiles/{profile_id}", tags=["retrieval"])
+@ROUTER.get("/embedding-profiles/{profile_id}")
 async def get_embedding_profile(profile_id: int) -> EmbeddingProfileModel:
   return found(
     await SemanticRetrievalManager.get_profile(profile_id),

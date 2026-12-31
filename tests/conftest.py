@@ -153,7 +153,9 @@ def disposable_database(_test_cluster: str) -> str:
     pytest.exit(
       f"测试库 {_test_cluster!r} 的迁移版本与源码不符。"
       f"实际为 {', '.join(current) or '未初始化'}，需要 {', '.join(expected)}。"
-      "可改用 pdm run test:database --isolated",
+      "可改用 pdm run test:database --isolated。若要升级自备测试库，"
+      "请先确认整个 PostgreSQL 实例独占，按 "
+      "docs/40-deployment/development-environment.md 中的说明初始化角色和权限。",
       returncode=pytest.ExitCode.USAGE_ERROR,
     )
   return _test_cluster

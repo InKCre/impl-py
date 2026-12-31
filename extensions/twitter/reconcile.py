@@ -65,6 +65,21 @@ def _json(value: object) -> str:
   return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+async def normalize_media_availability(uow: GraphUnitOfWork) -> int:
+  """Repair legacy inline records for clients reading the raw graph."""
+  await uow.blocks.acquire_transaction_lock(TWITTER_WRITE_LOCK)
+  rows = await uow.blocks.find_json_field_many(
+    (MEDIA_RESOLVER,), "unavailable", ("Available",), lock=True
+  )
+  for row in rows:
+    fields = json.loads(row.content)
+    del fields["unavailable"]
+    row.content = _json(fields)
+  if rows:
+    await uow.blocks.save_many(rows)
+  return len(rows)
+
+
 type PostLink = typing.Literal["reply", "quote", "repost"]
 type Reference = (
   tuple[PostLink, tuple[typing.Literal["posts"], str], None]
@@ -225,6 +240,8 @@ async def persist_twitter(
       if text_policy == "supplement" and "text" in existing:
         merged.pop("text", None)
       merged = merge_archive_record(existing, merged)
+    if key[0] == "media" and merged.get("unavailable") in (None, "Available"):
+      merged.pop("unavailable", None)
     if key in incoming:
       archive.model.model_validate(merged)
     if key[0] == "posts":

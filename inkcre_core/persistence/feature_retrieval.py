@@ -1,9 +1,11 @@
-"""Page the union of two global rankings, hydrating only the winning ids."""
+"""Fuse full feature rankings before pagination. Hydrate only the winning ids."""
 
 import sqlalchemy as sa
 from sqlmodel import col
 
 from inkcre_core.persistence.lexical_retrieval.repository import LexicalRepository
+from inkcre_core.persistence.semantic_retrieval.media import MediaRepository
+from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.persistence.semantic_retrieval.repository import (
   SemanticRetrievalRepository,
@@ -13,10 +15,78 @@ from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
 from inkcre_core.schemas.semantic_retrieval import QueryEmbedding
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
+
+
+def _weight(rank):
+  return sa.func.coalesce(sa.literal(1.0, type_=sa.Float) / (RRF_K + rank), 0.0)
 
 
 class FeatureRepository(Repository):
+  async def media_page(self, request: FeatureQuery, prepared, *, rules):
+    """Merge per-feature evidence before joining optional lexical previews."""
+    media = MediaRepository.candidates(
+      request, prepared.profile, prepared.block, prepared.signals, request.min_score
+    )
+    rank = (
+      sa.func.row_number()
+      .over(partition_by=media.c.mode, order_by=(media.c.best.desc(), media.c.target))
+      .label("rank")
+    )
+    ranked = sa.select(media, rank).subquery()
+    scores = (
+      sa.select(
+        ranked.c.target,
+        sa.func.sum(_weight(ranked.c.rank)).label("score"),
+        sa.func.jsonb_agg(
+          sa.func.jsonb_build_object(
+            sa.literal("rank"), ranked.c.rank, sa.literal("samples"), ranked.c.samples
+          )
+        ).label("media_hits"),
+      )
+      .group_by(ranked.c.target)
+      .subquery()
+    )
+    window = request.window
+    if "lexical" not in request.features:
+      query = (
+        sa.select(BlockModel, scores.c.media_hits, scores.c.score)
+        .join(scores, col(BlockModel.id) == scores.c.target)
+        .order_by(scores.c.score.desc(), scores.c.target)
+        .offset(window.offset)
+        .limit(window.fetch_size)
+      )
+    else:
+      lexical = LexicalRepository(self._session)
+      items = lexical.target_items(request.text, rules, request.filters)
+      targets = lexical.target_order(items).subquery()
+      words = sa.select(
+        targets, sa.func.row_number().over(order_by=targets.c.best).label("text_rank")
+      ).subquery()
+      target = sa.func.coalesce(words.c.target, scores.c.target)
+      score = _weight(words.c.text_rank) + sa.func.coalesce(scores.c.score, 0.0)
+      page = (
+        sa.select(
+          target.label("target"),
+          words.c.matches_total,
+          words.c.text_rank,
+          scores.c.media_hits,
+          score.label("score"),
+        )
+        .select_from(words)
+        .join(scores, words.c.target == scores.c.target, full=True)
+        .order_by(score.desc(), target)
+        .offset(window.offset)
+        .limit(window.fetch_size)
+        .subquery()
+      )
+      query, order = lexical.target_details(
+        items, page, compact=True, matches_limit=request.matches_limit, rank_evidence=True
+      )
+      query = query.add_columns(page.c.media_hits, page.c.score, page.c.text_rank).order_by(
+        page.c.score.desc(), page.c.target, *order
+      )
+    return (await self._session.execute(query)).all()
+
   async def fused_page(
     self,
     request: FeatureQuery,
@@ -27,7 +97,7 @@ class FeatureRepository(Repository):
     excluded_resolvers,
   ):
     lexical = LexicalRepository(self._session)
-    items = lexical.target_items(request.query, rules, request.filters)
+    items = lexical.target_items(request.text, rules, request.filters)
     targets = lexical.target_order(items).subquery()
     text = sa.select(
       targets,
@@ -38,7 +108,7 @@ class FeatureRepository(Repository):
     candidates = semantic.candidates(
       profile,
       vector,
-      VectorRetrievalOptions(filters=request.filters),
+      request.vector_options(),
       rules=rules,
     )
     assert candidates is not None  # Feature queries always include Blocks.
@@ -51,10 +121,7 @@ class FeatureRepository(Repository):
     # repeat one entity on both pages and permanently lose the displaced hit.
     target = sa.func.coalesce(text.c.target, vectors.c.block_id)
 
-    def weight(rank):
-      return sa.func.coalesce(sa.literal(1.0, type_=sa.Float) / (RRF_K + rank), 0.0)
-
-    score = weight(text.c.text_rank) + weight(vectors.c.vector_rank)
+    score = _weight(text.c.text_rank) + _weight(vectors.c.vector_rank)
     window = request.window
     page = (
       sa.select(

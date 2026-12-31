@@ -2,8 +2,10 @@ from dataclasses import dataclass
 from collections.abc import Callable, Iterable
 import asyncio
 import codecs
+from io import BytesIO
 import re
 from typing import Protocol
+from zipfile import BadZipFile, ZipFile
 
 import puremagic
 
@@ -35,14 +37,39 @@ class ByteContentFacts:
 
 
 def detect_media_type(content: bytes) -> str | None:
-  """Return bounded signature detection without inventing an unknown value."""
+  """Detect byte signatures, distinguishing Office packages by their ZIP directory."""
   if not content:
     return None
   try:
     detected = puremagic.from_string(content, mime=True)
   except puremagic.PureError:
     return None
-  return detected if isinstance(detected, str) else None
+  if not isinstance(detected, str):
+    return None
+  if detected == "application/zip" or detected.startswith(
+    "application/vnd.openxmlformats-officedocument."
+  ):
+    # ZIP and OOXML share the same leading signature. Inspect only the directory:
+    # encrypted member contents and uncompressed sizes are irrelevant here.
+    try:
+      with ZipFile(BytesIO(content)) as archive:
+        names = set(archive.namelist())
+    except (BadZipFile, OSError, ValueError):
+      return "application/zip"
+    if "[Content_Types].xml" in names:
+      office_kinds = [
+        kind
+        for path, kind in (
+          ("word/document.xml", "wordprocessingml.document"),
+          ("xl/workbook.xml", "spreadsheetml.sheet"),
+          ("ppt/presentation.xml", "presentationml.presentation"),
+        )
+        if path in names
+      ]
+      if len(office_kinds) == 1:
+        return f"application/vnd.openxmlformats-officedocument.{office_kinds[0]}"
+    return "application/zip"
+  return detected
 
 
 _UNICODE_BOMS = {
@@ -56,14 +83,18 @@ _UNICODE_BOMS = {
 
 def decode_unicode_bytes(content: bytes, resolver_id: str) -> str:
   """Decode a Unicode BOM when present, otherwise require strict UTF-8."""
-  encoding = next(
-    (candidate for bom, candidate in _UNICODE_BOMS.items() if content.startswith(bom)),
-    "utf-8",
-  )
+  encoding = unicode_bytes_encoding(content)
   try:
     return content.decode(encoding, errors="strict")
   except UnicodeError as error:
     raise ResolverContentError(resolver_id, f"invalid {encoding} text") from error
+
+
+def unicode_bytes_encoding(content: bytes) -> str:
+  return next(
+    (candidate for bom, candidate in _UNICODE_BOMS.items() if content.startswith(bom)),
+    "utf-8",
+  )
 
 
 _HTML_CHARSET_SEARCH_BYTES = 4096

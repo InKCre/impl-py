@@ -1,4 +1,3 @@
-from datetime import datetime
 from functools import partial
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -22,15 +21,9 @@ from inkcre_core.business.organization import (
 )
 from inkcre_core.business.peer import PeerHTTPOutbound, PeerManager
 from inkcre_core.business.peer.main import _Candidate
-from inkcre_core.business.semantic_retrieval import (
-  EmbeddingProfileNotFoundError,
-  SemanticIndexPendingError,
-  SemanticRetrievalDelegationError,
-  SemanticRetrievalManager,
-  SemanticRetrievalNotConfiguredError,
-)
+from inkcre_core.business.feature_retrieval import retrieve_features
+from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.peer import PEER_HTTP_PROTOCOL, CorePeerConfig, PeerModel
-from inkcre_core.schemas.semantic_retrieval import SemanticRetrievalResult
 from tests.database import seed_blocks
 
 
@@ -66,65 +59,6 @@ def remote(client, monkeypatch):
 
 
 @pytest.mark.parametrize(
-  "failure",
-  [
-    (EmbeddingProfileNotFoundError, 404),
-    (SemanticRetrievalNotConfiguredError, 409),
-    (SemanticIndexPendingError, 409),
-  ],
-)
-async def test_semantic_failure_survives_round_trip(client, remote, monkeypatch, failure):
-  error, status = failure
-  monkeypatch.setattr(
-    SemanticRetrievalManager,
-    "retrieve_local",
-    AsyncMock(side_effect=error("profile failure")),
-  )
-
-  target = {"route_to_peer": str(remote)}
-  for path, params in [
-    ("/retrieval/semantic", {}),
-    ("/semantic-retrieval", {"route_to_peer": str(uuid4())}),
-    ("/retrieval/semantic", target),
-  ]:
-    response = client.post(path, json={"query": "probe"}, params=params)
-    assert response.status_code == status
-    assert response.json() == {"detail": "profile failure"}
-  with pytest.raises(error, match="profile failure"):
-    await SemanticRetrievalManager.retrieve("probe", route_to_peer=remote)
-
-
-async def test_only_peer_v1_serializes_legacy_relation_names(client, remote, monkeypatch):
-  entity = {
-    "id": 3,
-    "from_": 1,
-    "to_": 2,
-    "content": "cites",
-    "updated_at": "2026-01-01T00:00:00Z",
-  }
-  result = SemanticRetrievalResult.model_validate(
-    {"profile": 1, "matches": [{"type": "relation", "entity": entity, "score": 0.5}]}
-  )
-  monkeypatch.setattr(
-    SemanticRetrievalManager, "retrieve_local", AsyncMock(return_value=result)
-  )
-  sdk = await SemanticRetrievalManager.retrieve("probe", route_to_peer=remote)
-  assert isinstance(sdk.matches[0].entity.updated_at, datetime)
-  body = {"query": "probe"}
-  direct = client.post("/semantic-retrieval", json=body)
-  assert direct.json()["matches"][0]["entity"] == entity
-  local = client.post("/retrieval/semantic", json=body)
-  delegated = client.post(
-    "/retrieval/semantic", json=body, params={"route_to_peer": str(remote)}
-  )
-  assert local.json() == delegated.json()
-  public = delegated.json()["matches"][0]["entity"]
-  assert (public["from_block_id"], public["to_block_id"]) == (1, 2)
-  assert "from_" not in public and "to_" not in public
-  assert sdk.model_dump(mode="json") == local.json()
-
-
-@pytest.mark.parametrize(
   ("owner", "method", "error"),
   [
     (RuminationBehaviorResolver, "ruminate", OrganizationBlockNotFoundError),
@@ -140,20 +74,16 @@ async def test_organization_failure_survives_round_trip(
     await getattr(owner, method)(12, route_to_peer=remote)
 
 
-async def test_unrelated_404_is_not_a_missing_profile(monkeypatch):
-  response = {"status": 404, "body": {"detail": "Not Found"}}
-  monkeypatch.setattr(PeerManager, "delegate", AsyncMock(return_value=response))
-  with pytest.raises(SemanticRetrievalDelegationError):
-    await SemanticRetrievalManager.retrieve("probe", route_to_peer=uuid4())
-
-
 @pytest.mark.database
-async def test_lexical_result_restores_block_types(remote, empty_graph):
+async def test_delegated_features_keep_target_and_evidence(remote, empty_graph):
   register_core_resolvers()
   (source,) = seed_blocks(["reference match"])
   await LexicalRetrievalManager.maintain()
-  result = await LexicalRetrievalManager.retrieve("reference", route_to_peer=remote)
-  (match,) = result.matches
-  assert match.block.id == source.id
-  assert match.block.created_at == source.created_at
-  assert match.block.updated_at == source.updated_at
+  result = await retrieve_features(
+    FeatureQuery(query="reference", features=["lexical"]), route_to_peer=remote
+  )
+  (hit,) = result.items
+  assert hit.entity == f"block:{source.id}"
+  (reason,) = hit.reasons
+  assert reason.kind == "feature" and reason.feature == "lexical"
+  assert reason.evidence and reason.evidence.entity == hit.entity

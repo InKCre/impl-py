@@ -1,10 +1,18 @@
-from pydantic import Field
 from sqlalchemy.exc import ProgrammingError
 
 from inkcre_core.business.ai import AIInputUnavailableError
 from inkcre_core.business.ai.budget import AIQuotaExceeded
-from inkcre_core.business.ai.contracts import AIRateLimited
+from inkcre_core.business.ai.contracts import (
+  AIContentRejected,
+  AIRateLimited,
+  AIRequestDeclined,
+)
 from inkcre_core.business.info_base.resolver import ResolverManager
+from inkcre_core.business.media_retrieval.search import (
+  MediaSearchError,
+  prepare_media,
+  media_reasons,
+)
 from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.semantic_retrieval import (
   EmbeddingProfileNotFoundError,
@@ -19,18 +27,21 @@ from inkcre_core.schemas.semantic_retrieval import QueryEmbedding
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationModel
 from inkcre_core.schemas.lexical_retrieval import LexicalTarget
-from inkcre_core.schemas.pagination import SearchCursor, InvalidCursor
-from inkcre_core.schemas.feature_retrieval import RRF_K, FeatureQuery
+from inkcre_core.schemas.pagination import InvalidCursor
+from inkcre_core.schemas.feature_retrieval import (
+  RRF_K,
+  FeatureQuery,
+  FeatureResult as FeatureResult,
+)
+from inkcre_core.schemas.peer import PeerRef
+from inkcre_core.business.retrieval_delegation import delegate_features
 from inkcre_core.schemas.retrieval import (
   FeatureError,
   FeatureName,
   FeatureReason,
   LexicalReasonEvidence,
   RetrievalItem,
-  RetrievalResult,
 )
-from inkcre_core.schemas.semantic_retrieval import VectorRetrievalOptions
-
 
 logger = DiagnosticLogger(__name__)
 
@@ -41,23 +52,6 @@ async def read_label(block: BlockModel) -> str | None:
   except Exception:
     logger.debug("Retrieval label unavailable for Block %s", block.id, exc_info=True)
     return None
-
-
-class FeatureResult(RetrievalResult):
-  errors: list[FeatureError] | None = None
-  next_cursor: SearchCursor | None = None
-  empty_lexical: bool = Field(exclude=True)
-
-  @classmethod
-  def page(
-    cls, items: list[RetrievalItem], cursor: str | None, *, empty_lexical: bool = False
-  ):
-    return cls(
-      items=items,
-      status="found" if items else "not_found",
-      next_cursor=cursor,
-      empty_lexical=empty_lexical,
-    )
 
 
 def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
@@ -75,7 +69,10 @@ def _text_item(group: LexicalTarget, rank: int) -> RetrievalItem:
         matches_shown=len(group.matches),
         summary=f"共 {group.matches_total} 条，显示 {len(group.matches)} 条",
         evidence=LexicalReasonEvidence(
-          kind=match.evidence, entity=f"block:{match.block.id}"
+          kind=match.evidence,
+          entity=f"block:{match.block.id}",
+          resolver=match.block.resolver,
+          label=match.label,
         ),
       )
       for match in group.matches
@@ -103,11 +100,15 @@ async def _lexical(
   request: FeatureQuery, blocks: dict[int, BlockModel] | None
 ) -> FeatureResult:
   window = request.window
-  result = await LexicalRetrievalManager.target_page(
-    request,
+  result = await LexicalRetrievalManager.retrieve_targets(
+    request.text,
+    request.limit,
+    filters=request.filters,
     compact=True,
     matches_limit=request.matches_limit,
     rank_evidence=True,
+    individual=request.target == "block",
+    evidence_for=request.evidence_for,
     window=window,
   )
   if blocks is not None:
@@ -135,12 +136,12 @@ async def _semantic(
 ) -> FeatureResult:
   window = request.window
   profile, vector = prepared or await SemanticRetrievalManager.prepare_query(
-    request.query, request.profile, window=window
+    request.text, request.profile, window=window
   )
   result = await SemanticRetrievalManager.retrieve_vector(
     profile,
     vector,
-    VectorRetrievalOptions(limit=request.limit, filters=request.filters),
+    request.vector_options(),
     window,
   )
   items = []
@@ -155,7 +156,7 @@ async def _semantic(
         reason, match.entity, match.passage.source, match.passage.start, match.passage.end
       )
     items.append(await _vector_item(match.entity, reason))
-  return FeatureResult.page(items, result.next_cursor)
+  return FeatureResult.page(items, result.next_cursor, selected_profile=result.profile)
 
 
 async def _combined(
@@ -184,7 +185,7 @@ async def _combined(
       blocks[entity.id] = entity
     item = None
     if first.text_rank is not None:
-      group = LexicalRetrievalManager.target(request.query, matches, compact=True)
+      group = LexicalRetrievalManager.target(request.text, matches, compact=True)
       item = _text_item(group, first.text_rank)
     if first.vector_rank is not None:
       reason = FeatureReason(
@@ -207,17 +208,27 @@ async def _combined(
   return FeatureResult.page(
     items,
     cursor,
+    selected_profile=profile.id,
     empty_lexical=not window.offset and (not rows or not rows[0].has_text),
   )
 
 
 def _error(feature: FeatureName, error: Exception) -> FeatureError:
-  if isinstance(error, (SemanticIndexPendingError, AIRateLimited)):
-    return FeatureError(feature=feature, code="unavailable", message=str(error))
-  if isinstance(error, AIQuotaExceeded):
+  if isinstance(error, SemanticIndexPendingError):
+    return FeatureError(feature=feature, code="pending", message=str(error))
+  if isinstance(error, AIRateLimited):
     return FeatureError(
-      feature=feature, code="unavailable", message="AI budget unavailable"
+      feature=feature,
+      code="rate_limited",
+      message=str(error),
+      retry_after=error.retry_after,
     )
+  if isinstance(error, AIContentRejected):
+    return FeatureError(feature=feature, code="rejected", message="AI content rejected")
+  if isinstance(error, AIRequestDeclined):
+    return FeatureError(feature=feature, code="declined", message="AI request declined")
+  if isinstance(error, AIQuotaExceeded):
+    return FeatureError(feature=feature, code="budget", message="AI budget unavailable")
   if isinstance(
     error,
     (
@@ -236,15 +247,103 @@ def _error(feature: FeatureName, error: Exception) -> FeatureError:
   return FeatureError(feature=feature, code="failed", message="Feature retrieval failed")
 
 
-async def retrieve_features(
-  request: FeatureQuery, *, blocks: dict[int, BlockModel] | None = None
+async def _media(
+  request: FeatureQuery,
+  blocks: dict[int, BlockModel] | None,
 ) -> FeatureResult:
+  if request.entity_types and "block" not in request.entity_types:
+    raise MediaSearchError("Media matches require block entities")
+  prepared = await prepare_media(request)
+  lexical = "lexical" in request.features
+  if not prepared.signals:
+    if lexical:
+      result = await _lexical(request, blocks)
+      result.errors = prepared.errors
+      return result
+    return FeatureResult(
+      status="failed", items=[], errors=prepared.errors, empty_lexical=False
+    )
+  window = request.window.for_profile(prepared.profile)
+  async with feature_read_uow() as repository:
+    rows = await repository.media_page(
+      request, prepared, rules=LexicalRetrievalManager.target_rules()
+    )
+  groups, cursor = window.grouped_page(
+    rows, key=lambda row: row.owner if lexical else row.BlockModel
+  )
+  items = []
+  for group in groups:
+    first = group[0]
+    block = first.owner if lexical else first.BlockModel
+    if blocks is not None:
+      blocks[block.id] = block
+    if lexical and first.text_rank is not None:
+      item = _text_item(
+        LexicalRetrievalManager.target(request.text, group, compact=True), first.text_rank
+      )
+    else:
+      item = RetrievalItem(
+        entity=f"block:{block.id}",
+        label=await read_label(block),
+        score=first.score,
+        reasons=[],
+      )
+    item.score = first.score
+    item.reasons.extend(media_reasons(first.media_hits or [], prepared.profile))
+    item.reasons.sort(
+      key=lambda reason: (
+        request.features.index(reason.feature) if reason.kind == "feature" else 0
+      )
+    )
+    items.append(item)
+  result = FeatureResult.page(items, cursor, selected_profile=prepared.profile)
+  result.errors = prepared.errors or None
+  return result
+
+
+async def is_media_profile(profile: int | None) -> bool:
+  if profile is None:
+    return False
+  selected = await SemanticRetrievalManager.get_profile(profile)
+  return bool(selected and selected.media)
+
+
+async def retrieve_features(
+  request: FeatureQuery,
+  *,
+  blocks: dict[int, BlockModel] | None = None,
+  route_to_peer: PeerRef | None = None,
+) -> FeatureResult:
+  if route_to_peer is not None:
+    delegated = await delegate_features(request, route_to_peer)
+    if delegated is not None:
+      return delegated
+  if request.cursor:
+    _ = request.window
+  if request.uses_media or (
+    "semantic" in request.features and await is_media_profile(request.profile)
+  ):
+    try:
+      return await _media(request, blocks)
+    except InvalidCursor:
+      raise
+    except MediaSearchError as error:
+      errors = [
+        FeatureError(feature=f, code="unavailable", message=str(error))
+        for f in request.features
+        if f != "lexical"
+      ]
+      if "lexical" in request.features:
+        page = await _lexical(request, blocks)
+        page.errors = errors
+        return page
+      return FeatureResult(status="failed", items=[], errors=errors, empty_lexical=False)
   errors = []
   prepared = None
   if len(request.features) == 2:
     try:
       prepared = await SemanticRetrievalManager.prepare_query(
-        request.query, request.profile, window=request.window
+        request.text, request.profile, window=request.window
       )
       return await _combined(request, blocks, prepared)
     except InvalidCursor:

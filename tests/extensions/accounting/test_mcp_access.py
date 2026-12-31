@@ -82,6 +82,14 @@ async def test_book_scope_on_mcp_wire(monkeypatch, empty_graph):
 
     assert [item["id"] for item in await query("accounting_books()")] == [book]
     args = {"book": book, "tx": tx}
+    check = await query(
+      f"accounting_validate_drafts({{'book': {book}, 'transactions': [{tx}]}})"
+    )
+    assert check[0]["id"] == tx and check[0]["valid"] and not check[0]["warnings"]
+    summary = await query(f"accounting_vouchers({{'book': {book}}})")
+    row = next(r for r in summary["rows"] if r["id"] == tx)
+    assert row["party_ids"] == [body["lines"][0]["dimensions"]["party"]]
+    assert row["debit"] == row["credit"] == "21" and row["evidence_count"] == 1
     visible = await query(f"accounting_voucher({args!r})")
     assert visible["evidence"] == body["evidence"]
     assert visible["lines"][0]["dimensions"] == body["lines"][0]["dimensions"]
@@ -207,6 +215,8 @@ async def test_scoped_draft_changes_preserve_incoming_references(monkeypatch, em
   async with graph_uow() as uow:
     graph = Graph(uow)
     book, _, referenced_tx, body = await seed(graph, "个人")
+    party = body["lines"][0].pop("dimensions")["party"]
+    await journal.draft(graph, book, Voucher.model_validate(body), referenced_tx)
     other, _, _, foreign = await seed(graph, "公司专属资料")
     line_owner = await journal.draft(graph, book, Voucher.model_validate(body))
     free = await journal.draft(graph, book, Voucher.model_validate(body))
@@ -222,15 +232,75 @@ async def test_scoped_draft_changes_preserve_incoming_references(monkeypatch, em
     replacement = {**body, "memo": "修改个人凭证"}
     for tx in (referenced_tx, line_owner["id"]):
       key = {"book": book, "tx": tx}
+      before_edit = await mcp.query(f"accounting_voucher({key!r})")
       edit = {**key, "voucher": replacement}
-      for script in (
-        f"accounting_edit_draft({edit!r})",
-        f"accounting_delete_draft({key!r})",
-      ):
+      updated = await mcp.action(f"accounting_edit_draft({edit!r})")
+      assert updated["memo"] == replacement["memo"]
+      assert updated["lines"] == before_edit["lines"]
+      changed_other = {
+        **replacement,
+        "lines": [
+          replacement["lines"][0],
+          {**replacement["lines"][1], "memo": "补充行摘要"},
+        ],
+      }
+      result = await mcp.action(
+        f"accounting_edit_draft({{**{key!r}, 'voucher': {changed_other!r}}})"
+      )
+      assert result["id"] == tx
+      assert result["lines"][0] == before_edit["lines"][0]
+      assert result["lines"][1]["id"] != before_edit["lines"][1]["id"]
+      assert result["lines"][1]["memo"] == "补充行摘要"
+      changed = {
+        **changed_other,
+        "lines": [
+          {
+            **changed_other["lines"][0],
+            "memo": "已归户",
+            "dimensions": {"party": party},
+          },
+          changed_other["lines"][1],
+        ],
+      }
+      script = f"accounting_edit_draft({{**{key!r}, 'voucher': {changed!r}}})"
+      if tx == referenced_tx:
+        enriched = await mcp.action(script)
+        assert enriched["id"] == tx
+        assert enriched["lines"][0]["dimensions"] == {"party": party}
+        assert enriched["lines"][0]["memo"] == "已归户"
+        assert enriched["lines"][1] == result["lines"][1]
+      else:
         failure = await mcp.action(script, error=True)
-        assert "referenced" in failure["message"]
+        assert "referenced_targets" in failure["message"]
+        assert str(result["lines"][0]["id"]) in failure["message"]
         assert "公司专属资料" not in failure["message"]
-      assert (await mcp.query(f"accounting_voucher({key!r})"))["memo"] == "个人"
+        assert await mcp.query(f"accounting_voucher({key!r})") == result
+      failure = await mcp.action(f"accounting_delete_draft({key!r})", error=True)
+      assert "referenced" in failure["message"]
+      assert "公司专属资料" not in failure["message"]
+
+    # Scoped patching and review have the same book boundary and preserve IDs.
+    scoped_key = {"book": book, "tx": referenced_tx}
+    new_evidence = {**scoped_key, "body": {"append_evidence": foreign["evidence"]}}
+    await mcp.action(f"accounting_patch_draft({new_evidence!r})", error=True)
+    row = await mcp.query(f"accounting_voucher({scoped_key!r})")
+    patch = {
+      **scoped_key,
+      "body": {"append_evidence": body["evidence"], "memo": "已补件"},
+    }
+    patched = await mcp.action(f"accounting_patch_draft({patch!r})")
+    assert patched["memo"] == "已补件"
+    assert patched["evidence"] == row["evidence"] and patched["lines"] == row["lines"]
+    report = {
+      **scoped_key,
+      "body": {"state": "held", "actor": "复核员", "reason": "待复核"},
+    }
+    held = await mcp.action(f"accounting_review_draft({report!r})")
+    assert held["state"] == "held" and held["lines"] == row["lines"]
+    await mcp.action(f"accounting_post({scoped_key!r})", error=True)
+    report["body"]["state"] = "draft"
+    resumed = await mcp.action(f"accounting_review_draft({report!r})")
+    assert resumed["state"] == "draft" and len(resumed["review_history"]) == 2
 
     key = {"book": book, "tx": free["id"]}
     edit = {**key, "voucher": replacement}

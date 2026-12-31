@@ -9,11 +9,14 @@ import typing
 import pydantic
 
 from app.business.source import SourceManager
+from app.business.info_base.resolver import ResolverManager
+from inkcre_core.business.source import SourceSearchPage
 from app.schemas.info_base import BlockForm, BlockModel, row_id
 from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
+from libs.obsrv.main import get_logger
 
 from .schema import (
   CanonicalEmail,
@@ -35,12 +38,15 @@ from .schema import (
 )
 from .newsletter import (
   BODY_RESOLVERS,
+  TEXT_BODY_RESOLVERS,
+  HTML_BODY_RESOLVERS,
   MAILING_LIST_RESOLVER,
   HTML_RESOLVER as HTML_RESOLVER,
   TEXT_RESOLVER as TEXT_RESOLVER,
 )
 
 
+LOGGER = get_logger().getChild(__name__)
 EMAIL_RESOLVER = "extensions.mail.email.v1"
 MAILBOX_RESOLVER = "extensions.mail.mailbox.v1"
 EMAIL_ADDRESS_RESOLVER = "extensions.mail.email_address.v1"
@@ -140,6 +146,170 @@ async def published_emails(
   return {row_id(block): block for block in blocks if block.resolver == EMAIL_RESOLVER}
 
 
+async def _occurrences(
+  graph: GraphUnitOfWork,
+  mailbox_id: int,
+  uid_validity: int,
+  selection: tuple[tuple[int, int], ...],
+) -> dict[int, list[RelationModel]]:
+  repo = graph.relations
+  matches: dict[int, list[RelationModel]] = defaultdict(list)
+  for row in await repo.outgoing_integer_candidates(mailbox_id, "uid", selection):
+    value = _membership(row)
+    if not value or value.get("uid_validity") != uid_validity:
+      continue
+    uid = value.get("uid")
+    # Count legacy numeric equivalents as well: a second match forbids deletion.
+    if isinstance(uid, int) or isinstance(uid, float) and uid.is_integer():
+      matches[int(uid)].append(row)
+  return matches
+
+
+def _excerpt_around(text: str, needle: str, *, limit: int = 360) -> str:
+  text = " ".join(text.split())
+  if len(text) <= limit:
+    return text
+  position = text.casefold().find(needle.casefold())
+  start = max(0, position - limit // 3) if position >= 0 else 0
+  end = min(len(text), start + limit)
+  if end == len(text):
+    start = max(0, end - limit)
+  return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def _format_collected_excerpt(
+  bodies: typing.Iterable[str],
+  parts: typing.Iterable[str],
+  current: str | None,
+  needle: str,
+) -> str | None:
+  body_list = tuple(body for body in bodies if body)
+  matching = next(
+    (body for body in body_list if needle.casefold() in body.casefold()), None
+  )
+  excerpt = (
+    _excerpt_around(matching or body_list[0], needle) if matching or body_list else current
+  )
+  part_list = tuple(parts)
+  if part_list:
+    suffix = "Parts: " + ", ".join(part_list)
+    excerpt = f"{excerpt} | {suffix}" if excerpt else suffix
+  return excerpt[:512] if excerpt else current
+
+
+def _part_sort_key(part_id: str) -> tuple[int, ...]:
+  try:
+    return tuple(int(piece) for piece in part_id.split("."))
+  except ValueError:
+    return (2**63,)
+
+
+async def _collected_excerpt(
+  bodies: typing.Iterable[BlockModel],
+  mime_parts: typing.Iterable[BlockModel],
+  current: str | None,
+  needle: str,
+) -> str | None:
+  """Read only direct, already-collected body and MIME children."""
+  body_texts = []
+  for body in bodies:
+    try:
+      value = await ResolverManager.get(body).get_text(materialize_missing=False)
+    except Exception as error:
+      LOGGER.warning(
+        "Mail search omitted archived body block %s (%s)", body.id, type(error).__name__
+      )
+      continue
+    if value:
+      body_texts.append(value)
+  parts: list[str] = []
+  for part in mime_parts:
+    try:
+      metadata = CanonicalMimePart.model_validate_json(part.content)
+    except (TypeError, ValueError):
+      continue
+    if metadata.filename:
+      parts.append(f"{metadata.filename} [part {part.id}]")
+  return _format_collected_excerpt(body_texts, parts, current, needle)
+
+
+async def associate_collected_hits(
+  uow: SourceUnitOfWork, source_block: int, page: SourceSearchPage, *, query: str
+) -> SourceSearchPage:
+  """Resolve exact IMAP occurrences within the searched Source, without creating Blocks."""
+  if not page.hits:
+    return page
+  locator = page.hits[0].locator
+  mailbox = locator["mailbox"]
+  uid_validity = locator["uid_validity"]
+  anchors = await uow.graph.relations.get_outgoing_blocks(
+    (source_block,),
+    "manages",
+    target_field=((MAILBOX_RESOLVER,), "name", (str(mailbox),)),
+  )
+  mailbox_ids = {row_id(block) for _, block in anchors}
+  if len(mailbox_ids) != 1:
+    return page
+  occurrences = await _occurrences(
+    uow.graph,
+    next(iter(mailbox_ids)),
+    int(uid_validity),
+    tuple((uid, uid) for uid in {int(hit.locator["uid"]) for hit in page.hits}),
+  )
+  unique = {
+    uid: relations[0].to_block_id
+    for uid, relations in occurrences.items()
+    if len(relations) == 1
+  }
+  email_blocks = {
+    row_id(block)
+    for block in await uow.graph.blocks.get_many(tuple(set(unique.values())))
+    if block.resolver == EMAIL_RESOLVER
+  }
+  outgoing = await uow.graph.relations.get_outgoing_many(tuple(email_blocks))
+  components: dict[int, list[tuple[str, str, int]]] = defaultdict(list)
+  for relation in outgoing:
+    value = _json(relation.content)
+    if value and (role := value.get("role")) in ("body", "attachment", "inline"):
+      components[relation.from_block_id].append(
+        (role, str(value.get("part_id", "")), relation.to_block_id)
+      )
+  component_ids = {target for entries in components.values() for _, _, target in entries}
+  component_blocks = {
+    row_id(block): block for block in await uow.graph.blocks.get_many(component_ids)
+  }
+  hits = []
+  for hit in page.hits:
+    block_id = unique.get(int(hit.locator["uid"]))
+    if block_id is not None and block_id in email_blocks:
+      body_ids = sorted(
+        (
+          (part_id, target)
+          for role, part_id, target in components.get(block_id, ())
+          if role == "body"
+          and target in component_blocks
+          and component_blocks[target].resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS
+        ),
+        key=lambda item: _part_sort_key(item[0]),
+      )
+      mime_ids = [
+        target
+        for role, _part_id, target in components.get(block_id, ())
+        if role in {"attachment", "inline"}
+        and target in component_blocks
+        and component_blocks[target].resolver == MIME_PART_RESOLVER
+      ]
+      excerpt = await _collected_excerpt(
+        (component_blocks[target] for _part_id, target in body_ids),
+        (component_blocks[target] for target in mime_ids),
+        hit.excerpt,
+        query,
+      )
+      hit = hit.model_copy(update={"block": block_id, "excerpt": excerpt})
+    hits.append(hit)
+  return page.model_copy(update={"hits": tuple(hits)})
+
+
 class MailGraphReconciler:
   """Own Mail's linear reconciliation ladder and graph grammar."""
 
@@ -206,7 +376,9 @@ class MailGraphReconciler:
     self, mailbox: BlockModel, fact: MessageFact, *, organize: bool = False
   ) -> BlockModel:
     mailbox_id = row_id(mailbox)
-    found = await self._occurrences(mailbox_id, fact.uid_validity, ((fact.uid, fact.uid),))
+    found = await _occurrences(
+      self.uow.graph, mailbox_id, fact.uid_validity, ((fact.uid, fact.uid),)
+    )
     matches = found.get(fact.uid)
     if matches:
       targets = {edge.to_block_id for edge in matches}
@@ -365,7 +537,7 @@ class MailGraphReconciler:
   ) -> tuple[int, int]:
     """Ambiguous UIDs never authorize a write. Bound work by local occurrences."""
     ranges = (*removed, *((uid, uid) for uid in flags))
-    matches = await self._occurrences(mailbox_id, uid_validity, ranges)
+    matches = await _occurrences(self.uow.graph, mailbox_id, uid_validity, ranges)
     unique = {uid: rows[0] for uid, rows in matches.items() if len(rows) == 1}
     targets = {unique[uid].to_block_id for uid in flags.keys() & unique.keys()}
     emails = await self.uow.graph.blocks.metadata(targets)
@@ -478,21 +650,6 @@ class MailGraphReconciler:
     if block.content != content:
       block.content = content
       await self.uow.graph.blocks.save(block)
-
-  async def _occurrences(
-    self, mailbox_id: int, uid_validity: int, selection: tuple[tuple[int, int], ...]
-  ) -> dict[int, list[RelationModel]]:
-    repo = self.uow.graph.relations
-    matches: dict[int, list[RelationModel]] = defaultdict(list)
-    for row in await repo.outgoing_integer_candidates(mailbox_id, "uid", selection):
-      value = _membership(row)
-      if not value or value.get("uid_validity") != uid_validity:
-        continue
-      uid = value.get("uid")
-      # Count legacy numeric equivalents as well: a second match forbids deletion.
-      if isinstance(uid, int) or isinstance(uid, float) and uid.is_integer():
-        matches[int(uid)].append(row)
-    return matches
 
   async def _reconcile_components(
     self,

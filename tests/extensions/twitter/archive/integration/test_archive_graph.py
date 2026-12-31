@@ -407,6 +407,36 @@ async def test_media_metadata_roundtrips_without_content_blocks(full_archive):
     assert db.exec(sqlmodel.select(RelationModel)).first() is None
 
 
+async def test_available_is_canonical_for_stored_and_reimported_media(full_archive):
+  from extensions.twitter.reconcile import normalize_media_availability
+
+  item = {**full_archive["media"][0], "unavailable": "Available"}
+  batch = TwitterBatch.model_validate({"media": [item]})
+  result = await write_twitter(batch)
+  block = result.block_ids["media"][item["id"]]
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and "unavailable" not in json.loads(row.content)
+    row.content = json.dumps(item)
+    db.commit()
+
+  async def repair():
+    async with graph_uow() as uow:
+      return await normalize_media_availability(uow)
+
+  assert await repair() == 1
+  assert await repair() == 0
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and json.loads(row.content) == {
+      k: v for k, v in item.items() if k != "unavailable"
+    }
+  assert (await write_twitter(batch)).block_ids == result.block_ids
+  with TestSession() as db:
+    row = db.get(BlockModel, block)
+    assert row and "unavailable" not in json.loads(row.content)
+
+
 async def test_representative_batch_keeps_database_round_trips_bounded(full_archive):
   base = int(full_archive["posts"][0]["id"])
   raw: dict[str, list[dict[str, typing.Any]]] = {"users": [], "posts": [], "media": []}

@@ -16,6 +16,14 @@ pdm run test:database --isolated tests/test_readiness.py
 
 数据量较大或 Docker 主机不支持 tmpfs 时，准备独占的临时测试库。将 `INKCRE_TEST_DATABASE_URL` 设为运行角色连接，将 `MIGRATION_DATABASE_URL` 设为同一库的迁移角色连接（须能建库），执行 `pdm run test:database`。此模式自行初始化、回收。两种模式都会显示连接目标。运行前会核对两个角色实际连接同一库。使用当前表结构的用例还会先比对迁移版本。版本不符时会列出实际版本和源码所需版本，命令不会替你迁移手选的数据库。需要复现旧版本升级的用例在同一集群另建临时库。**别把联调库或日常库交给测试。**
 
+### 自备测试库升级
+
+优先用 `pdm run test:database --isolated`。需要复用自己创建的临时实例时，确认 **整个 PostgreSQL 实例都由这套测试独占**。初始化会改实例级角色和口令，并更新数据库权限、内置目录及开发数据。共享实例请另外建隔离环境。
+
+1. 核对 `MIGRATION_DATABASE_URL` 明确指向测试库，`INKCRE_TEST_DATABASE_URL` 指向同一库的运行角色。不要依赖 `DATABASE_URL` 回退。使用该实例的 `CORE_DATABASE_PASSWORD` 和 `POSTGREST_DATABASE_PASSWORD`。
+2. 在同一环境运行 `pdm run db:init --profile development`，完成迁移并给新增表授权。单独执行 Alembic 升级会漏掉授权。
+3. 再运行 `pdm run test:database`。如果源码版本比库旧，换用匹配的工作树或新建独占实例，不要为测试降级已有库。
+
 ### 单跑通过，整套失败
 
 用 `--with-offline` 明确加入离线用例，再用固定种子混排，检查上一个用例是否留下日志配置、全局注册或已提交的数据。默认顺序不变。

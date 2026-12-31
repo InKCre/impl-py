@@ -368,7 +368,10 @@ class TwitterUser(UserFieldsV1):
 
 
 class TwitterMedia(MediaFieldsV1):
-  pass
+  @pydantic.field_validator("unavailable")
+  @classmethod
+  def normalize_availability(cls, value: str | None) -> str | None:
+    return None if value == "Available" else value
 
 
 class TwitterPost(PostFieldsV1):

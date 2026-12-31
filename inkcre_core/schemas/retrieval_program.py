@@ -6,8 +6,7 @@ from pydantic import BaseModel, Field, JsonValue
 
 from inkcre_core.schemas.retrieval import FeatureError, RetrievalItem
 
-RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v2"
-PAGED_RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v3"
+RETRIEVAL_PROGRAM_CAPABILITY = "core.retrieval_program.v4"
 
 
 MAX_SCRIPT_BYTES = 32 * 1024

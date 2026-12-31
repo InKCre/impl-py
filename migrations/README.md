@@ -21,6 +21,12 @@ pdm run test:database --isolated tests/migrations
 
 发布只应用已登记迁移。迁移不得依赖应用进程、外部模型或第三方凭据。集群角色与部署口令由环境管理。破坏性操作在[可独占弃置的环境](../docs/40-deployment/development-environment.md#独占-postgresql-回归)复验。[运行与恢复](../docs/40-deployment/database-contract.md)
 
+### 缺少端点的历史关系
+
+`inkcre.relations` 允许一端为空。`feature_bindings` 只投影两端完整的关系。升级旧库请使用本版本的在线迁移入口（包括 `pdm run db:migrate` 和 `db:init`）。`migrations/env.py` 在迁移连接上只对 `f22c147a6702` 的原始回填语句补上端点条件，避免到达新修订前就失败。使用旧版本或单独重放历史 SQL 会漏掉这个条件。
+
+`a2972297d020` 更新投影触发器。端点失效会撤下投影，补齐后再建立。原始关系保留，源扩展仍能报告缺失的内容。回退到 `d9234cb0e825` 后，对缺端点关系写入可索引内容仍会失败。
+
 ## 选择数据库连接
 
 Core 和 Alembic 都默认读取当前目录的 `.env`。指定 `INKCRE_ENV_FILE` 可切换文件，设为空字符串可禁用文件。进程变量优先于文件中的**同名变量**。Core 使用 `DATABASE_URL`。迁移、初始化和数据库维护命令优先使用 `MIGRATION_DATABASE_URL`，未提供时才使用 `DATABASE_URL`。

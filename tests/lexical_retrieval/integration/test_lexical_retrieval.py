@@ -445,12 +445,14 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
   try:
     async with router_client(ROUTER) as client:
       response = await client.post(
-        "/lexical-retrieval/targets", json={"query": "groupedneedle"}
+        "/retrieval/features", json={"query": "groupedneedle", "features": ["lexical"]}
       )
       assert response.status_code == 200, response.text
-      (group,) = response.json()["groups"]
-      assert group["matches_total"] == 24
-      assert [row["block"]["id"] for row in group["matches"]] == parts[:8]
+      (group,) = response.json()["items"]
+      assert {reason["matches_total"] for reason in group["reasons"]} == {24}
+      assert [r["evidence"]["entity"] for r in group["reasons"]] == [
+        f"block:{part}" for part in parts[:8]
+      ]
 
     response = tool.handler(request)
     assert inspect.isawaitable(response)
@@ -465,7 +467,9 @@ async def test_lexical_target_evidence_is_bounded_in_sql(
     assert {reason["summary"] for reason in item["reasons"]} == {"共 24 条，显示 8 条"}
 
     result = await run_retrieval_program(
-      RetrievalProgramRequest(script='lexical("groupedneedle", matches_limit=3)')
+      RetrievalProgramRequest(
+        script='features(["lexical"], query="groupedneedle", matches_limit=3)'
+      )
     )
     program_sessions.add(result.session)
     assert result.items is not None
@@ -494,40 +498,27 @@ async def test_ranked_pages_and_evidence_do_not_lose_equal_scoring_blocks():
 
   async def check(path, options, expected):
     async with router_client(ROUTER) as client:
-      params = {"query": "manymatches", "limit": 51, **options}
+      params = {"query": "manymatches", "features": ["lexical"], "limit": 51, **options}
       ids = []
       while True:
         response = await client.post(path, json=params)
         assert response.status_code == 200, response.text
         page = response.json()
-        ids.extend(row["block"]["id"] for row in page.get("groups", page.get("matches")))
+        ids.extend(int(row["entity"].split(":")[1]) for row in page["items"])
         assert len(ids) <= len(expected)
-        if not page["next_cursor"]:
+        if not page.get("next_cursor"):
           break
         params.update(cursor=page["next_cursor"], limit=23)
       assert ids == expected
       changed = await client.post(path, json={**params, "query": "other"})
       assert changed.status_code == 422
 
-  from inkcre_core.business.info_base.main import InfoBaseManager
-  from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
-
-  first = (await InfoBaseManager.retrieve("manymatches", "lexical", 100))["lexical"].result
-  assert isinstance(first, LexicalRetrievalResult) and first.next_cursor
-  tail = (
-    await InfoBaseManager.retrieve(
-      "manymatches", "lexical", 100, cursors={"lexical": first.next_cursor}
-    )
-  )["lexical"].result
-  assert isinstance(tail, LexicalRetrievalResult) and not tail.next_cursor
-  assert [m.block.id for m in (*first.matches, *tail.matches)] == parts
-  await check("/lexical-retrieval", {}, parts)
-  targets = "/lexical-retrieval/targets"
+  targets = "/retrieval/features"
   await check(targets, {}, [owner, *parts[70:]])
   await check(targets, {"evidence_for": owner}, parts[:70])
 
 
-async def test_compact_targets_only_replace_evidence_blocks_with_references():
+async def test_feature_evidence_has_references_without_copying_block_content():
 
   from app.routes.retrieval import ROUTER
 
@@ -540,18 +531,21 @@ async def test_compact_targets_only_replace_evidence_blocks_with_references():
 
   async with router_client(ROUTER) as client:
     for filters in (None, {"resolver": {"eq": "core.html.v1"}}):
-      body = {"query": "needle", "limit": 1, "filters": filters}
-      full = await client.post("/lexical-retrieval/targets", json=body)
-      small = await client.post("/lexical-retrieval/targets?compact=true", json=body)
-      assert full.status_code == small.status_code == 200
-      expected = full.json()
-      (group,) = expected["groups"]
-      assert group["block"]["id"] == (original if filters else target)
-      assert [m["block"]["id"] for m in group["matches"]] == (
-        [original] if filters else [target, original]
-      )
-      for hit in group["matches"]:
-        assert "content" in hit["block"]
-        hit["block"] = {k: hit["block"][k] for k in ("id", "resolver")}
-      assert small.json() == expected
-      assert len(small.content) < len(full.content)
+      body: dict[str, object] = {"query": "needle", "features": ["lexical"], "limit": 1}
+      if filters:
+        body["filters"] = filters
+      response = await client.post("/retrieval/features", json=body)
+      assert response.status_code == 200, response.text
+      (item,) = response.json()["items"]
+      assert item["entity"] == f"block:{original if filters else target}"
+      expected = [original] if filters else [target, original]
+      assert [r["evidence"]["entity"] for r in item["reasons"]] == [
+        f"block:{i}" for i in expected
+      ]
+      assert " detail" * 100 not in response.text
+    body = {"query": "needle", "features": ["lexical"], "target": "block"}
+    individual = await client.post("/retrieval/features", json=body)
+    assert {item["entity"] for item in individual.json()["items"]} == {
+      f"block:{target}",
+      f"block:{original}",
+    }

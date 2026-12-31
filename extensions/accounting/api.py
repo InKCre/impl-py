@@ -17,8 +17,12 @@ from .domain import (
   Book,
   BookSettings,
   CashClassification,
+  FinancialExpenseClassification,
   Commodity,
+  DraftBatch,
   Definition,
+  DraftPatch,
+  DraftReview,
   Evidence,
   Input,
   LedgerQuery,
@@ -40,11 +44,14 @@ from .domain import (
 from .export import export_report
 from .graph import Data, Graph, content, fingerprint, resolver
 from .records import (
+  BillCoverage,
   BillGenerateResult,
   BillImportReceipt,
+  BillInspection,
   BillMethodMappings,
   BillPostResult,
   BillPreviewResult,
+  DraftValidation,
   PeriodStatus,
   VoucherRecord,
 )
@@ -254,6 +261,18 @@ async def import_bill_file(book: ID, body: bills.ImportBillBody, key: Key = None
   return await change_bill("import", key, request, bills.import_bill)
 
 
+@api.post("/books/{book}/bills/inspect", response_model=BillInspection)
+async def inspect_bill_file(book: ID, body: bills.ImportBillBody):
+  request = bills.ImportBill(book=book, **dict(body))
+  return await read(lambda graph: bills.inspect_bill(graph, request), book=book)
+
+
+@api.post("/books/{book}/bills/coverage", response_model=BillCoverage)
+async def bill_coverage(book: ID, body: bills.CoverageBody):
+  request = bills.Coverage(book=book, **dict(body))
+  return await read(lambda graph: bills.bill_coverage(graph, request), book=book)
+
+
 @api.patch("/books/{book}/bills/payment-methods", response_model=BillMethodMappings)
 async def save_bill_methods(book: ID, body: bills.PaymentMethodsBody, key: Key = None):
   request = bills.PaymentMethods(book=book, **dict(body))
@@ -276,7 +295,11 @@ async def generate_bills(book: ID, body: bills.GenerateBody, key: Key = None):
   return await change_bill("generate", key, request, bills.generate)
 
 
-@api.post("/books/{book}/bills/post", response_model=BillPostResult)
+@api.post(
+  "/books/{book}/bills/post",
+  response_model=BillPostResult,
+  response_model_exclude_unset=True,
+)
 async def post_bill_drafts(book: ID, body: bills.PostBillsBody, key: Key = None):
   request = bills.PostBills(book=book, **dict(body))
   return await change_bill("post", key, request, bills.post_bills)
@@ -312,6 +335,30 @@ async def edit_transaction(book: ID, tx: ID, body: Voucher, key: Key = None):
   return await change(book, f"transactions/{tx}/edit", key, body, journal.draft, tx)
 
 
+@api.patch("/books/{book}/transactions/{tx}", response_model=VoucherRecord)
+async def patch_transaction(book: ID, tx: ID, body: DraftPatch, key: Key = None):
+  return await change(
+    book,
+    f"transactions/{tx}/patch",
+    key,
+    body,
+    journal.patch_draft,
+    tx,
+  )
+
+
+@api.post("/books/{book}/transactions/{tx}/review", response_model=VoucherRecord)
+async def review_transaction(book: ID, tx: ID, body: DraftReview, key: Key = None):
+  return await change(
+    book,
+    f"transactions/{tx}/review",
+    key,
+    body,
+    journal.review_draft,
+    tx,
+  )
+
+
 @api.delete("/books/{book}/transactions/{tx}")
 async def delete_transaction(book: ID, tx: ID, key: Key = None):
   return await mutate_book(
@@ -322,9 +369,19 @@ async def delete_transaction(book: ID, tx: ID, key: Key = None):
   )
 
 
-@api.get("/books/{book}/transactions/{tx}/validation")
+@api.post("/books/{book}/transactions/validate", response_model=list[DraftValidation])
+async def validate_transactions(book: ID, body: DraftBatch):
+  return await read(
+    lambda graph: journal.validate_drafts(graph, book, body.transactions), book=book
+  )
+
+
+@api.get("/books/{book}/transactions/{tx}/validation", response_model=DraftValidation)
 async def validation(book: ID, tx: ID):
-  return await read(lambda graph: journal.validate_draft(graph, book, tx), book=book)
+  async def validate(graph):
+    return (await journal.validate_drafts(graph, book, [tx]))[0]
+
+  return await read(validate, book=book)
 
 
 @api.post("/books/{book}/transactions/{tx}/post", response_model=VoucherRecord)
@@ -366,6 +423,21 @@ async def classify_cash(
     key,
     body,
     journal.classify_cash,
+    tx,
+    posting,
+  )
+
+
+@api.post("/books/{book}/transactions/{tx}/postings/{posting}/financial-expense")
+async def classify_financial_expense(
+  book: ID, tx: ID, posting: ID, body: FinancialExpenseClassification, key: Key = None
+):
+  return await change(
+    book,
+    f"transactions/{tx}/postings/{posting}/financial-expense",
+    key,
+    body,
+    journal.classify_financial_expense,
     tx,
     posting,
   )
@@ -448,36 +520,55 @@ async def transfer(book: ID, period: str, body: Transfer, key: Key = None):
 @api.get("/books/{book}/ledgers/{kind}")
 async def ledgers(  # noqa: PLR0913
   book: ID,
-  kind: Literal["trial-balance", "general", "detail", "journal", "open-items"],
+  kind: Literal[
+    "trial-balance", "general", "detail", "journal", "open-items", "party-balances"
+  ],
   start: date | None = None,
   end: date | None = None,
   account: ID | None = None,
   offset: PageOffset = 0,
   limit: PageLimit = 100,
   quantity: bool = False,
+  include_drafts: bool = False,
+  party: ID | None = None,
 ):
   request = LedgerQuery(
     book=book, start=start, end=end, account=account, offset=offset, limit=limit
   )
 
   async def query(graph):
-    if kind in ("detail", "journal"):
-      return await ledger.detail(graph, request, cash_only=kind == "journal")
     first, last = request.window()
+    if include_drafts and kind not in {"trial-balance", "party-balances"}:
+      fail(
+        "include_drafts",
+        "draft previews are available for trial-balance and party-balances",
+      )
+    if kind == "party-balances":
+      if first is not None:
+        fail("start", "party balances are as of the end date")
+      return await ledger.party_balances(
+        graph, book, last, account=account, party=party, include_drafts=include_drafts
+      )
     if kind == "open-items":
       result = await ledger.receivables(graph, book, last)
       result["settlements"] = await settlements.active_settlements(graph, book)
       return result
     if kind == "trial-balance":
-      return await ledger.trial_balance(graph, book, first, last, quantity=quantity)
-    return await ledger.general(graph, book, first, last, account)
+      return await ledger.trial_balance(
+        graph, book, first, last, quantity=quantity, include_drafts=include_drafts
+      )
+    if kind == "general":
+      return await ledger.general(graph, book, first, last, account)
+    return await ledger.detail(graph, request, cash_only=kind == "journal")
 
   return await read(query, book=book)
 
 
 @api.get("/books/{book}/report-definitions")
-async def definitions(book: ID):
-  return await read(lambda graph: catalog.definitions(graph, book), book=book)
+async def definitions(book: ID, detail: bool = False):
+  return await read(
+    lambda graph: catalog.definitions(graph, book, detail=detail), book=book
+  )
 
 
 @api.post("/books/{book}/report-definitions")
@@ -502,22 +593,43 @@ def rendered(result: Data | JSONResponse, format_: Format):
   return Response(
     file.body,
     media_type=file.media_type,
-    headers={"Content-Disposition": f"attachment; filename={file.name}"},
+    headers={
+      "Content-Disposition": f"attachment; filename={file.name}",
+      "X-Accounting-Reconciliation-Ok": str(
+        all(item["ok"] for item in result["checks"])
+      ).lower(),
+      "X-Accounting-Basis": (result.get("scope") or {}).get("basis", "unknown"),
+    },
   )
 
 
 @api.get("/books/{book}/reports/{definition}")
-async def report(
-  book: ID, definition: ID, period: str, format: Format = "json", trace: bool = False
+async def report(  # noqa: PLR0913
+  book: ID,
+  definition: ID,
+  period: str,
+  format: Format = "json",
+  trace: bool = False,
+  include_drafts: bool = False,
 ):
   result = await read(
-    lambda graph: reports.preview(graph, book, definition, period, trace=trace)
+    lambda graph: reports.preview(
+      graph, book, definition, period, trace=trace, include_drafts=include_drafts
+    )
   )
   return rendered(result, format)
 
 
 @api.post("/books/{book}/reports/{definition}/issue")
-async def issue(book: ID, definition: ID, period: str, key: Key = None):
+async def issue(
+  book: ID, definition: ID, period: str, key: Key = None, include_drafts: bool = False
+):
+  if include_drafts:
+    return failure(
+      Problem(
+        422, {"field": "include_drafts", "message": "draft previews cannot be issued"}
+      )
+    )
   return await mutate_book(
     lambda graph: reports.issue_report(graph, book, definition, period),
     book,

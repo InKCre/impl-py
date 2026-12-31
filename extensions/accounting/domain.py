@@ -51,6 +51,9 @@ Amount = Annotated[
 ]
 Category = Literal["asset", "liability", "equity", "income", "expense", "cost"]
 Side = Literal["debit", "credit"]
+DraftState = Literal["draft", "held", "excluded"]
+VoucherState = Literal["draft", "held", "excluded", "posted", "void"]
+INACTIVE_DRAFT_STATES = frozenset({"held", "excluded"})
 Metric = Literal["opening", "closing", "debit", "credit", "party_debit", "party_credit"]
 ReportKind = Literal["balance-sheet", "income-statement", "cash-flow", "trial-balance"]
 # An income statement reports the period's activity, so balances have no meaning there.
@@ -88,15 +91,8 @@ class Page(Input):
   limit: PageLimit = 100
 
 
-VoucherState = Literal["posted", "draft", "void"]
-
-
 class VoucherQuery(DateWindow, Page):
   state: VoucherState | None = None
-
-
-class BalanceQuery(DateWindow):
-  quantity: bool = False
 
 
 class LedgerQuery(DateWindow, Page):
@@ -148,12 +144,20 @@ class Account(Input):
     return self
 
 
+class DraftBatch(Input):
+  transactions: Annotated[list[ID], Field(min_length=1, max_length=1000)]
+
+
 class AccountPatch(Input):
+  open_items: bool | None = None
   name: Name | None = None
   category: Category | None = None
   inactive: bool | None = None
   cash: bool | None = None
   cash_flow: Code | None = None
+
+
+FinancialExpenseKind = Literal["interest", "other"]
 
 
 class Line(Input):
@@ -165,6 +169,7 @@ class Line(Input):
   memo: Notes = ""
   dimensions: Annotated[dict[Code, ID], Field(max_length=32)] = Field(default_factory=dict)
   cash_flow: Code | None = None
+  financial_expense: FinancialExpenseKind | None = None
 
 
 class Adjustment(Input):
@@ -198,6 +203,17 @@ class Action(Input):
   actor: Name | None = None
 
 
+class DraftReview(Input):
+  state: DraftState
+  reason: Name
+  actor: Name
+
+
+class DraftPatch(Input):
+  memo: Notes | None = None
+  append_evidence: Annotated[list[ID], Field(max_length=100)] = Field(default_factory=list)
+
+
 class Post(Input):
   actor: Name | None = None
 
@@ -227,6 +243,10 @@ class CashClassification(Action):
   cash_flow: Code | None
 
 
+class FinancialExpenseClassification(Action):
+  financial_expense: FinancialExpenseKind | None
+
+
 class Settlement(Input):
   source_id: ID
   target_id: ID
@@ -253,12 +273,21 @@ class MappingRule(Input):
 
 
 class ReportLine(Input):
-  key: Code
+  key: Code = Field(
+    description="Stable row identifier; standard template rows use official line numbers."
+  )
   label: Name
   rules: list[MappingRule] = Field(default_factory=list, max_length=100)
-  terms: dict[Code, Literal[-1, 1]] = Field(default_factory=dict, max_length=100)
+  terms: dict[Code, Literal[-1, 1]] = Field(
+    default_factory=dict,
+    max_length=100,
+    description="Signed contributions of preceding rows.",
+  )
   cash_flows: list[Code] = Field(default_factory=list, max_length=100)
-  supplemental: bool = False
+  supplemental: bool = Field(
+    default=False,
+    description="Excluded from account mapping coverage, may be an official line.",
+  )
   cash_sign: Literal[-1, 1] = 1
   builtin: Literal["earnings", "unclassified", "opening_cash", "closing_cash"] | None = None
 

@@ -6,6 +6,9 @@ from .contracts import AIExecutionRequirement
 
 
 EMBEDDING = AIExecutionRequirement("embedding", frozenset({"text"}), frozenset({"vector"}))
+MEDIA_EMBEDDING = AIExecutionRequirement(
+  "embedding", frozenset({"text", "image"}), frozenset({"vector"})
+)
 TRANSCRIPTION = AIExecutionRequirement(
   "transcription", frozenset({"audio"}), frozenset({"text"})
 )

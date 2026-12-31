@@ -20,7 +20,7 @@ from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from . import Extension
 from .adapter import access_binding, create_mail_adapter
 from .live_search import MAIL_SEARCH_TIMEOUT, MailSearchInput, search_mailbox
-from .reconcile import MailGraphReconciler
+from .reconcile import MailGraphReconciler, associate_collected_hits
 from .schema import (
   FlagChangeFact,
   MailAccessBinding,
@@ -103,7 +103,7 @@ class Source(
       async with asyncio.timeout(MAIL_SEARCH_TIMEOUT) as timeout:
         setup, _ = _access(source)
         exclusions = setup.excluded_mailboxes or await _mail_extension_default_exclusions()
-        return await search_mailbox(
+        page = await search_mailbox(
           Extension.search_sessions,
           self._id,
           setup.parameters,
@@ -118,6 +118,12 @@ class Source(
       raise SourceSearchError(
         "timeout", "Mail search timed out. Retry or check Source and IMAP latency."
       ) from None
+    if source.block is not None and page.hits:
+      async with source_uow() as uow:
+        page = await associate_collected_hits(
+          uow, source.block, page, query=arguments.query
+        )
+    return page
 
   async def collect(self, job: JobModel, config: MailCollectConfig) -> None:
     await self._sync(job, None)

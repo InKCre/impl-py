@@ -146,9 +146,9 @@ async def test_accounting_mcp_closing(accounting):
     return response.content
 
   data = (await download("csv")).decode("utf-8-sig")
-  assert list(csv.reader(StringIO(data)))[1][-2:] == ["7", "10"]
+  assert list(csv.reader(StringIO(data)))[1][6:8] == ["7", "10"]
   workbook = load_workbook(BytesIO(await download("xlsx")), read_only=True)
   try:
-    assert list(workbook["报表"].values)[1][-2:] == (7, 10)
+    assert list(workbook["报表"].values)[1][6:8] == (7, 10)
   finally:
     workbook.close()

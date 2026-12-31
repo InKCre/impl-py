@@ -4,6 +4,35 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.0 - 2026-12-31
+
+### Added
+
+- MCP 扩展帮助支持按函数查看参数和返回类型。类型较多时默认先列出全部可用函数，可按需展开完整定义。 (#extension-help)
+- 文件支持按页读取 Unicode 文本、查看编码和行数。识别 ZIP 时会核对目录，避免将普通压缩包认作 Office 文档。 (#file-text)
+
+
+## 0.39.2 - 2026-12-30
+
+### Fixed
+
+- 合并 MCP 文本索引状态查询，避免单次请求同时借用大量数据库连接。可用 DATABASE_POOL_LIMIT 为每个 Core 进程限制池内连接数。 (#lexical-connections)
+
+
+## 0.39.1 - 2026-12-29
+
+### Fixed
+
+- 修复 PostgreSQL 18 在升级已有关系及写入普通关系名时可能提前执行 JSON 转换的问题。已安装 0.39.0 的实例也需要运行本次迁移。 (#pg18-bindings)
+
+
+## 0.39.0 - 2026-12-29
+
+### Added
+
+- 词法、向量和媒体特征统一由 `POST /retrieval/features`、MCP `query` 和检索程序 `features(...)` 查询。图检索沿关系追溯出处，混合检索由程序组合两者。移除旧词法和语义端点及其 Peer 能力，检索程序仅公告 v4。升级时需执行数据库迁移、同步更新客户端与脚本、重新开始会话。启用媒体索引后由 Core 自动维护，百炼调用按提供商的人民币预算计费。 (#media-retrieval)
+
+
 ## 0.38.0 - 2026-12-29
 
 ### Added

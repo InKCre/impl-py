@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import asyncio
 import typing
-from dataclasses import dataclass
 
 from inkcre_core.business.info_base.services import BlockService, get_entity_records
 from inkcre_core.schemas.info_base.block import BlockModel
@@ -12,86 +10,11 @@ from inkcre_core.schemas.info_base.main import (
   GraphRelationForm,
   StarsGraphForm,
 )
-from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.info_base.relation import RelationModel
-from inkcre_core.schemas.lexical_retrieval import LexicalRetrievalResult
-from inkcre_core.schemas.pagination import DEFAULT_SEARCH_LIMIT
-from inkcre_core.schemas.semantic_retrieval import (
-  SemanticRetrievalResult,
-  VectorRetrievalOptions,
-)
-
-RetrievalMode = typing.Literal["lexical", "semantic"]
-type RetrievalResult = LexicalRetrievalResult | SemanticRetrievalResult
-
-
-@dataclass(frozen=True)
-class RetrievalBranch:
-  result: RetrievalResult | None = None
-  error: BaseException | None = None
 
 
 class InfoBaseManager:
   """Own graph commands and use cases that span info-base read capabilities."""
-
-  @classmethod
-  async def retrieve(
-    cls,
-    query: str,
-    mode: typing.Literal["lexical", "semantic", "hybrid"] = "hybrid",
-    limit: int = DEFAULT_SEARCH_LIMIT,
-    *,
-    cursors: typing.Mapping[RetrievalMode, str] | None = None,
-  ) -> dict[str, RetrievalBranch]:
-    """Run selected retrieval owners independently without merging their ranking."""
-    from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
-
-    available: tuple[RetrievalMode, ...] = ("lexical", "semantic")
-    modes = tuple(key for key in available if mode in ("hybrid", key))
-    positions = cursors or {}
-    if positions.keys() - set(modes):
-      raise ValueError("Cursor keys must match the selected retrieval modes")
-    results = await cls.retrieve_modes(
-      query,
-      modes,
-      limit,
-      lexical=lambda: LexicalRetrievalManager.retrieve_local(
-        query, limit, cursor=positions.get("lexical")
-      ),
-      semantic_cursor=positions.get("semantic"),
-    )
-    return {
-      name: RetrievalBranch(error=value)
-      if isinstance(value, BaseException)
-      else RetrievalBranch(result=value)
-      for name, value in results.items()
-    }
-
-  @staticmethod
-  async def retrieve_modes[L](  # noqa: PLR0913
-    query: str,
-    modes: typing.Iterable[RetrievalMode],
-    limit: int,
-    *,
-    lexical: typing.Callable[[], typing.Awaitable[L]],
-    filters: BlockQueryFilters | None = None,
-    semantic_cursor: str | None = None,
-  ) -> dict[RetrievalMode, L | SemanticRetrievalResult | BaseException]:
-    """Run each local ranking once, preserving request order and partial failures."""
-    from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-
-    async def run(mode: RetrievalMode) -> L | SemanticRetrievalResult:
-      if mode == "lexical":
-        return await lexical()
-      return await SemanticRetrievalManager.retrieve(
-        query,
-        options=VectorRetrievalOptions(limit=limit, filters=filters),
-        cursor=semantic_cursor,
-      )
-
-    ordered = tuple(dict.fromkeys(modes))
-    results = await asyncio.gather(*(run(mode) for mode in ordered), return_exceptions=True)
-    return dict(zip(ordered, results, strict=True))
 
   @classmethod
   async def get_entities(

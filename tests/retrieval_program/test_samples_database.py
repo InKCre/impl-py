@@ -269,7 +269,9 @@ async def test_scripts_and_restore_via_http(
   probe = await post_program(
     {
       "script": (
-        'q = semantic("迁移", limit=3)\nsaved = fetch(q)\nfetch(q)\nsemantic("迁移").top(3)'
+        'q = features(["semantic"], query="迁移", limit=3)\n'
+        "saved = fetch(q)\nfetch(q)\n"
+        'features(["semantic"], query="迁移").top(3)'
       )
     },
   )
@@ -285,7 +287,7 @@ async def test_scripts_and_restore_via_http(
   projection = await post_program(
     {
       "script": (
-        'candidates = fetch(lexical("迁移"))\n'
+        'candidates = fetch(features(["lexical"], query="迁移"))\n'
         'idx = project(candidates, lambda hit: hit.title, "semantic")\n1'
       )
     },
@@ -308,10 +310,11 @@ async def test_scripts_and_restore_via_http(
   paged = await post_program(
     {
       "script": (
-        'all_hits = fetch(hybrid("回滚"))\n'
+        'all_hits = fetch(features(["lexical", "semantic"], query="回滚"))\n'
         "assert len(all_hits) == 2\n"
-        'assert fetch(hybrid("回滚", limit=1, offset=1)) == all_hits[1:]\n'
-        'assert not fetch(semantic("回滚", offset=1))\n'
+        'assert fetch(features(["lexical", "semantic"], query="回滚", '
+        "limit=1, offset=1)) == all_hits[1:]\n"
+        'assert not fetch(features(["semantic"], query="回滚", offset=1))\n'
         "all_hits"
       )
     },
@@ -369,7 +372,7 @@ async def test_projection_lifetime_across_turns(graph_fixture, monkeypatch, post
 
   create = 'idx = project(candidates, lambda hit: "迁移" * 8, "lexical")\n'
   await turn(
-    'candidates = fetch(lexical("迁移", limit=1))\n'
+    'candidates = fetch(features(["lexical"], query="迁移", limit=1))\n'
     + create
     + 'def retain(index):\n  return lambda: index.search("迁移")\n'
     + 'saved_search = retain(idx)\nquery = idx.search("迁移")\n1'
@@ -554,19 +557,20 @@ async def program_independent_journey(graph_fixture, models, monkeypatch):
     base_url="http://test",
     headers=headers,
   ) as http:
-    lexical_result = await http.post(
-      "/lexical-retrieval/targets", json={"query": "迁移 回滚"}
-    )
-    assert lexical_result.status_code == 200, lexical_result.text
-    lexical_hit = lexical_result.json()["groups"][0]
-    assert lexical_hit["block"]["id"] == source
-    assert lexical_hit["matches_total"] == 1
-    assert lexical_hit["matches"][0]["evidence"] == "label_substring"
-    semantic_result = await http.post("/retrieval/semantic", json={"query": "迁移 回滚"})
-    assert semantic_result.status_code == 200, semantic_result.text
-    semantic_hit = semantic_result.json()["matches"][0]
-    assert semantic_hit["type"] == "block" and semantic_hit["entity"]["id"] == source
-    assert semantic_hit["score"] == pytest.approx(1.0)
+    for name in ("lexical", "semantic"):
+      response = await http.post(
+        "/retrieval/features", json={"query": "迁移 回滚", "features": [name]}
+      )
+      assert response.status_code == 200, response.text
+      hit = response.json()["items"][0]
+      assert hit["entity"] == f"block:{source}"
+      reason = hit["reasons"][0]
+      assert reason["feature"] == name
+      if name == "lexical":
+        assert reason["matches_total"] == 1
+        assert reason["evidence"]["kind"] == "label_substring"
+      else:
+        assert reason["score"] == pytest.approx(1.0)
 
   sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
   async with Client(sink._create_server(), mode="legacy") as client:
@@ -622,7 +626,7 @@ async def test_program_pages_across_seed_evidence_and_scan_boundaries(
 
   source = f'scan(Block.resolver == "{resolver}", limit=1)'
   partial = await check(
-    'seeds = fetch(hybrid("pageable", limit=51))\n'
+    'seeds = fetch(features(["lexical", "semantic"], query="pageable", limit=51))\n'
     'hits(seeds).expand(Relation.content == "unique")'
   )
   assert [item.entity for item in partial.items or ()] == [f"block:{ids[-1]}"]
@@ -666,11 +670,11 @@ async def test_program_pages_across_seed_evidence_and_scan_boundaries(
     ],
     "next_cursor": None,
   }
-  lexical = await check('lexical("pageable", limit=100, offset=500)')
+  lexical = await check('features(["lexical"], query="pageable", limit=100, offset=500)')
   assert [item.entity for item in lexical.items or ()] == [
     f"block:{key}" for key in ids[-2:]
   ]
-  evidence = await check(f'lexical("pageable", evidence_for={ids[-1]})')
+  evidence = await check(f'features(["lexical"], query="pageable", evidence_for={ids[-1]})')
   assert [item.entity for item in evidence.items or ()] == [f"block:{ids[-1]}"]
   projection = await check(
     f"docs = fetch({seeds})\n"

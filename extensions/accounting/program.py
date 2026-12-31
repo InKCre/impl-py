@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import date
 import json
 from types import UnionType
 from typing import Literal, TypeAliasType
@@ -19,11 +20,14 @@ from . import bills, catalog, journal, ledger, reports, settlements
 from .domain import (
   ID,
   Action,
-  BalanceQuery,
+  FinancialExpenseClassification,
   Book,
   BookKey,
   Commodity,
   DateWindow as DateWindow,
+  DraftPatch,
+  DraftReview,
+  DraftBatch,
   Input,
   LedgerQuery,
   Name,
@@ -39,15 +43,20 @@ from .domain import (
 )
 from .export import export_report
 from .graph import Data, Graph, resolver
+from .migration import OpeningTrial, PriorYearComparison
 from .records import (
   AccountRecord,
+  BillCoverage,
+  BillInspection,
   BookRecord,
   DeletedDraft,
+  DraftValidation,
   DetailPage,
   Download,
   IssuedReport,
   IssueReceipt,
   NamedRecord,
+  PartyBalances,
   PendingPage,
   PeriodStatus,
   Report,
@@ -57,6 +66,23 @@ from .records import (
   VoucherRecord,
   Vouchers,
 )
+
+
+class BalanceQuery(DateWindow):
+  quantity: bool = False
+  include_drafts: bool = False
+  opening_trial: OpeningTrial | None = None
+
+
+class ValidateDrafts(BookKey, DraftBatch):
+  pass
+
+
+class PartyBalanceQuery(BookKey):
+  end: date | None = None
+  account: ID | None = None
+  party: ID | None = None
+  include_drafts: bool = False
 
 
 class VoucherKey(BookKey):
@@ -75,8 +101,18 @@ class ReportKey(PeriodKey):
   definition: ID
 
 
-class ReportQuery(ReportKey):
+class ReportPreview(ReportKey):
+  include_drafts: bool = False
+  opening_trial: OpeningTrial | None = None
+  prior_year: PriorYearComparison | None = None
+
+
+class ReportQuery(ReportPreview):
   trace: bool = False
+
+
+class DefinitionsQuery(BookKey):
+  detail: bool = False
 
 
 class IssueReport(ReportKey):
@@ -94,7 +130,7 @@ class IssuedQuery(IssuedKey):
 ExportFormat = Literal["xlsx", "csv"]
 
 
-class ExportQuery(ReportKey):
+class ExportQuery(ReportPreview):
   format: ExportFormat
 
 
@@ -122,8 +158,21 @@ class EditDraft(NewDraft):
   tx: ID
 
 
+class PatchDraft(VoucherKey):
+  body: DraftPatch
+
+
+class ReviewDraft(VoucherKey):
+  body: DraftReview
+
+
 class PostVoucher(VoucherKey):
   body: Post = Field(default_factory=Post)
+
+
+class FinancialExpenseChange(VoucherKey):
+  posting: ID
+  body: FinancialExpenseClassification
 
 
 class ReverseVoucher(VoucherKey):
@@ -202,17 +251,55 @@ async def books(graph: ProgramGraph, _: Input):
 
 async def balances(graph: ProgramGraph, args: BalanceQuery):
   start, end = args.window()
-  return await ledger.trial_balance(graph, args.book, start, end, quantity=args.quantity)
+  return await ledger.trial_balance(
+    graph,
+    args.book,
+    start,
+    end,
+    quantity=args.quantity,
+    include_drafts=args.include_drafts,
+    opening_trial=args.opening_trial,
+  )
+
+
+async def report_preview(graph: ProgramGraph, args: ReportPreview):
+  return await reports.preview(
+    graph,
+    args.book,
+    args.definition,
+    args.period,
+    trace=isinstance(args, ReportQuery) and args.trace,
+    include_drafts=args.include_drafts,
+    opening_trial=args.opening_trial,
+    prior_year=args.prior_year,
+  )
 
 
 async def export(graph: ProgramGraph, args: ExportQuery):
-  report = await reports.preview(graph, args.book, args.definition, args.period)
+  report = await report_preview(graph, args)
   return await download(graph, report, args.format)
 
 
 async def download(graph: ProgramGraph, report: Data, format_: ExportFormat):
   file = await asyncio.to_thread(export_report, report, format_)
-  return {"url": await graph.publish_download(file.body, file.media_type, file.name)}
+  failed = [check for check in report["checks"] if not check["ok"]]
+  return {
+    "url": await graph.publish_download(file.body, file.media_type, file.name),
+    "reconciliation_ok": not failed,
+    "failed_checks": failed,
+    **{
+      key: report[key]
+      for key in (
+        "can_issue",
+        "issue_blockers",
+        "scope",
+        "comparison_scope",
+        "comparison_basis",
+        "prior_year",
+      )
+      if key in report
+    },
+  }
 
 
 async def issued_report(graph: ProgramGraph, args: IssuedQuery):
@@ -275,6 +362,13 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
         create_personal_book,
         "Open a personal CNY book",
       ),
+      read(
+        "bill_inspect",
+        bills.ImportBill,
+        BillInspection,
+        bills.inspect_bill,
+        "Inspect one bill file without importing any rows",
+      ),
       write(
         "bill_import",
         bills.ImportBill,
@@ -312,22 +406,56 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       VoucherRecord,
       lambda graph, args: journal.transaction(graph, args.book, args.tx),
     ),
-    read("balances", BalanceQuery, TrialBalance, balances),
+    read(
+      "validate_drafts",
+      ValidateDrafts,
+      list[DraftValidation],
+      lambda graph, args: journal.validate_drafts(graph, args.book, args.transactions),
+      "Check drafts for errors and settlement warnings before posting.",
+    ),
+    read(
+      "balances",
+      BalanceQuery,
+      TrialBalance,
+      balances,
+      "Use include_drafts=True for a non-posting trial with draft differences and "
+      "exclusions. Supply opening_trial for a sourced, balanced opening on or before "
+      "start. Inspect fiscal_opening_basis and first_posted_date for first-year "
+      "coverage.",
+    ),
+    read(
+      "party_balances",
+      PartyBalanceQuery,
+      PartyBalances,
+      lambda graph, args: ledger.party_balances(
+        graph,
+        args.book,
+        args.end.isoformat() if args.end else None,
+        account=args.account,
+        party=args.party,
+        include_drafts=args.include_drafts,
+      ),
+      "Debit minus credit by party, including unassigned balances and accounts without "
+      "settlement. Use include_drafts=True for a trial.",
+    ),
     read("detail_ledger", LedgerQuery, DetailPage, ledger.detail),
     read(
       "report_definitions",
-      BookKey,
+      DefinitionsQuery,
       list[ReportDefinition],
-      lambda graph, args: catalog.definitions(graph, args.book),
+      lambda graph, args: catalog.definitions(graph, args.book, detail=args.detail),
+      "List report definitions. Use detail=True for their row rules.",
     ),
     read(
       "report",
       ReportQuery,
       Report,
-      lambda graph, args: reports.preview(
-        graph, args.book, args.definition, args.period, trace=args.trace
-      ),
-      "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY.",
+      report_preview,
+      "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY. Check scope and issue_blockers. Use "
+      "include_drafts=True for a trial that cannot be issued. Supply opening_trial with"
+      " full signed opening balances at the fiscal year start. For annual flow or "
+      "fiscal opening statements prior_year can supply all archive rows. Check "
+      "comparison_basis; missing_recorded_activity means the comparison is unknown.",
     ),
     read(
       "period_status",
@@ -414,6 +542,30 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       "Replaces the draft. Keeps an omitted reference.",
     ),
     write(
+      "patch_draft",
+      PatchDraft,
+      VoucherRecord,
+      lambda graph, args: journal.patch_draft(graph, args.book, args.body, args.tx),
+      "Update memo or append evidence, preserving entries.",
+    ),
+    write(
+      "review_draft",
+      ReviewDraft,
+      VoucherRecord,
+      lambda graph, args: journal.review_draft(graph, args.book, args.body, args.tx),
+      "Hold, exclude or restore a draft with a recorded decision.",
+    ),
+    write(
+      "classify_financial_expense",
+      FinancialExpenseChange,
+      Data,
+      lambda graph, args: journal.classify_financial_expense(
+        graph, args.book, args.body, args.tx, args.posting
+      ),
+      "Classify a posted expense posting as interest or other, or clear its "
+      "classification. Requires review of source evidence.",
+    ),
+    write(
       "delete_draft",
       VoucherKey,
       DeletedDraft,
@@ -447,6 +599,13 @@ def _functions(allowed: frozenset[int] | None) -> tuple[Function, ...]:
       lambda graph, args: settlements.revoke(graph, args.book, args.body, args.settlement),
     ),
     *unrestricted,
+    read(
+      "bill_coverage",
+      bills.Coverage,
+      BillCoverage,
+      bills.bill_coverage,
+      "Find imported bank statement periods and gaps by account",
+    ),
     write(
       "bill_map",
       bills.PaymentMethods,
@@ -482,9 +641,10 @@ PROGRAM = ExtensionProgram(
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
   "reversals. New vouchers reach the search index later.\n\n"
-  "For personal bills use accounting_bill_preview with book and optional start/end "
-  "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, posted, "
-  "ignored, link, inferred, suspected or all. The default summary includes a review token "
+  "For imported bills use accounting_bill_preview with book and optional start/end "
+  "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, "
+  "held, excluded, posted, ignored, link, inferred, suspected or all. "
+  "The default summary includes a review token "
   "for the full filtered range. Group by party, name, kind or source. "
   "Set detail=True and use offset and limit to inspect exceptions and proposals.",
   _functions(None),
@@ -496,20 +656,35 @@ until its voucher is reversed or its draft deleted, and returns the existing vou
 When an earlier result is unclear, page through `accounting_vouchers` for that date, with
 no state filter, before creating it again. Use bill reconciliation for statement evidence.
 Set `evidence` to the Block IDs of the source email, bill or file.
-Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
+Use accounting_patch_draft to append evidence or edit the memo. For a reviewed draft,
+use accounting_review_draft with state held (pending), excluded (outside this book)
+or draft (resume), reason and actor. Held/excluded drafts retain their evidence and
+cannot be posted. Delete only a draft created in error.
+Tag receivable and payable lines with `"dimensions": {"party": party_id}` to track balances.
+Query accounting_party_balances for assigned and unassigned amounts.
+accounting_open_items requires accounts with settlement enabled.
 
-For personal bills, find the attachment with query/read_blocks or use its Core file ID.
+For bills, find the attachment with query/read_blocks or use its Core file ID.
 For ZIP, use help("core"). If a password is needed, ask the user to provide it in the
 conversation and pass it in the action's password field.
 Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
 Call accounting_bill_import once per file using {"book": book, "file": block_id}.
+Supported bank exports include CCB personal current account XLS and CCB corporate TXT.
+Use accounting_bill_inspect before import to verify the file's own query dates, first and
+last transaction dates and any declared balance. Supply expected_start/expected_end
+when comparing dates stated in the email. An empty corporate export requires bank_account
+on import because the file does not identify the account; its balances remain unknown.
+Use accounting_bill_coverage with book, start, end and optional bank_account
+to review imported statement coverage and uncovered dates.
 Use accounting_accounts and accounting_bill_map to map exact payment methods to accounts.
 Preview the range with rules (first match wins; source/kind/party_contains/title_contains),
 overrides (row ID to category account, highest priority), default_expense, default_income
 and fee_account. Use detail=True and status pending, inferred or suspected to inspect
 exceptions. Check differences against existing vouchers. Correct their drafts, or reverse
 and regenerate posted vouchers when their entries are wrong.
-For the same transaction use matches (bank row ID to corresponding bill row ID).
+For the same transaction use matches (bank row ID to corresponding bill row ID or list
+of bill row IDs). For split payments, multiple bank row IDs may point to the same bill row.
+Amounts must balance, and differing transaction dates are flagged in preview.
 Use independent to request a standalone entry and funding_accounts (row ID to funding
 account) when the original method was unavailable. If preview lists duplicates, confirm
 the reviewed pairs with separate_from (row ID to a list of distinct row IDs).

@@ -1,10 +1,21 @@
 from dataclasses import dataclass
+import re
+from typing import Annotated
 
+import pydantic
+
+from .contracts import (
+  ResolverContentError,
+  TextProjectionContext,
+  UnsupportedResolverCapability,
+)
 from .inspection import (
   ByteContentFacts,
+  decode_unicode_bytes,
   detect_media_type,
   inspect_bytes,
   file_text,
+  unicode_bytes_encoding,
 )
 from .main import Resolver
 
@@ -22,12 +33,84 @@ def _inspect_file(content: bytes) -> FileSolvedContent:
   )
 
 
+class FileTextPage(pydantic.BaseModel):
+  text: str
+  encoding: str
+  total_lines: int
+  next_offset: int | None
+
+
+# The generic file Resolver may hold any binary format. Accept strict Unicode
+# and ordinary textual line separators, rather than guessing a legacy encoding.
+_NON_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
 class FileResolver(
   Resolver[FileSolvedContent, bytes],
   rso_type="core.file.v1",
 ):
   _get_solved_content = inspect_bytes(_inspect_file)
-  get_text = file_text
+  media_kind = "file"
+
+  async def read_media(self) -> tuple[str, bytes] | None:
+    record = await self.get_solved_content(materialize_missing=False)
+    kind = (record.detected_media_type or "").partition("/")[0]
+    if kind in ("image", "video", "audio"):
+      return kind, record.content
+    return None
+
+  async def get_text(
+    self,
+    *,
+    context: TextProjectionContext = "default",
+    refresh: bool = False,
+    materialize_missing: bool = True,
+  ) -> str:
+    if context == "default":
+      text, _ = await self._read_plain_text(refresh=refresh)
+      return text
+    return await file_text(
+      self, context=context, refresh=refresh, materialize_missing=materialize_missing
+    )
+
+  async def _read_plain_text(self, *, refresh: bool = False) -> tuple[str, str]:
+    from inkcre_core.business.info_base.files import read_file
+    from inkcre_core.persistence.info_base.uow import graph_uow
+
+    if self._block.storage is None:
+      raise UnsupportedResolverCapability(self.__rsotype__, "text")
+    async with graph_uow() as graph:
+      raw = await read_file(graph, self._block, refresh=refresh)
+    try:
+      text = decode_unicode_bytes(raw, self.__rsotype__)
+    except ResolverContentError:
+      raise UnsupportedResolverCapability(self.__rsotype__, "text") from None
+    if _NON_TEXT.search(text):
+      raise UnsupportedResolverCapability(self.__rsotype__, "text")
+    return text, unicode_bytes_encoding(raw)
+
+  async def get_text_page(
+    self, *, offset: Annotated[int, pydantic.Field(ge=0)] = 0
+  ) -> FileTextPage:
+    """Read up to 8,000 Unicode characters of a UTF-8 or BOM-encoded file.
+
+    Reports the decoded encoding and total number of lines. Continue with
+    next_offset until null.
+    """
+    text, encoding = await self._read_plain_text()
+    end = offset + 8000
+    lines = (
+      text.count("\n")
+      + text.count("\r")
+      - text.count("\r\n")
+      + int(bool(text) and not text.endswith(("\r", "\n")))
+    )
+    return FileTextPage(
+      text=text[offset:end],
+      encoding=encoding,
+      total_lines=lines,
+      next_offset=end if end < len(text) else None,
+    )
 
   async def get_label(self, *, refresh: bool = False) -> str:
     del refresh

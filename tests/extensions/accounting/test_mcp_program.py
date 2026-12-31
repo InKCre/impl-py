@@ -40,6 +40,17 @@ async def test_accounting_mcp_program(accounting):
   assert "def accounting_accounts(" in guide
   assert "def accounting_post(" not in guide and "```python" not in guide
   assert "accounting_bill_preview" in guide and len(guide) < 8100
+  single = await query('help("accounting", "accounting_validate_drafts")')
+  assert "class DraftValidation(" in single and "class ValidateDrafts(" in single
+  assert "accounting_bill_preview" not in single
+  assert (await query('help("accounting", "post")', error=True))["kind"] == "function_error"
+  voucher_help = await query('help("accounting", "accounting_voucher")')
+  assert all(
+    f"{field}:" in voucher_help for field in ("dimensions", "memo", "position", "cash_flow")
+  )
+  complete = await query('help("accounting", "*")')
+  assert "class DraftValidation(" in complete and "class VoucherQuery(" in complete
+  assert "def accounting_post(" not in complete
   chart = {item["code"]: item["id"] for item in await query("accounting_accounts", **args)}
   assert book in {item["id"] for item in await query("accounting_books({})")}
   assert await query("accounting_period_status", **args, period="2026-12") == {
@@ -200,6 +211,12 @@ async def test_accounting_mcp_program(accounting):
   assert await query("accounting_voucher", **invoice_key) == invoice
   detail = await query("accounting_detail_ledger", **args, account=chart["1122"])
   assert [row["running_balance"] for row in detail["rows"]] == ["12.34", "0"]
+  party_args = {**args, "account": chart["1122"], "party": party}
+  party_balance = await query(f"accounting_party_balances({party_args!r})")
+  (party_row,) = party_balance["rows"]
+  assert party_row["open_items"] and not party_row["party_missing"]
+  assert party_row["balance"] == "0" and party_row["posted_balance"] == "0"
+  assert party_balance["scope"]["basis"] == "posted"
   open_query = f"accounting_open_items({args!r})"
   items = (await query(open_query))["rows"]
   assert [row["remaining"] for row in items] == ["12.34", "12.34"]

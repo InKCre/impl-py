@@ -2,6 +2,8 @@
 
 同一资料可以有多套向量。每个 Profile 绑定模型和维数，写入与查询须保持同一向量空间。更换权重、分词器或文档投影规则时，另建 Profile，重新建索引并验收后再切换。不同空间的分数不能直接比较。
 
+图片、视频和声音的独立索引见[媒体检索](media-retrieval.md)。
+
 ## 启用自动分段索引
 
 先完成数据库迁移和运行角色授权。已有 Profile 的 `segmented` 默认为 false，升级不会启动计费。启用时，Core 用已有 Resolver 的词法投影建立索引，按块和有向关系维护。用户选择云端模型后，现有和新增来源、手工资料、邮件、笔记、日历、任务及已提取的文字都可能发送给该模型。沿用解释器的 `vector_index` 声明，任一端禁用向量时关系也跳过。无来源标记的资料正常参加。索引器不另行触发正文采集、OCR、转录、摘要或媒体原件上传。
@@ -68,8 +70,8 @@ SELECT account, provider, purpose, count(*) AS requests, sum(input_tokens) AS to
          WHERE settled_nusd IS NULL AND released_at IS NULL
        ), 0) / 1000000000.0 AS held_usd
 FROM inkcre_internal.ai_cost_reservations
-WHERE period = date_trunc('month', now() AT TIME ZONE 'UTC')::date
-   OR (released_at IS NULL AND settled_nusd IS NULL)
+WHERE currency = 'USD' AND (period = date_trunc('month', now() AT TIME ZONE 'UTC')::date
+   OR (released_at IS NULL AND settled_nusd IS NULL))
 GROUP BY account, provider, purpose;
 ```
 
@@ -92,7 +94,7 @@ register_multilingual_e5(Path("/srv/models/multilingual-e5-small"))
 
 在已绑定 Core 的受信进程内调用 `SemanticRetrievalManager.index_selected_blocks(profile_id, approved, eligible=...)`。一次只交付一批经过审核的 Block ID 与投影全文映射。回调检查最新快照的来源、可见性及存储边界。先限制候选再投影，跳过已有的有效向量。投影不符时整批拒绝。写入时锁定并复查块和 Profile 版本。调用不会清空先前的记录，范围缩小时应另建索引或清理被移除项。获准索引的资料范围与查询时对词法结果的过滤范围相互独立。
 
-MCP 的 `query` 支持显式选择，例如 `{"query":"给网络摄像头做物体检测","features":["lexical","semantic"],"profile":42}`。替换为本库实际 ID。续查保持相同配置。Profile 只控制语义通道，词法和向量按原有规则融合，再分页。单一通道故障时查看 `errors`，以区分缺失与没有命中。
+HTTP 的 `POST /retrieval/features` 和 MCP 的 `query` 都支持显式选择，例如 `{"query":"给网络摄像头做物体检测","features":["lexical","semantic"],"profile":42}`。替换为本库实际 ID。续查保持相同配置。Profile 只控制语义通道，词法和向量按原有规则融合，再分页。单一通道故障时查看 `errors`，以区分缺失与没有命中。
 
 ## 旧版手动授权
 

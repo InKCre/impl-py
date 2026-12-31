@@ -280,14 +280,27 @@ async def test_disabling_lease_renewal_preserves_direct_http_and_job_timers(
   with serving_peer(monkeypatch, peer) as client:
     snapshot = client.get("/peers/self")
     assert snapshot.status_code == 200
-    for version in ("v2", "v3"):
+    ids = {cap["id"] for cap in snapshot.json()["capabilities"]}
+    assert ids.isdisjoint(
+      {
+        "core.retrieval_program.v2",
+        "core.retrieval_program.v3",
+        "core.feature_retrieval.lexical.v1",
+        "core.feature_retrieval.lexical.targets.v1",
+        "core.semantic_retrieval.v1",
+      }
+    )
+    for capability, endpoint in (
+      ("core.retrieval_program.v4", "programs"),
+      ("core.feature_retrieval.v1", "features"),
+    ):
       assert {
-        "id": f"core.retrieval_program.{version}",
+        "id": capability,
         "inbound": {
           "protocol": PEER_HTTP_PROTOCOL,
           "parameters": {
             "method": "POST",
-            "url": "https://peer.example/core/retrieval/programs",
+            "url": f"https://peer.example/core/retrieval/{endpoint}",
           },
         },
       } in snapshot.json()["capabilities"]

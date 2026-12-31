@@ -41,7 +41,9 @@ class GetEntitiesInput(pydantic.BaseModel, extra="forbid", frozen=True):
 @AgentManager.tool(
   RETRIEVE_TOOL,
   description=(
-    "Search lexical or semantic features with fused scores and reasons. "
+    "Search lexical, semantic and media features with fused scores and reasons. "
+    "Use reference for an image, sound or block, target=media for text to image. "
+    "Semantic may call a metered provider. "
     "Pass next_cursor as cursor to continue. For all matches of a grouped target "
     "use its Block ID as evidence_for in a separate unfiltered lexical query."
   ),

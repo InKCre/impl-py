@@ -15,19 +15,37 @@ from pydantic import Field, model_validator
 
 from inkcre_core.business.info_base.files import FileError, read_file, resolve_file
 
+from inkcre_core.schemas.info_base.block import BlockModel
 from . import catalog, journal
-from .bill_formats import BillError, BillRow, BillSource, CARD, ZERO, parse_statement
+from .bill_formats import (
+  BillError,
+  BillRow,
+  BillSource,
+  CARD,
+  Statement,
+  ZERO,
+  parse_statement,
+)
 from .bill_matching import (
   Group,
   Item,
   bank_accounts,
-  bank_counterparts,
   flow,
   ignored,
-  manual_match,
+  manual_groups,
   reconcile,
 )
-from .domain import BookKey, Category, ID, Input, Name, Voucher, fail, period_for
+from .domain import (
+  BookKey,
+  Category,
+  ID,
+  INACTIVE_DRAFT_STATES,
+  Input,
+  Name,
+  Voucher,
+  fail,
+  period_for,
+)
 from .graph import (
   Data,
   Graph,
@@ -54,6 +72,8 @@ PageStatus = Literal[
   "pending",
   "ready",
   "draft",
+  "held",
+  "excluded",
   "posted",
   "ignored",
   "link",
@@ -68,9 +88,36 @@ class BillBook(BookKey):
 
 class ImportBillBody(Input):
   file: ID
+  bank_account: Annotated[str, Field(pattern=r"^[0-9]{1,64}$")] | None = None
+  expected_start: date | None = None
+  expected_end: date | None = None
+
+  @model_validator(mode="after")
+  def validate_expected_period(self):
+    if (
+      self.expected_start and self.expected_end and self.expected_start > self.expected_end
+    ):
+      raise ValueError("Expected start date is after end date")
+    return self
 
 
 class ImportBill(BillBook, ImportBillBody):
+  pass
+
+
+class CoverageBody(Input):
+  start: date
+  end: date
+  bank_account: Annotated[str, Field(pattern=r"^[0-9]{1,64}$")] | None = None
+
+  @model_validator(mode="after")
+  def require_order(self):
+    if self.start > self.end:
+      raise ValueError("Start date is after end date")
+    return self
+
+
+class Coverage(BillBook, CoverageBody):
   pass
 
 
@@ -136,7 +183,9 @@ class PreviewBody(Input):
   limit: Annotated[int, Field(ge=1, le=60)] = 30
   rules: list[Rule] = Field(default_factory=list, max_length=100)
   overrides: dict[int, ID] = Field(default_factory=dict, max_length=200)
-  matches: dict[int, ID] = Field(default_factory=dict, max_length=200)
+  matches: dict[int, ID | Annotated[list[ID], Field(min_length=1, max_length=200)]] = Field(
+    default_factory=dict, max_length=200
+  )
   separate_from: dict[int, list[ID]] = Field(default_factory=dict, max_length=200)
   independent: list[ID] = Field(default_factory=list, max_length=200)
   ignore: list[ID] = Field(default_factory=list, max_length=200)
@@ -174,11 +223,107 @@ class PostBills(BillBook, PostBillsBody):
   pass
 
 
-async def import_bill(graph: Graph, body: ImportBill) -> Data:
+def _match_pairs(body: PreviewBody) -> set[tuple[int, int]]:
+  return {
+    (bank, provider)
+    for bank, value in body.matches.items()
+    for provider in (value if isinstance(value, list) else [value])
+  }
+
+
+def _match_restore(pairs: set[tuple[int, int]], restore: set[int]) -> set[int]:
+  restored = set(restore)
+  # Restoring any constituent revokes the reviewed split/combined match as a whole.
+  while (
+    linked := {
+      identity for pair in pairs if restored.intersection(pair) for identity in pair
+    }
+    - restored
+  ):
+    restored.update(linked)
+  return restored
+
+
+async def _bill_file(graph: Graph, identity: int) -> BlockModel:
   try:
-    block = await resolve_file(graph.uow, body.file)
+    return await resolve_file(graph.uow, identity)
   except FileError as error:
-    fail("file", str(error), file=body.file)
+    fail("file", str(error), file=identity)
+
+
+async def _parse_bill(graph: Graph, block: BlockModel, account: str | None) -> Statement:
+  try:
+    statement = await asyncio.to_thread(parse_statement, await read_file(graph.uow, block))
+  except (FileError, BillError) as error:
+    fail("file", str(error), file=row_id(block))
+  if account and statement.source != "ccb":
+    fail("bank_account", "只可为银行账单指定银行账号")
+  if account and statement.bank_account and statement.bank_account != account:
+    fail("bank_account", "指定账号与账单明细账号不符")
+  if account and not statement.bank_account:
+    statement = replace(statement, bank_account=account, bank_account_source="provided")
+  return statement
+
+
+def _receipt(statement: Statement) -> Data:
+  days = [row.day for row in statement.rows]
+  return {
+    "source": statement.source,
+    "format": statement.format,
+    "count": len(statement.rows),
+    "bank_account": statement.bank_account,
+    "bank_account_source": statement.bank_account_source,
+    "start": statement.start,
+    "end": statement.end,
+    "first_transaction_date": min(days, default=None),
+    "last_transaction_date": max(days, default=None),
+    "opening_balance": statement.opening_balance,
+    "closing_balance": statement.closing_balance,
+    "methods": sorted(
+      {
+        method
+        for row in statement.rows
+        if not ignored(row)
+        for method in (row.method, row.transfer)
+        if method
+      }
+    ),
+  }
+
+
+def _receipt_defaults(receipt: Data) -> Data:
+  return {
+    "format": "ccb_personal_xls"
+    if receipt["source"] == "ccb"
+    else ("wechat_xlsx" if receipt["source"] == "wechat" else f"{receipt['source']}_csv"),
+    "bank_account_source": "file" if receipt["bank_account"] else None,
+    "first_transaction_date": None,
+    "last_transaction_date": None,
+    "opening_balance": None,
+    "closing_balance": None,
+    **receipt,
+  }
+
+
+def _period_warnings(receipt: Data, body: ImportBillBody) -> list[str]:
+  return [
+    f"文件{label} {receipt[field]} 与声明{label} {expected.isoformat()} 不一致"
+    for field, label, expected in (
+      ("start", "起始日期", body.expected_start),
+      ("end", "结束日期", body.expected_end),
+    )
+    if expected and receipt[field] != expected.isoformat()
+  ]
+
+
+async def inspect_bill(graph: Graph, body: ImportBill) -> Data:
+  block = await _bill_file(graph, body.file)
+  receipt = _receipt(await _parse_bill(graph, block, body.bank_account))
+  return {**receipt, "file": row_id(block), "warnings": _period_warnings(receipt, body)}
+
+
+async def import_bill(graph: Graph, body: ImportBill) -> Data:
+  block = await _bill_file(graph, body.file)
   file_id = row_id(block)
   methods = await graph.uow.relations.get_outgoing_many(
     (body.book,), content_prefix=edge(METHOD)
@@ -187,26 +332,37 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
 
   def report(receipt: Data, added: int, duplicates: int, status_changes: int) -> Data:
     return {
-      **receipt,
+      **_receipt_defaults(receipt),
       "file": file_id,
       "added": added,
       "duplicates": duplicates,
       "changed_status": status_changes,
       "unmapped": sorted(set(receipt["methods"]) - mapped - {"微信支付", "支付宝支付"}),
+      "warnings": _period_warnings(receipt, body),
     }
 
   existing = await graph.nodes(
     (), members=[((file_id,), "bill_file", ("bill_import",))], prefix="book"
   )
-  for node in existing.values():
-    if body.book in node.targets("book"):
-      receipt = content(node.block)
-      return report(receipt, 0, receipt["count"], 0)
+  receipts = [
+    content(node.block) for node in existing.values() if body.book in node.targets("book")
+  ]
+  if body.bank_account:
+    for receipt in receipts:
+      if receipt["bank_account"] == body.bank_account:
+        return report(receipt, 0, receipt["count"], 0)
+    if any(receipt.get("bank_account_source") != "provided" for receipt in receipts):
+      fail("bank_account", "指定账号与已导入的账单明细账号不符")
+    # Different accounts can have byte-identical empty exports. There is no account
+    # in such files, so only an explicit account assignment identifies the receipt.
+  elif len(receipts) == 1:
+    return report(receipts[0], 0, receipts[0]["count"], 0)
+  elif receipts:
+    fail("bank_account", "零笔文件已用于多个银行账号，请指定账号")
 
-  try:
-    statement = await asyncio.to_thread(parse_statement, await read_file(graph.uow, block))
-  except (FileError, BillError) as error:
-    fail("file", str(error), file=file_id)
+  statement = await _parse_bill(graph, block, body.bank_account)
+  if statement.source == "ccb" and not statement.bank_account:
+    fail("bank_account", "零笔对公账单没有账号，请指定所属银行账号以记录覆盖期间")
   keys = {row.key for row in statement.rows}
   current = {
     data["key"]: (identity, data)
@@ -224,7 +380,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     else:
       identity, old = previous
       if any(
-        old[field] != getattr(row, field)
+        old.get(field, "") != getattr(row, field)
         for field in (
           "at",
           "amount",
@@ -234,6 +390,10 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
           "transfer",
           "fee",
           "mixed",
+          "balance",
+          "bank_peer",
+          "booking_date",
+          "corporate_reference",
         )
       ):
         fail(
@@ -250,22 +410,7 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
         refreshed[identity] = old
       provenance.append((identity, file_id, "bill_file"))
 
-  receipt = {
-    "source": statement.source,
-    "count": len(statement.rows),
-    "bank_account": statement.bank_account,
-    "start": statement.start,
-    "end": statement.end,
-    "methods": sorted(
-      {
-        method
-        for row in statement.rows
-        if not ignored(row)
-        for method in (row.method, row.transfer)
-        if method
-      }
-    ),
-  }
+  receipt = _receipt(statement)
   blocks = await graph.add_blocks(
     [
       ("bill_import", receipt),
@@ -291,6 +436,82 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
   await graph.links([*links, *provenance])
   await graph.write_many(refreshed)
   return report(receipt, len(rows), len(provenance), status_changes)
+
+
+def _coverage_ranges(
+  files: list[Data], start: date, end: date
+) -> tuple[list[Data], list[Data]]:
+  intervals = sorted(
+    (max(start, date.fromisoformat(row["start"])), min(end, date.fromisoformat(row["end"])))
+    for row in files
+    if row["start"] and row["end"]
+  )
+  merged: list[tuple[int, int]] = []
+  for first, last in intervals:
+    if first > last:
+      continue
+    a, b = first.toordinal(), last.toordinal()
+    if merged and a <= merged[-1][1] + 1:
+      merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+    else:
+      merged.append((a, b))
+
+  def interval(first: int, last: int) -> Data:
+    return {
+      "start": date.fromordinal(first).isoformat(),
+      "end": date.fromordinal(last).isoformat(),
+    }
+
+  gaps = []
+  next_day = start.toordinal()
+  for first, last in merged:
+    if next_day < first:
+      gaps.append(interval(next_day, first - 1))
+    next_day = last + 1
+  if next_day <= end.toordinal():
+    gaps.append(interval(next_day, end.toordinal()))
+  return [interval(first, last) for first, last in merged], gaps
+
+
+async def bill_coverage(graph: Graph, body: Coverage) -> Data:
+  nodes = await graph.nodes(
+    (), members=[((body.book,), "book", ("bill_import",))], prefix="bill_file"
+  )
+  files: defaultdict[str, list[Data]] = defaultdict(list)
+  for node in nodes.values():
+    receipt = _receipt_defaults(content(node.block))
+    account = receipt["bank_account"]
+    if not account or (body.bank_account and account != body.bank_account):
+      continue
+    files[account].append({**receipt, "file": node.targets("bill_file")[0]})
+  if body.bank_account:
+    files.setdefault(body.bank_account, [])
+  else:
+    method_links = await graph.uow.relations.get_outgoing_many(
+      (body.book,), content_prefix=edge(METHOD)
+    )
+    mapped = {
+      relation.content.removeprefix(edge(METHOD)): relation.to_block_id
+      for relation in method_links
+    }
+    for account in bank_accounts([], mapped):
+      files.setdefault(account, [])
+  accounts = []
+  for account, receipts in sorted(files.items()):
+    covered, gaps = _coverage_ranges(receipts, body.start, body.end)
+    accounts.append(
+      {
+        "bank_account": account,
+        "covered": covered,
+        "gaps": gaps,
+        "files": sorted(receipts, key=lambda row: (row["start"], row["end"], row["file"])),
+      }
+    )
+  return {
+    "start": body.start.isoformat(),
+    "end": body.end.isoformat(),
+    "accounts": accounts,
+  }
 
 
 class _BillAccounts:
@@ -379,18 +600,26 @@ def movement(
       fund(item.row.method, flow(item.row), identity=item.id)
   else:
     bank = group.bank[0].row if group.bank else None
+    split_bank = len(group.bank) > 1
+    if split_bank:
+      fallback = (
+        group.primary[0].row.method if CARD.fullmatch(group.primary[0].row.method) else ""
+      )
+      for item in group.bank:
+        fund(item.row.method, flow(item.row), fallback=fallback, identity=item.id)
     for item in group.primary:
       row = item.row
       detail = group.detail_for(item)
       amount = flow(row)
-      if bank:
-        fallback = row.method if CARD.fullmatch(row.method) else ""
-        bank_amount = flow(bank) if row.mixed else amount
-        fund(bank.method, bank_amount, fallback=fallback, identity=group.bank[0].id)
-        if row.mixed and amount != bank_amount:
-          fund("支付宝余额", amount - bank_amount)
-      else:
-        fund(row.method, amount, identity=item.id)
+      if not split_bank:
+        if bank:
+          fallback = row.method if CARD.fullmatch(row.method) else ""
+          bank_amount = flow(bank) if row.mixed else amount
+          fund(bank.method, bank_amount, fallback=fallback, identity=group.bank[0].id)
+          if row.mixed and amount != bank_amount:
+            fund("支付宝余额", amount - bank_amount)
+        else:
+          fund(row.method, amount, identity=item.id)
       transfer = row.transfer or (detail.transfer if detail else "")
       fee = Decimal(row.fee)
       fee_total += fee
@@ -538,11 +767,12 @@ class _Decisions:
         if label.startswith(edge(prefix))
       ]
 
-    self.saved_matches = pairs(MATCH)
-    saved = {a: b for a, b, _ in self.saved_matches}
-    self.matches = {
-      a: b for a, b in saved.items() if restore.isdisjoint((a, b))
-    } | body.matches
+    self.saved_matches = {(a, b): link for a, b, link in pairs(MATCH)}
+    self.requested = _match_pairs(body)
+    removed = _match_restore(set(self.saved_matches), restore)
+    self.matches = self.requested | {
+      (a, b) for a, b in self.saved_matches if a not in body.matches and a not in removed
+    }
     self.distinct: defaultdict[int, set[int]] = defaultdict(set)
     separate = pairs(DISTINCT)
     for a, b, _ in separate:
@@ -555,7 +785,7 @@ class _Decisions:
     for (_, target), link in self.links.items():
       if target in restore:
         self.restored[target].add(link)
-    for source, _, link in (*self.saved_matches, *separate):
+    for source, _, link in separate:
       if source in restore:
         self.restored[source].add(link)
 
@@ -566,13 +796,15 @@ def _counts_as(row: Data, filtering: str) -> bool:
     or filtering == row["status"]
     or (filtering == "inferred" and bool(row["inferred"]))
     or (filtering == "suspected" and bool(row["duplicates"]))
-    or (filtering == "unposted" and row["status"] not in {"posted", "ignored"})
+    or (filtering == "unposted" and row["status"] not in {"posted", "ignored", "excluded"})
   )
 
 
 def _net_by_account(entries: list[Data]) -> dict[int, Decimal]:
   result: defaultdict[int, Decimal] = defaultdict(lambda: ZERO)
   for line in entries:
+    if line.get("base_value") is None:
+      return {}
     amount = Fraction(line["base_value"])
     # Bill amounts are cents. Non-cent postings cannot be silently matched.
     scaled = amount * 100
@@ -647,8 +879,11 @@ class _Claim:
     self.group = group
     self.ids = {item.id for item in group.items}
     self.owners = existing.owners_of(self.ids)
-    self.shared_bank = group.bank[0].id if len(group.primary) > 1 and group.bank else None
     first = group.primary[0]
+    transfer = group.bank and first.row.source == "ccb"
+    self.shared_bank = (
+      group.bank[0].id if len(group.primary) > 1 and group.bank and not transfer else None
+    )
     self.omitted = first.id in omitted and not self.owners
     self.ignored = self.omitted or ignored(first.row)
     # Only a primary row or its merchant detail can identify a share.
@@ -662,7 +897,7 @@ class _Claim:
       evidence = existing.evidence[owner]
       share = primary & evidence
       share.update(key for key, detail in group.details.items() if detail.id in evidence)
-      share = share or primary
+      share = primary if transfer else (share or primary)
       self.overlap |= not share <= self.unclaimed
       self.unclaimed -= share
       part = self.parts[owner] = _slice(group, share)
@@ -718,11 +953,13 @@ def _plan_row(
   ):
     reason = ""
   if group.bank and first.row.source != "ccb":
-    bank_account = review.funding_accounts.get(group.bank[0].id) or review.methods.get(
-      group.bank[0].row.method
-    )
-    if any(
-      review.funding_accounts.get(item.id, bank_account) != bank_account
+    bank_funding = {
+      review.funding_accounts.get(item.id) or review.methods.get(item.row.method)
+      for item in group.bank
+    }
+    if len(bank_funding) != 1 or any(
+      item.id in review.funding_accounts
+      and review.funding_accounts[item.id] not in bank_funding
       for item in group.primary
     ):
       reason = "逐笔资金科目与对应银行流水的科目不一致，请核对映射"
@@ -733,7 +970,10 @@ def _plan_row(
   additions = claim.additions
   differences = {}
   missing_share = False
-  if not claim.complete:
+  inactive = {
+    existing.documents[owner]["state"] for owner in owners
+  } & INACTIVE_DRAFT_STATES
+  if not claim.complete and not inactive:
     for owner, part in claim.parts.items():
       part_move, part_missing = calculate(part)
       if difference := _difference(
@@ -748,7 +988,10 @@ def _plan_row(
       missing_share |= bool(part_missing)
   proposed_group = _slice(group, claim.unclaimed) if owners else group
   source_problem = bool(reason)
-  if claim.ignored:
+  if inactive:
+    status = "held" if "held" in inactive else "excluded"
+    reason = "已有搁置或排除的凭证，请在凭证复核中恢复后处理"
+  elif claim.ignored:
     status = "ignored"
   elif claim.complete:
     status, reason = "posted", ""
@@ -824,6 +1067,9 @@ def _plan_row(
       {
         "id": item.id,
         "source": item.row.source,
+        "number": item.row.number,
+        "corporate_reference": item.row.corporate_reference,
+        "booking_date": item.row.booking_date,
         "at": item.row.at,
         "kind": item.row.kind,
         "name": item.row.name[:250],
@@ -882,7 +1128,7 @@ async def _review(
     if kind == "bill_row":
       by_id[identity] = Item(
         identity,
-        BillRow(**{key: row[key] for key in BILL_FIELDS}),
+        BillRow(**{key: row[key] for key in BILL_FIELDS if key in row}),
         str(row.get("latest_status", row["status"])),
         row.get("status_file"),
       )
@@ -907,16 +1153,24 @@ async def _review(
       coverage,
       independent=independent,
       omitted=omitted,
-      matches=matches,
+      matches=explicit_groups,
       distinct=distinct,
     )
 
   named = {*body.independent, *body.ignore, *body.restore, *body.funding_accounts}
   if named - by_id.keys() or set(body.ignore) & existing.owners.keys():
     fail("rows", "只可处置本账簿的行，忽略前须删除草稿或冲销已有凭证")
-  manual_ids = matches.keys() | set(matches.values())
+  manual_ids = {identity for pair in matches for identity in pair}
   if manual_ids - by_id.keys():
     fail("matches", "指定账单行不属于本账簿")
+  if manual_ids & omitted or omitted & independent:
+    fail("matches", "指定的证据已被忽略")
+  try:
+    explicit_groups = manual_groups(
+      by_id, matches, mappings, funding_accounts, bank_accounts(coverage, mappings)
+    )
+  except ValueError as error:
+    fail("matches", str(error))
   if body.resolutions:
     undecided = by_id.keys() - independent - omitted - existing.owners.keys()
     pending = (
@@ -930,18 +1184,6 @@ async def _review(
         (independent if rule.decision == "independent" else omitted).add(item.id)
         if rule.funding_account is not None:
           funding_accounts.setdefault(item.id, rule.funding_account)
-  if len(manual_ids) != 2 * len(matches) or manual_ids & omitted or omitted & independent:
-    fail("matches", "指定的证据重复或已被忽略")
-  bank_ids = bank_accounts(coverage, mappings)
-  for bank, provider in body.matches.items():
-    if by_id[provider].row.source != "ccb" and bank_counterparts(
-      by_id[bank].row, bank_ids, mappings
-    ):
-      fail("matches", "此银行行是自有账户转账，请指定另一侧银行流水")
-    if not manual_match(
-      by_id[provider].row, by_id[bank].row, mappings, funding_accounts.get(provider)
-    ):
-      fail("matches", "指定流水的日期、金额、方向、账户或渠道不一致")
   if any(i not in by_id or by_id[i].row.source != "ccb" for i in body.transfer_accounts):
     fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
   # Index only the dates and signed amounts that can prompt a duplicate review.
@@ -991,7 +1233,7 @@ async def _review(
     distinct[identity].update(peers)
     for peer in peers:
       distinct[peer].add(identity)
-  if any(peer in distinct.get(identity, ()) for identity, peer in matches.items()):
+  if any(peer in distinct.get(identity, ()) for identity, peer in matches):
     fail("separate_from", "同一对行不能同时指定为同一交易和不同交易")
   reconciled = groups_for_review()
   standalone = {group.primary[0].id for group in reconciled if len(group.items) == 1}
@@ -1177,18 +1419,20 @@ async def generate(graph: Graph, body: Generate) -> Data:
   replaced = {
     link for key in decisions.restored.keys() & included for link in decisions.restored[key]
   }
-  replaced.update(
-    relation
-    for source, target, relation in decisions.saved_matches
-    if source in included and body.matches.get(source, target) != target
-  )
+  restored = _match_restore(set(decisions.saved_matches), set(body.restore) & included)
+  for pair, relation in decisions.saved_matches.items():
+    bank, _ = pair
+    if bank in restored or (
+      bank in included and bank in body.matches and pair not in decisions.requested
+    ):
+      replaced.add(relation)
 
   def confirm(label: str, target: int) -> None:
     previous = decisions.links.get((edge(label), target))
     if previous is None or previous in replaced:
       links.append((body.book, target, label))
 
-  for source, target in body.matches.items():
+  for source, target in sorted(decisions.requested):
     if source in included or target in included:
       confirm(f"{MATCH}{source}", target)
   for source, peers in body.separate_from.items():
@@ -1330,15 +1574,27 @@ async def post_bills(graph: Graph, body: PostBills) -> Data:
   if not (body.vouchers or body.start or body.end):
     fail("start", "请指定账单日期范围或已复核的凭证 ID")
   start, end = _window(body)
-  candidates = {
-    identity: row["date"]
-    for identity, _, row in await graph.records(body.book, "transaction")
-    if row["state"] == "draft"
-    and (row.get("reference") or "").startswith("bill:")
-    and start <= row["date"] <= end
-  }
+  candidates = {}
+  skipped = []
+  for identity, _, row in await graph.records(body.book, "transaction"):
+    if (
+      not (row.get("reference") or "").startswith("bill:")
+      or not start <= row["date"] <= end
+    ):
+      continue
+    if row["state"] == "draft":
+      candidates[identity] = row["date"]
+    elif row["state"] in INACTIVE_DRAFT_STATES and (
+      not body.vouchers or identity in body.vouchers
+    ):
+      skipped.append({"id": identity, "state": row["state"]})
+  skipped.sort(key=lambda item: item["id"])
   if body.vouchers and set(body.vouchers) - candidates.keys():
-    fail("vouchers", "存在不属于本账簿、本日期范围或尚未入账账单草稿的凭证")
+    fail(
+      "vouchers",
+      "存在不在本账簿、本日期范围内或不可过账的账单草稿",
+      skipped=skipped,
+    )
   ordered = sorted(
     body.vouchers or candidates, key=lambda identity: (candidates[identity], identity)
   )
@@ -1349,4 +1605,5 @@ async def post_bills(graph: Graph, body: PostBills) -> Data:
     "remaining": len(set(ordered)) - len(docs),
     "first": docs[0]["id"] if docs else None,
     "last": docs[-1]["id"] if docs else None,
+    **({"skipped": skipped} if skipped else {}),
   }

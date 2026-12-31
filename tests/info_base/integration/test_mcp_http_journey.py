@@ -83,6 +83,7 @@ TOOLS = {
   "invoke_resolver_methods",
   "system_resources",
   "lexical_index_status",
+  "media_index_status",
   "submit_lexical_maintenance",
 }
 NEEDLE = "quartzneedle"
@@ -127,6 +128,7 @@ async def _check_ranked_pages(call):
 class _Peer:
   id: uuid.UUID
   profile: int
+  media_profile: int
   source_id: int
   collection_ids: list[int]
   source_secret: str
@@ -158,6 +160,9 @@ def _seed_peer(owner: sqlalchemy.Engine, peer_id: uuid.UUID) -> _Peer:
     )
     profile = insert(
       EmbeddingProfileModel(name="MCP journey", ai_model=model, dimensions=3)
+    )
+    media_profile = insert(
+      EmbeddingProfileModel(name="MCP media", ai_model=model, dimensions=3, media=True)
     )
     db.add(
       ExtensionModel(
@@ -204,7 +209,13 @@ def _seed_peer(owner: sqlalchemy.Engine, peer_id: uuid.UUID) -> _Peer:
       )
       collection_ids.append(insert(job))
     return _Peer(
-      peer_id, profile, source_id, collection_ids, source_secret, uuid.uuid4().hex
+      peer_id,
+      profile,
+      media_profile,
+      source_id,
+      collection_ids,
+      source_secret,
+      uuid.uuid4().hex,
     )
 
 
@@ -249,7 +260,10 @@ async def _check_maintenance(client, owner, events, unavailable_label, unindexed
   created = response["job"]
   assert created["status"] == "pending"
   assert (await read_job(created["id"]))["status"] == "pending"
-  assert (await call("lexical_index_status"))["maintain"]["pending"] == created
+  pending = (await call("lexical_index_status"))["maintain"]
+  assert pending["latest"] == pending["pending"] == created
+  assert pending["running"] is None
+  assert pending["job_type_installed"] is True
   JobManager.start()
   try:
     assert await JobManager.run(created["id"])
@@ -422,7 +436,7 @@ async def _check_programs(client, call, http, tools):
   help_response = await http.get("/retrieval/programs/help")
   assert help_response.status_code == 200
   assert help_response.text in (tools["run_retrieval_program"].description or "")
-  invalid = "for item in lexical('q'):\n  pass"
+  invalid = "for item in features(['lexical'], query='q'):\n  pass"
   response = await http.post("/retrieval/programs", json={"script": invalid})
   assert response.status_code == 422
   assert response.json()["kind"] == "preflight"
@@ -544,29 +558,24 @@ async def _check_expansion(call, events, mapping):
 
 
 async def _check_http_routes(http, filters_to_check, target_ids):
-  for mode, identity in (("lexical", "block"), ("semantic", "entity")):
-
-    def body(**options):
-      selection = {"limit": 2, **options}
-      return {
-        "query": NEEDLE,
-        **(selection if mode == "lexical" else {"options": selection}),
+  path = "/retrieval/features"
+  for feature in ("lexical", "semantic"):
+    args = {"query": NEEDLE, "features": [feature], "limit": 2}
+    page = await http.post(path, json=args)
+    assert page.status_code == 200, page.text
+    cursor = page.json()["next_cursor"]
+    assert cursor
+    more = await http.post(path, json={**args, "cursor": cursor})
+    assert more.status_code == 200, more.text
+    assert more.json()["items"] != page.json()["items"]
+    bad = await http.post(path, json={**args, "query": "different", "cursor": cursor})
+    assert bad.status_code == 422
+    for filters in filters_to_check:
+      response = await http.post(path, json={**args, "filters": filters})
+      assert response.status_code == 200, response.text
+      assert {row["entity"] for row in response.json()["items"]} == {
+        f"block:{i}" for i in target_ids
       }
-
-    for path in (f"/retrieval/{mode}", f"/{mode}-retrieval"):
-      page = await http.post(path, json=body())
-      assert page.status_code == 200
-      cursor = page.json()["next_cursor"]
-      assert cursor
-      more = await http.post(path, json={**body(), "cursor": cursor})
-      assert more.status_code == 200
-      assert more.json()["matches"] != page.json()["matches"]
-      bad = await http.post(path, json={**body(), "query": "different", "cursor": cursor})
-      assert bad.status_code == 422
-      for filters in filters_to_check:
-        response = await http.post(path, json=body(filters=filters))
-        assert response.status_code == 200, response.text
-        assert {row[identity]["id"] for row in response.json()["matches"]} == target_ids
 
 
 @dataclass(frozen=True)
@@ -658,10 +667,26 @@ async def _mounted_sink(core, caplog):
     await SinkManager.shutdown()
 
 
+async def _check_media(client, call, media_profile):
+  media = await call("query", profile=media_profile, query="needle", features=["words"])
+  assert media["results"] == [] and media["errors"] == []
+  assert (await call("media_index_status", profile=media_profile))[
+    "profile"
+  ] == media_profile
+  invalid = await client.call_tool(
+    "query",
+    {
+      "features": ["shape"],
+      "reference": {"image_base64": "private-data", "block": 1},
+    },
+  )
+  assert invalid.is_error and "private-data" not in str(invalid)
+
+
 async def _check_discovery(client, events, resources, discoveries):
   tools = {tool.name: tool for tool in (await client.list_tools()).tools}
   assert set(tools) == TOOLS
-  assert "features" in tools["query"].input_schema["properties"]
+  assert {"features", "reference"} <= tools["query"].input_schema["properties"].keys()
   assert "modes" not in tools["query"].input_schema["properties"]
   assert "class Query:" in (tools["run_retrieval_program"].description or "")
   for name in ("query", "run_retrieval_program"):
@@ -1040,6 +1065,7 @@ async def test_mounted_http_metadata_query_read_and_prefiltered_ranking(
       async with connect_mcp(url, pat) as client:
         call = partial(call_tool, client)
         tools = await _check_discovery(client, events, resources, discoveries)
+        await _check_media(client, call, peer.media_profile)
         await _check_system_resources(client, events, peer, sink_id, test_source.id)
         catalog, _ = await discover(call)
         discovered_storage = next(

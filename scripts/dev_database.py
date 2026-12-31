@@ -292,7 +292,6 @@ def _wait_for_runtime(state: Mapping[str, Any], timeout: int = 180) -> None:
 
 def _peer_snapshot_ready(peer: Mapping[str, Any], core_url: str) -> bool:
   from scripts.configure_peer_runtime import (
-    DEVELOPMENT_CAPABILITIES,
     expected_capability_snapshot,
     published_capabilities,
   )
@@ -308,7 +307,7 @@ def _peer_snapshot_ready(peer: Mapping[str, Any], core_url: str) -> bool:
     return False
   # Development tolerates extra metadata. The deployed profile checks exact records.
   published = published_capabilities(peer.get("capabilities")) or {}
-  for item in expected_capability_snapshot(core_url, DEVELOPMENT_CAPABILITIES):
+  for item in expected_capability_snapshot(core_url):
     inbound = published.get(item["id"], {}).get("inbound")
     if not isinstance(inbound, dict) or any(
       inbound.get(k) != v for k, v in item["inbound"].items()

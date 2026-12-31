@@ -328,21 +328,49 @@ def test_retrieval_program_parameter_errors_are_422(body, monkeypatch):
   assert response.json()["kind"] == "preflight"
 
 
-@pytest.mark.parametrize("path", ["/retrieval/semantic", "/semantic-retrieval"])
-def test_semantic_endpoints_report_provider_backoff(path, monkeypatch):
+def test_only_feature_and_program_search_are_exposed(monkeypatch):
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  client = TestClient(
+    api_app, headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  )
+  paths = api_app.openapi()["paths"]
+  for path in (
+    "/retrieval/lexical",
+    "/retrieval/semantic",
+    "/retrieval/media",
+    "/lexical-retrieval",
+    "/lexical-retrieval/targets",
+    "/semantic-retrieval",
+  ):
+    assert path not in paths
+    assert client.post(path, json={"query": "example"}).status_code == 404
+  assert {"/retrieval/features", "/retrieval/programs"} <= paths.keys()
+  for legacy in ({"options": {"limit": 1}}, {"mode": "hybrid"}):
+    assert (
+      client.post(
+        "/retrieval/features", json={"query": "example", "features": ["semantic"], **legacy}
+      ).status_code
+      == 422
+    )
+
+
+def test_feature_query_preserves_provider_backoff(monkeypatch):
   from inkcre_core.business.ai.contracts import AIRateLimited
   from inkcre_core.business.semantic_retrieval import SemanticRetrievalManager
-
-  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
 
   async def throttled(*args, **kwargs):
     raise AIRateLimited(73)
 
-  monkeypatch.setattr(SemanticRetrievalManager, "retrieve_request", throttled)
-  response = TestClient(api_app).post(
-    path,
-    headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"},
-    json={"query": "example"},
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  monkeypatch.setattr(SemanticRetrievalManager, "prepare_query", throttled)
+  client = TestClient(
+    api_app, headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
   )
-  assert response.status_code == 429
-  assert response.headers["Retry-After"] == "73"
+  response = client.post(
+    "/retrieval/features", json={"query": "example", "features": ["semantic"]}
+  )
+  assert response.status_code == 200
+  page = response.json()
+  assert page["status"] == "failed"
+  assert page["errors"][0]["code"] == "rate_limited"
+  assert page["errors"][0]["retry_after"] == 73

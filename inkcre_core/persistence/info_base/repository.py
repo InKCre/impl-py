@@ -1254,7 +1254,12 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     return await aggregate_relations(self._session, query)
 
   async def find_json_field_many(
-    self, content_prefix: str, field: str, values: typing.Collection[str]
+    self,
+    content_prefix: str,
+    field: str,
+    values: typing.Collection[str],
+    *,
+    from_ids: typing.Collection[BlockID] | None = None,
   ) -> tuple[RelationModel, ...]:
     """Look up a set of exact keys on typed edges in one pass."""
     if not values:
@@ -1267,6 +1272,8 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
       )
       .order_by(RELATION_ID)
     )
+    if from_ids is not None:
+      statement = statement.where(in_ids(FROM_BLOCK, from_ids))
     return await self._rows(statement)
 
   async def outgoing_targets(

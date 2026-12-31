@@ -110,3 +110,18 @@ async def test_scheduler_drains_callbacks_independently_of_logging(monkeypatch):
   assert entered.result() is service
   assert task.cancelled() and cleaned.is_set()
   await callback()  # late dispatch must not re-enter the closed Core
+
+
+async def test_owned_connection_limit_prevents_temporary_overflow():
+  url = "postgresql+psycopg://owned:x@127.0.0.1:1/test"
+  with pytest.raises(ValueError, match="positive"):
+    Core(url, pool_limit=0)
+  with patch(
+    "inkcre_core.context.create_async_engine", wraps=create_async_engine
+  ) as create:
+    core = Core(url, pool_limit=4)
+    assert create.call_args.kwargs["pool_size"] == 4
+    assert create.call_args.kwargs["max_overflow"] == 0
+    with pytest.raises(ValueError, match="Core-owned"):
+      Core(core.engine, pool_limit=4)
+    await core.aclose()

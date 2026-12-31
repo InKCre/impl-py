@@ -93,3 +93,171 @@ async def test_upload_rechecks_edited_candidates(change, client, empty_graph):
   repeat = await upload()
   assert repeat["id"] == replacement["id"]
   assert repeat["reused"]
+
+
+@pytest.mark.parametrize(
+  ("names", "expected"),
+  [
+    (("statement.txt",), "application/zip"),
+    (
+      ("[Content_Types].xml", "word/document.xml", "xl/workbook.xml"),
+      "application/zip",
+    ),
+    (
+      ("[Content_Types].xml", "word/document.xml"),
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (
+      ("[Content_Types].xml", "xl/workbook.xml"),
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    (
+      ("[Content_Types].xml", "ppt/presentation.xml"),
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+  ],
+)
+def test_zip_signature_is_classified_by_container_directory(names, expected):
+  from io import BytesIO
+  from zipfile import ZipFile
+
+  from inkcre_core.business.info_base.resolver.inspection import detect_media_type
+
+  output = BytesIO()
+  with ZipFile(output, "w") as archive:
+    for name in names:
+      archive.writestr(name, "fixture")
+  assert detect_media_type(output.getvalue()) == expected
+
+
+def test_encrypted_zip_signature_does_not_require_decryption():
+  from io import BytesIO
+
+  from pyzipper import AESZipFile, WZ_AES, ZIP_DEFLATED
+
+  from inkcre_core.business.info_base.resolver.inspection import detect_media_type
+
+  output = BytesIO()
+  with AESZipFile(output, "w", compression=ZIP_DEFLATED, encryption=WZ_AES) as archive:
+    archive.setpassword(b"synthetic-password")
+    archive.writestr("statement.txt", "合成记录")
+  assert detect_media_type(output.getvalue()) == "application/zip"
+
+
+@pytest.fixture
+async def file_tools():
+  from functools import partial
+  from mcp.client import Client
+  from app.business.sink.mcp import MCPSink
+  from inkcre_core.schemas.sink import SinkModel
+  from tests.mcp_support import call_tool
+
+  sink = MCPSink(SinkModel(id=1, type="core.mcp.v1", config={"pat": "test-only"}))
+  async with Client(sink._create_server(), mode="legacy") as client:
+    yield partial(call_tool, client)
+
+
+@pytest.mark.database
+async def test_persisted_zip_is_redetected_despite_legacy_word_metadata(
+  file_tools, empty_graph
+):
+  from io import BytesIO
+  from pyzipper import AESZipFile, WZ_AES, ZIP_DEFLATED
+
+  from extensions.mail.resolver import MIME_PART_RESOLVER
+  from extensions.mail.schema import CanonicalMimePart
+  from inkcre_core.business.info_base.files import read_file, store_file
+  from inkcre_core.business.info_base.resolver import ResolverManager
+  from inkcre_core.business.info_base.resolver.file import FileSolvedContent
+  from inkcre_core.persistence.info_base.uow import graph_uow
+  from inkcre_core.schemas.info_base.block import BlockForm
+
+  output = BytesIO()
+  with AESZipFile(output, "w", compression=ZIP_DEFLATED, encryption=WZ_AES) as archive:
+    archive.setpassword(b"synthetic-password")
+    archive.writestr("statement.txt", "合成记录")
+  raw = output.getvalue()
+  legacy_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+  async with graph_uow() as graph:
+    block = await store_file(graph, raw, "statement.zip", legacy_type)
+    attachment = await graph.blocks.create(
+      BlockForm(
+        resolver=MIME_PART_RESOLVER,
+        content=CanonicalMimePart(
+          media_type="application/octet-stream", filename="statement.zip"
+        ).model_dump_json(),
+      )
+    )
+    assert block.id is not None and attachment.id is not None
+    await graph.relations.create(attachment.id, block.id, "content")
+  assert block.id is not None and attachment.id is not None
+  resolver = ResolverManager.get(block)
+  # Simulate the old signature-only result cached on an existing Resolver.
+  resolver.set_solved_content(
+    FileSolvedContent(content=raw, byte_size=len(raw), detected_media_type=legacy_type)
+  )
+  assert (await resolver.get_solved_content()).detected_media_type == legacy_type
+  assert (
+    await resolver.get_solved_content(refresh=True)
+  ).detected_media_type == "application/zip"
+
+  result = await file_tools("read_blocks", blocks=[block.id, attachment.id])
+  file, mail = result["results"]
+  part = mail["content"]["content"]
+  assert part["block"]["id"] == block.id
+  assert "solved_content" not in part
+  assert file["block"] == block.id
+  assert file["resolver"] == "core.file.v1"
+  assert file["content"]["detected_media_type"] == "application/zip"
+  assert file["file_metadata"]["media_type"] == legacy_type
+  async with graph_uow() as graph:
+    persisted = await graph.blocks.get(block.id)
+    assert persisted is not None
+    assert persisted.content == block.content
+    assert await read_file(graph, persisted) == raw
+
+
+@pytest.mark.database
+async def test_extracted_text_is_available_inline_through_resolver_reads(
+  file_tools, empty_graph
+):
+  from inkcre_core.business.info_base.files import ZipMember, store_members
+  from inkcre_core.persistence.info_base.uow import graph_uow
+
+  text = "账户,流水\r\n" + "合成,100\n" * 2000 + "合计,200000"
+  utf16 = "一\r\n二\r\n"
+
+  async with graph_uow() as graph:
+    files = await store_members(
+      graph,
+      [
+        ZipMember("large.txt", text.encode()),
+        ZipMember("utf16.txt", utf16.encode("utf-16")),
+        ZipMember("binary.bin", b"\x00\xff"),
+      ],
+    )
+
+  async def call(block, method, **arguments):
+    assert block.id is not None
+    result = await file_tools(
+      "invoke_resolver_methods",
+      calls=[{"block": block.id, "method": method, "arguments": arguments}],
+    )
+    return result["results"][0]
+
+  first = (await call(files[0], "get_text_page"))["result"]
+  rest = (await call(files[0], "get_text_page", offset=first["next_offset"]))["result"]
+  assert first["encoding"] == rest["encoding"] == "utf-8"
+  assert first["total_lines"] == rest["total_lines"] == 2002
+  assert first["text"] + rest["text"] == text
+  assert rest["next_offset"] is None
+  second = (await call(files[1], "get_text_page"))["result"]
+  assert second == {
+    "text": utf16,
+    "encoding": "utf-16",
+    "total_lines": 2,
+    "next_offset": None,
+  }
+  assert (await call(files[1], "get_text"))["result"] == utf16
+  assert (await call(files[2], "get_text_page"))["error"]["code"] == "unavailable"

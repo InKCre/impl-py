@@ -90,6 +90,9 @@ class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
   __tablename__ = "embedding_profiles"  # type: ignore
   __table_args__ = (
     sqlalchemy.CheckConstraint(
+      "NOT (segmented AND media)", name="ck_embedding_profiles_modes"
+    ),
+    sqlalchemy.CheckConstraint(
       "dimensions > 0", name="ck_embedding_profiles_dimensions_positive"
     ),
   )
@@ -102,6 +105,12 @@ class EmbeddingProfileModel(sqlmodel.SQLModel, table=True):
       sqlalchemy.ForeignKey("ai_models.id", onupdate="CASCADE", ondelete="RESTRICT"),
       nullable=False,
     )
+  )
+  media: bool = sqlmodel.Field(
+    default=False,
+    sa_column=sqlalchemy.Column(
+      sqlalchemy.Boolean, nullable=False, server_default=sqlalchemy.false()
+    ),
   )
   segmented: bool = sqlmodel.Field(
     default=False,

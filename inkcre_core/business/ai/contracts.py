@@ -74,6 +74,10 @@ class AIRequestDeclined(RuntimeError):
   """The adapter received an explicit rejection before inference."""
 
 
+class AIContentRejected(AIRequestDeclined):
+  """The provider explicitly refused this content."""
+
+
 class AIRateLimited(AIRequestDeclined):
   """The provider requested a pause before another physical dispatch."""
 
@@ -97,6 +101,12 @@ class EmbeddingRequest:
   tariff: TokenTariff | None = None
 
 
+@dataclass(frozen=True)
+class MediaEmbeddingRequest:
+  send: Callable[[], Awaitable[tuple[Vector, int, int]]]
+  tariff: TokenTariff
+
+
 class AIDialectAdapter[Config: pydantic.BaseModel]:
   """Graph-blind provider config/client construction and wire translation."""
 
@@ -106,6 +116,16 @@ class AIDialectAdapter[Config: pydantic.BaseModel]:
   max_input_bytes: int | None = None
   max_batch_size: int | None = None
   embedding_mode: Literal["standard", "manual", "query"] = "standard"
+
+  def prepare_media_embedding(
+    self,
+    config: Config,
+    model: str,
+    text: str | None,
+    image: bytes | None,
+    dimensions: int,
+  ) -> MediaEmbeddingRequest:
+    raise AICapabilityUnavailableError("AI dialect has no media embedding operation")
 
   def prepare_embedding(
     self,

@@ -22,21 +22,16 @@ from inkcre_core.schemas.peer import CorePeerConfig, PeerHTTPInboundParameters
 from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS, StartupProgress
 
 
-DEVELOPMENT_CAPABILITIES = {
+CAPABILITY_PATHS = {
   "core.extension.management.v2": "/extension-management/v2",
   "core.organization.rumination.v1": "/organization/ruminate",
-  "core.semantic_retrieval.v1": "/semantic-retrieval",
+  "core.feature_retrieval.v1": "/retrieval/features",
+  "core.retrieval_program.v4": "/retrieval/programs",
 }
-CAPABILITY_PATHS = {
-  **DEVELOPMENT_CAPABILITIES,
-  "core.feature_retrieval.lexical.v1": "/lexical-retrieval",
-}
-
-
 _CapabilitySnapshot = list[dict[str, typing.Any]]
 
 
-def _publication(base_url: str, paths: dict[str, str]) -> tuple[str, _CapabilitySnapshot]:
+def _publication(base_url: str) -> tuple[str, _CapabilitySnapshot]:
   normalized = CorePeerConfig(http_public_base_url=base_url).http_public_base_url
   if normalized is None:
     raise ValueError("deployed Peer HTTP base URL is required")
@@ -44,14 +39,12 @@ def _publication(base_url: str, paths: dict[str, str]) -> tuple[str, _Capability
     PeerHTTPInboundParameters(method="POST", url=normalized + path)
     .advertise(capability)
     .model_dump(mode="json")
-    for capability, path in sorted(paths.items())
+    for capability, path in sorted(CAPABILITY_PATHS.items())
   ]
 
 
-def expected_capability_snapshot(
-  base_url: str, paths: dict[str, str] = CAPABILITY_PATHS
-) -> _CapabilitySnapshot:
-  return _publication(base_url, paths)[1]
+def expected_capability_snapshot(base_url: str) -> _CapabilitySnapshot:
+  return _publication(base_url)[1]
 
 
 def published_capabilities(values: object) -> dict[str, dict[str, object]] | None:
@@ -117,7 +110,7 @@ def configure_peer_runtime(
   wait_seconds: float,
   total_wait_seconds: float = DEFAULT_TOTAL_WAIT_SECONDS,
 ) -> None:
-  normalized_url, expected = _publication(http_public_base_url, CAPABILITY_PATHS)
+  normalized_url, expected = _publication(http_public_base_url)
   progress = StartupProgress(wait_seconds, total_wait_seconds)
   with database_connection(database_url) as connection:
     while True:
