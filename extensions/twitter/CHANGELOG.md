@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.3 - 2026-12-31
+
+### Fixed
+
+- 向原件索引区分视频超限、媒体格式不符和上游响应异常，保持手动归档的 HTTP 错误契约。 (#source-diagnostics)
+
+
 ## 0.9.2 - 2026-12-31
 
 ### Fixed
