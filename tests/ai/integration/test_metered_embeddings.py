@@ -115,12 +115,25 @@ def test_prepaid_exact_scope_and_no_resend(async_runner, monkeypatch):
   async_runner.run(scenario())
 
 
-def test_invalid_receipt_does_not_release_money_or_log_body(async_runner, monkeypatch):
+@pytest.mark.parametrize(
+  "receipt",
+  [
+    {"error": "private input"},
+    {
+      "model": "cohere.embed-english-v3",
+      "data": [{"index": 0, "embedding": [1.0] * 1024}],
+      "usage": {"prompt_tokens": 1, "total_tokens": 1},
+    },
+  ],
+)
+def test_invalid_receipt_does_not_release_money_or_log_body(
+  async_runner, monkeypatch, receipt
+):
   tariff = replace(heroku._TARIFF, account=uuid4().hex, monthly_nano=51200)
   monkeypatch.setattr(heroku, "_TARIFF", tariff)
 
   async def send(*args, **kwargs):
-    return httpx.Response(200, json={"error": "private input"})
+    return httpx.Response(200, json=receipt)
 
   monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
@@ -150,6 +163,7 @@ def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
   async def send(client, request, **kwargs):
     assert request.headers["Authorization"] == "Bearer private-deployment-key"
     body = json.loads(request.content)
+    assert body["model"] == "cohere-embed-multilingual"
     inputs = body["input"]
     assert len(inputs) <= 96 and all(len(item.encode()) <= 480 for item in inputs)
     sent.append(body)
@@ -157,7 +171,7 @@ def test_managed_embedding_budget_and_batches(async_runner, monkeypatch):
     return httpx.Response(
       200,
       json={
-        "model": heroku.MODEL,
+        "model": "cohere.embed-multilingual-v3",
         "data": [{"index": i, "embedding": [1.0] * 1024} for i in range(len(inputs))],
         "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
       },
