@@ -2,13 +2,14 @@
 
 from collections.abc import Iterable
 import datetime
-import logging
 
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow
 from inkcre_core.schemas.info_base.block import BlockModel
 
-logger = logging.getLogger(__name__)
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
+
+logger = DiagnosticLogger(__name__)
 
 
 async def read_labels(

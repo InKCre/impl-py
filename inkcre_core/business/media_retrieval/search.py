@@ -14,6 +14,7 @@ from inkcre_core.business.ai.contracts import (
 from inkcre_core.business.ai.main import AIManager
 from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.schemas.media_retrieval import MediaCoverage, MediaReference
+from inkcre_core.schemas.pagination import DEFAULT_SEARCH_LIMIT
 from inkcre_core.schemas.feature_retrieval import FeatureQuery
 from inkcre_core.schemas.retrieval import (
   FeatureName,
@@ -22,7 +23,7 @@ from inkcre_core.schemas.retrieval import (
   MediaReasonEvidence,
 )
 from .features import Sample, extract, picture
-from .maintenance import original, read_samples
+from .maintenance import MediaReadError, original, read_samples
 
 
 class MediaSearchError(ValueError):
@@ -37,12 +38,24 @@ async def _profile(profile: int | None):
   return profiles[0]
 
 
-async def coverage(profile: int | None, block: int | None = None) -> MediaCoverage:
+async def coverage(
+  profile: int | None,
+  block: int | None = None,
+  *,
+  reason: str | None = None,
+  after_block: int | None = None,
+  limit: int = DEFAULT_SEARCH_LIMIT,
+) -> MediaCoverage:
   selected = await _profile(profile)
   assert selected.id is not None
   resolved = await original(block) if block else None
   async with media_uow() as repo:
-    return await repo.coverage(selected.id, resolved)
+    result = await repo.coverage(selected.id, resolved)
+    if reason is not None:
+      result.matching, result.next_after_block = await repo.targets_by_reason(
+        selected.id, reason, after_block, limit
+      )
+    return result
 
 
 async def _samples(
@@ -60,7 +73,7 @@ async def _samples(
       cached = await repo.reference(profile, block, request.at_ms or 0)
     if cached and not request.region and not fuse_text:
       return [Sample(f) for f in cached]
-    items = await read_samples(block)
+    items = await read_samples(block, profile)
     if request.region:
       visual = next((item for item in _nearest(items, request.at_ms) if item.jpeg), None)
       if not visual or not visual.jpeg:
@@ -68,6 +81,8 @@ async def _samples(
       return [await asyncio.to_thread(picture, visual.jpeg, region=request.region)]
     if items:
       return items
+  except MediaReadError as error:
+    raise MediaSearchError(f"Media reference read failed: {error}") from None
   except Exception:
     raise MediaSearchError("Invalid or unreadable media reference") from None
   raise MediaSearchError("No material for this reference")
@@ -104,6 +119,7 @@ async def prepare_media(request: FeatureQuery) -> MediaSignals:
   ref = request.reference
   block = await original(ref.block) if ref and ref.block else None
   samples = []
+  reference_error = None
   if ref:
     try:
       samples = _nearest(
@@ -115,7 +131,8 @@ async def prepare_media(request: FeatureQuery) -> MediaSignals:
         ),
         ref.at_ms,
       )
-    except MediaSearchError:
+    except MediaSearchError as error:
+      reference_error = str(error)
       # A text channel can still return evidence for an unreadable reference.
       if "words" not in request.features:
         raise
@@ -197,7 +214,7 @@ async def prepare_media(request: FeatureQuery) -> MediaSignals:
           dict(
             feature=mode,
             code=code,
-            message=f"Media feature {mode}: {code}",
+            message=reference_error or f"Media feature {mode}: {code}",
             retry_after=retry_after if code == "rate_limited" else None,
           )
         )

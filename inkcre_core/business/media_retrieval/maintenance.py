@@ -18,6 +18,12 @@ from inkcre_core.database_contract.jobs import EmbeddingMaintenanceOptions
 from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.persistence.semantic_retrieval.segments import Target
 from inkcre_core.schemas.ai import EmbeddingProfileModel
+from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.schemas.info_base.read_failure import (
+  DEFERRED_HTTP_REASONS,
+  ReadFailure,
+  is_read_failure,
+)
 from inkcre_core.schemas.media_retrieval import Feature
 
 from .features import Sample, extract
@@ -38,15 +44,25 @@ async def original(block: int) -> int:
     )
 
 
+class MediaReadError(ValueError):
+  """Safe reason for a failure before decoding."""
+
+
 class MediaDecodeError(ValueError):
   """The source was readable but its media cannot be decoded."""
 
 
-async def read_samples(block: int) -> list[Sample]:
-  blocks = await BlockService.get_many((block,))
-  if not blocks:
-    return []
-  media = await ResolverManager.get(blocks[0]).read_media()
+async def read_samples(block: int, profile: int) -> list[Sample]:
+  try:
+    blocks = await BlockService.get_many((block,))
+    if not blocks:
+      return []
+    media = await ResolverManager.get(blocks[0]).read_media()
+  except Exception as error:
+    reason = report_read_failure(
+      "media.read", error, entity=("block", block), profile=profile
+    )
+    raise MediaReadError(reason or ReadFailure.UNKNOWN) from None
   if not media:
     return []
   try:
@@ -58,11 +74,13 @@ async def read_samples(block: int) -> list[Sample]:
 async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int):
   assert target.block is not None and profile.id is not None
   try:
-    samples = await read_samples(target.block)
+    samples = await read_samples(target.block, profile.id)
   except MediaDecodeError:
     return [], "decode_failed", None, 0
-  except Exception:
-    return [], "source_failed", 3600, 0
+  except MediaReadError as error:
+    reason = str(error)
+    repeated = reason in DEFERRED_HTTP_REASONS and target.previous_reason == reason
+    return [], reason, 86400 if repeated else 3600, 0
   if not samples:
     return [], "unavailable", None, 0
   digests = [s.feature.digest for s in samples if s.jpeg]
@@ -143,7 +161,7 @@ async def maintain_media(
           issues.record(
             ("block", target.block),
             "failed"
-            if reason in ("failed", "decode_failed", "source_failed")
+            if reason in ("failed", "decode_failed") or is_read_failure(reason)
             else "unavailable",
             reason,
           )

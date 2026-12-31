@@ -616,6 +616,7 @@ async def test_filename_survives_a_failed_read_and_content_recovers_automaticall
 
   report = await automatic()
   assert report.failed == report.indexed == 1
+  assert report.diagnostics[0].reason == "source_timeout"
   assert (await coverage()).content_pending_count == 1
   assert await ids("观测报表") == [file.id]
   assert not await ids("private")

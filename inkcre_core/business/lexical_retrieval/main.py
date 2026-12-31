@@ -4,8 +4,7 @@ import asyncio
 import datetime
 import typing
 
-from aiohttp import ClientResponseError
-
+from inkcre_core.business.info_base.read_failure import report_read_failure
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -255,12 +254,9 @@ class LexicalRetrievalManager:
           continue
         except ProjectionUnavailable as error:
           issues.record(block_id, "unavailable", str(error))
-        except ClientResponseError as error:
-          # HTTP exceptions include the original (potentially signed) URL.
-          issues.record(block_id, "failed", f"http_{error.status}")
         except Exception as error:
-          logger.exception("Lexical projection failed", extra={"block": block_id})
-          issues.record(block_id, "failed", type(error).__name__)
+          reason = report_read_failure("lexical.project", error, entity=("block", block_id))
+          issues.record(block_id, "failed", reason or type(error).__name__)
         finally:
           # A candidate page holds every Block until it is fully consumed.
           block.release_hydrated_content()

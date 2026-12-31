@@ -9,10 +9,12 @@ from sqlmodel import col, select
 
 from inkcre_core.persistence.uow import unit_of_work
 from inkcre_core.schemas.ai import EmbeddingProfileModel
+from inkcre_core.schemas.info_base.read_failure import is_read_failure
 from inkcre_core.schemas.media_retrieval import (
   Feature,
   MediaCoverage,
   MediaSampleStatus,
+  MediaTargetStatus,
 )
 
 from inkcre_core.schemas.retrieval import FeatureName
@@ -97,7 +99,7 @@ class MediaRepository(SegmentRepository):
   ) -> bool:
     if not await self.finish(target, [], reason, retry):
       return False
-    if not features and reason == "source_failed":
+    if not features and is_read_failure(reason):
       # A failed reread must not lose previous paid or explicitly rejected samples.
       return True
     await self._session.execute(
@@ -171,6 +173,28 @@ class MediaRepository(SegmentRepository):
           for kind, state, at in positions
         ]
     return result
+
+  async def targets_by_reason(
+    self, profile: int, reason: str, after_block: int | None, limit: int
+  ) -> tuple[list[MediaTargetStatus], int | None]:
+    # An active claim uses due_at as its lease deadline, not the next retry.
+    rows = await self._session.execute(
+      text("""
+      SELECT block, CASE WHEN attempt IS NULL THEN due_at END AS retry_at,
+        attempt IS NOT NULL AS processing
+      FROM inkcre_internal.semantic_index_targets
+      WHERE profile=:profile AND reason=:reason AND block > :after_block
+      ORDER BY block LIMIT :lookahead
+    """),
+      {
+        "profile": profile,
+        "reason": reason,
+        "after_block": after_block or 0,
+        "lookahead": limit + 1,
+      },
+    )
+    page = [MediaTargetStatus.model_validate(row) for row in rows.mappings()]
+    return page[:limit], page[limit - 1].block if len(page) > limit else None
 
   async def reference(self, profile: int, block: int, at_ms: int) -> list[Feature]:
     rows = await self._session.execute(

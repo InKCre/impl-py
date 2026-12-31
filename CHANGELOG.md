@@ -4,6 +4,27 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.5 - 2026-12-31
+
+### Fixed
+
+- 原件读取失败保留 HTTP 状态以及网络、大小、格式等诊断。媒体索引状态支持按原因分页定位 Block 和重试时间，查询无需重读原件或调用模型。 (#source-diagnostics)
+
+
+## 0.40.4 - 2026-12-31
+
+### Fixed
+
+- 修正 MP4 动图被识别为音频的问题，媒体索引对重复的 HTTP 403、404 和 410 延长重试间隔并保留既有样本。 (#media-source-recovery)
+
+
+## 0.40.3 - 2026-12-31
+
+### Fixed
+
+- 分段语义索引写回时跳过并发更新中的目标，避免与词法补检、块和关系更新相互等待，保留同批其余结果。 (#semantic-target-locks)
+
+
 ## 0.40.2 - 2026-12-31
 
 ### Fixed

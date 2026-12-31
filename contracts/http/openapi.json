@@ -3444,6 +3444,54 @@
               ],
               "title": "Block"
             }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "List blocks with this failure reason from targets. No media is fetched.",
+              "title": "Reason"
+            },
+            "description": "List blocks with this failure reason from targets. No media is fetched."
+          },
+          {
+            "name": "after_block",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Block"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -6629,6 +6677,31 @@
           "duplicates": {
             "type": "integer",
             "title": "Duplicates"
+          },
+          "matching": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MediaTargetStatus"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matching"
+          },
+          "next_after_block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next After Block"
           }
         },
         "type": "object",
@@ -6810,6 +6883,37 @@
           "state"
         ],
         "title": "MediaSampleStatus"
+      },
+      "MediaTargetStatus": {
+        "properties": {
+          "block": {
+            "type": "integer",
+            "title": "Block"
+          },
+          "retry_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry At"
+          },
+          "processing": {
+            "type": "boolean",
+            "title": "Processing"
+          }
+        },
+        "type": "object",
+        "required": [
+          "block",
+          "retry_at",
+          "processing"
+        ],
+        "title": "MediaTargetStatus"
       },
       "NamedToolChoice": {
         "properties": {

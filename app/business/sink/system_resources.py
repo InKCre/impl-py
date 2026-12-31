@@ -28,7 +28,7 @@ from inkcre_core.business.source.job import (
 from inkcre_core.schemas.cron import CronModel
 from inkcre_core.schemas.info_base.query import PostgresInteger
 from inkcre_core.schemas.job import JobModel, JobStatus
-from inkcre_core.schemas.lexical_retrieval import DEFERRED_HTTP_REASONS
+from inkcre_core.schemas.info_base.read_failure import is_read_failure
 from inkcre_core.schemas.sink import SinkModel
 from inkcre_core.schemas.source import SourceModel
 
@@ -137,14 +137,16 @@ def _diagnostics(entries: object, *, lexical: bool) -> list[dict]:
         "unknown_resolver",
         "unsupported_lexical_text",
         "empty_label",
-        *DEFERRED_HTTP_REASONS,
+        "storage_unavailable",
       )
       reason = entry.get("reason")
       result.append(
         {
           **_ints(entry, "block"),
           "outcome": entry["outcome"],
-          "reason": reason if reason in known else "projection_failed",
+          "reason": reason
+          if reason in known or is_read_failure(reason)
+          else "projection_failed",
         }
       )
     if not lexical and entry.get("scope") in (

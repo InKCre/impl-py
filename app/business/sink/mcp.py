@@ -718,7 +718,7 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
 
     async def media_status(body: MediaStatusRequest, _: Context) -> CallToolResult:
       try:
-        status = await coverage(body.profile, body.block)
+        status = await coverage(**body.model_dump())
       except MediaSearchError as error:
         return _tool_error("invalid_arguments", str(error))
       return _tool_result(status.model_dump(mode="json", exclude_none=True))
@@ -731,7 +731,9 @@ class MCPSink(_MCPSink[MCPSinkConfig], sink_type="core.mcp.v1", config_cls=MCPSi
       invalid=lambda _: _tool_error("invalid_arguments", "Invalid media status parameters"),
       description=(
         "Inspect media coverage without calling AI. Pass block to see the archived "
-        "original and frame or sound window states. Rejected frames keep local evidence."
+        "original and frame or sound window states. Rejected frames keep local evidence. "
+        "Or pass a failure reason from targets to list matching blocks and retry times. "
+        "Continue with after_block=next_after_block, keeping the same profile and reason."
       ),
     )
     server.add_model_tool(

@@ -9,6 +9,7 @@ import datetime
 import math
 import typing
 
+from inkcre_core.business.info_base.read_failure import report_read_failure
 from inkcre_core.libs.obsrv.main import DiagnosticLogger
 from inkcre_core.business.ai import AIManager, requirements
 from inkcre_core.business.deployment_config import DeploymentConfig
@@ -475,10 +476,10 @@ class SemanticRetrievalManager:
             issues.record((kind, cursor), "unavailable", str(error))
             continue
           except Exception as error:
-            logger.exception(
-              "Semantic projection failed", extra={"entity_type": kind, "entity": cursor}
+            reason = report_read_failure(
+              "semantic.project", error, entity=(kind, cursor), profile=profile.id
             )
-            issues.record((kind, cursor), "failed", type(error).__name__)
+            issues.record((kind, cursor), "failed", reason or type(error).__name__)
             continue
           batch.append(_Candidate(kind, cursor, text))
           remaining -= 1

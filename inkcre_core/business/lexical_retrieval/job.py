@@ -7,8 +7,8 @@ from inkcre_core.context import current_core
 from inkcre_core.persistence.job.uow import job_uow
 from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow
 from inkcre_core.schemas.job import JobModel, JobStatus
+from inkcre_core.schemas.info_base.read_failure import DEFERRED_HTTP_REASONS
 from inkcre_core.schemas.lexical_retrieval import (
-  DEFERRED_HTTP_REASONS,
   LexicalMaintenanceJobParameters,
   LexicalMaintenanceOptions,
 )

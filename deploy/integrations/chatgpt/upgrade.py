@@ -1,4 +1,4 @@
-"""Upgrade a personal Heroku deployment to the current stable Core release."""
+"""Upgrade a personal Heroku deployment to the current stable Python App release."""
 
 import argparse
 from collections.abc import Generator
@@ -9,16 +9,24 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
-from urllib.parse import parse_qsl, unquote, urlsplit
-from uuid import uuid4
 
 from scripts.startup_progress import DEFAULT_TOTAL_WAIT_SECONDS
+
+from .checks import (
+  ACTIVE_JOBS,
+  CONTRACT,
+  RUNTIME_LOGIN,
+  UpgradeError,
+  contract_status,
+  require,
+)
+from .database import NeonProject, PostgresTarget
+from .heroku_release import HerokuApp
 
 ROOT = Path(__file__).resolve().parents[3]
 INTEGRATION = Path(__file__).resolve().parent
@@ -79,78 +87,10 @@ TRANSFER_ERRORS = (
     True,
   ),
 )
-CONTRACT = {
-  "database": "ok",
-  "migration": "ok",
-  "roles": "ok",
-  "privileges": "ok",
-  "catalog": "ok",
-  "seed": "not_required",
-}
-RUNTIME_LOGIN = """
-from app.database_contract.connection import database_connection
-from app.database_contract.constants import CORE_RUNTIME_ROLE
-
-with database_connection() as connection, connection.cursor() as cursor:
-  cursor.execute("SET TRANSACTION READ ONLY")
-  cursor.execute("SELECT current_user")
-  print("ok" if cursor.fetchone()[0] == CORE_RUNTIME_ROLE else "wrong role")
-"""
-ACTIVE_JOBS = """
-from app.database_contract.connection import database_connection
-from app.database_contract.constants import PROTOCOL_SCHEMA
-from psycopg import sql
-
-with database_connection() as connection, connection.cursor() as cursor:
-  cursor.execute("SET TRANSACTION READ ONLY")
-  cursor.execute("SET LOCAL statement_timeout = '10s'")
-  cursor.execute(sql.SQL(
-    "SELECT EXISTS (SELECT 1 FROM {}.jobs WHERE status IN ('pending', 'running'))"
-  ).format(sql.Identifier(PROTOCOL_SCHEMA)))
-  print("active" if cursor.fetchone()[0] else "idle")
-"""
-
-
-class UpgradeError(Exception):
-  pass
-
-
-def require(condition, message):
-  if not condition:
-    raise UpgradeError(message)
 
 
 def now():
   return datetime.now(UTC)
-
-
-def database_identity(value, *, neon=False):
-  url = urlsplit(value)
-  require(
-    url.scheme in {"postgres", "postgresql", "postgresql+psycopg"}
-    and url.username
-    and url.hostname
-    and url.path.startswith("/")
-    and len(url.path) > 1
-    and not {"host", "hostaddr", "port", "dbname", "service", "user"}.intersection(
-      key for key, _ in parse_qsl(url.query, keep_blank_values=True)
-    ),
-    "Expected a PostgreSQL URL with an explicit host and database.",
-  )
-  first, dot, remainder = url.hostname.partition(".")
-  return (
-    first.removesuffix("-pooler") + dot + remainder if neon else url.hostname,
-    url.port or 5432,
-    unquote(url.path[1:]),
-  )
-
-
-def contract_status(report):
-  return {
-    name: component["status"]
-    for name, component in report.items()
-    if isinstance(component, dict) and "status" in component
-  }
 
 
 def write_receipt(path, receipt):
@@ -200,15 +140,17 @@ class Upgrade:
       PDM_VENV_IN_PROJECT="true",
       INKCRE_ENV_FILE="",
     )
-    self.registry = f"registry.heroku.com/{args.app}/web"
-    self.target = args.neon_project or f"postgresql://{args.postgres_target}"
-    self.neon = f"/projects/{args.neon_project}" if args.neon_project else None
+    self.host = HerokuApp(args.app, self.run)
+    self.database = (
+      NeonProject(args.neon_project, self.read_json)
+      if args.neon_project
+      else PostgresTarget(args.postgres_target)
+    )
     self.stage = "initialization"
     self.completed = "none"
-    self.registry_status = "unchanged"
+    self.transfer_status = "unchanged"
     self.release_status = "unchanged"
     self.catalog_status = "unchanged"
-    self.recovery = None
     self.previous = None
     self.failure_log = None
 
@@ -233,9 +175,7 @@ class Upgrade:
         OWNER_URL: database_url,
         "PGCONNECT_TIMEOUT": "10",
       }
-      host = urlsplit(database_url).hostname or ""
-      # Neon's pooler rejects startup options; the process timeout still applies.
-      if not host.partition(".")[0].endswith("-pooler"):
+      if self.database.supports_options(database_url):
         env["PGOPTIONS"] = "-c statement_timeout=30000"
     try:
       result = subprocess.run(  # noqa: S603
@@ -309,9 +249,6 @@ class Upgrade:
   def read_json(self, *command, **kwargs):
     return json.loads(self.output(*command, **kwargs))
 
-  def heroku(self, *command, **kwargs):
-    return self.output("heroku", *command, "--app", self.args.app, **kwargs)
-
   def digest(self, image, *, pulling=False):
     command = (*MANIFEST_INSPECT, "{{.Manifest.Digest}}", image)
     result = (
@@ -334,13 +271,14 @@ class Upgrade:
       *MANIFEST_INSPECT, '{{index .Image.Config.Labels "' + REVISION_LABEL + '"}}', base
     )
     require(
-      re.fullmatch(r"[0-9a-f]{40}", revision), "Core image has no valid source revision."
+      re.fullmatch(r"[0-9a-f]{40}", revision),
+      "Python App image has no valid source revision.",
     )
     require(
       self.digest(f"{CORE}:stable") == self.digest(f"{CORE}:{revision}") == digest,
-      "Version, stable and source SHA must resolve to the same Core manifest.",
+      "Version, stable and source SHA must resolve to the same Python App manifest.",
     )
-    print(f"Core {self.args.version} {revision} {digest}", flush=True)
+    print(f"Python App {self.args.version} {revision} {digest}", flush=True)
     return revision, base
 
   def source(self, revision, directory):
@@ -368,7 +306,7 @@ class Upgrade:
       and config["Labels"].get(REVISION_LABEL) == revision
       and config["Labels"].get(BASE_LABEL) == base
       and re.fullmatch(DIGEST, image["Id"]),
-      "Image is not the linux/amd64 ChatGPT composition for this Core revision and digest.",
+      "Expected the linux/amd64 ChatGPT image for this Python App revision and digest.",
     )
     return image["Id"]
 
@@ -380,17 +318,17 @@ class Upgrade:
         "bash",
         str(INTEGRATION / "build.sh"),
         base,
-        self.registry,
+        self.host.registry,
         str(checkout / INTEGRATION.relative_to(ROOT)),
         timeout=1800,
       )
-      local_id = self.image(self.registry, revision, base)
-      self.registry_status = "push attempted"
+      local_id = self.image(self.host.registry, revision, base)
+      self.transfer_status = "push attempted"
       # Uploaded layers are kept, so another push resumes after a network failure.
-      self.run_transfer("push", "docker", "push", self.registry, timeout=1800)
-    digest = self.digest(self.registry, pulling=True)
+      self.run_transfer("push", "docker", "push", self.host.registry, timeout=1800)
+    digest = self.digest(self.host.registry, pulling=True)
     # Resolve the remote descriptor before pulling to avoid inspecting the local tag.
-    pinned = f"{self.registry}@{digest}"
+    pinned = f"{self.host.registry}@{digest}"
     self.run_transfer(
       "pull", "docker", "pull", "--platform", "linux/amd64", pinned, timeout=900
     )
@@ -399,11 +337,11 @@ class Upgrade:
       require(
         remote_id == local_id, "Registry composition differs from the locally built image."
       )
-      self.registry_status = f"pushed {digest}"
-    print(f"Heroku composition {digest}", flush=True)
+      self.transfer_status = f"pushed {digest}"
+    print(f"{self.host.name} composition {digest}", flush=True)
     return digest
 
-  def database(
+  def run_database(
     self, checkout: Path, url: str, *command: str, allow_failure: bool = False
   ) -> subprocess.CompletedProcess[str]:
     return self.run(
@@ -416,37 +354,18 @@ class Upgrade:
       allow_failure=allow_failure,
     )
 
-  def database_parent(self, checkout):
-    app_url = self.heroku("config:get", "DATABASE_URL")
-    identity = database_identity(self.owner_url, neon=bool(self.neon))
-    require(
-      identity == database_identity(app_url, neon=bool(self.neon)),
-      "The local owner URL and the Heroku runtime URL target different databases.",
-    )
-    if self.neon:
-      endpoints = self.read_json("neonctl", "api", f"{self.neon}/endpoints")["endpoints"]
-      parents = {item["branch_id"] for item in endpoints if item["host"] == identity[0]}
-      require(
-        len(parents) == 1,
-        "The target database endpoint is not uniquely in this Neon project.",
-      )
-      parent = parents.pop()
-    else:
-      host, port, name = identity
-      require(
-        self.args.postgres_target == f"{host}:{port}/{name}",
-        "Expected PostgreSQL target does not match the owner and runtime URLs.",
-      )
-      parent = None
-    probe = self.database(checkout, app_url, "-c", RUNTIME_LOGIN, allow_failure=True)
+  def check_database_target(self, checkout):
+    app_url = self.host.database_url()
+    identity = self.database.resolve(self.owner_url, app_url)
+    probe = self.run_database(checkout, app_url, "-c", RUNTIME_LOGIN, allow_failure=True)
     require(
       probe.returncode == 0 and probe.stdout.strip() == "ok",
-      "Heroku runtime database login or current_user verification failed.",
+      "Application runtime database login or current_user verification failed.",
     )
-    return parent
+    return identity
 
   def readiness(self, checkout):
-    result = self.database(
+    result = self.run_database(
       checkout,
       self.owner_url,
       "scripts/container.py",
@@ -480,7 +399,7 @@ class Upgrade:
     return False
 
   def gate(self, checkout: Path) -> None:
-    jobs = self.database(checkout, self.owner_url, "-c", ACTIVE_JOBS)
+    jobs = self.run_database(checkout, self.owner_url, "-c", ACTIVE_JOBS)
     require(jobs.stdout.strip() == "idle", "Target database has pending or running Jobs.")
     current = now()
     midnight = current.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -491,108 +410,15 @@ class Upgrade:
       "Inside the protected window around 00:00 or 12:00 UTC.",
     )
 
-  def backup(self, parent):
-    name = f"core-upgrade-{now():%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-    expires = (now() + timedelta(days=7)).isoformat(timespec="seconds")
-    self.recovery = f"{name} (creation not confirmed)"
-    result = self.read_json(
-      "neonctl",
-      "api",
-      f"{self.neon}/branches",
-      "--method",
-      "POST",
-      "--data",
-      json.dumps({"branch": {"name": name, "parent_id": parent, "expires_at": expires}}),
-    )
-    branch_id = result["branch"]["id"]
-    require(re.fullmatch(r"br-[a-z0-9-]+", branch_id), "Invalid recovery branch ID.")
-    self.recovery = f"{name} ({branch_id}, expires {expires})"
-    deadline = time.monotonic() + 45
-    for operation in result["operations"]:
-      while operation["status"] != "finished":
-        require(
-          operation["status"] in {"scheduling", "running"} and time.monotonic() < deadline,
-          "Neon did not complete the recovery branch operation.",
-        )
-        operation_id = operation["id"]
-        require(re.fullmatch(r"[a-z0-9-]+", operation_id), "Invalid Neon operation ID.")
-        time.sleep(2)
-        operation = self.read_json(
-          "neonctl", "api", f"{self.neon}/operations/{operation_id}", timeout=15
-        )["operation"]
-    path = f"{self.neon}/branches/{branch_id}"
-    saved = self.read_json("neonctl", "api", path)["branch"]
-    endpoints = self.read_json("neonctl", "api", f"{path}/endpoints")["endpoints"]
-    require(
-      saved["name"] == name
-      and saved["parent_id"] == parent
-      and datetime.fromisoformat(saved["expires_at"]) == datetime.fromisoformat(expires)
-      and endpoints == [],
-      "Neon did not confirm the compute-free recovery branch and seven-day expiration.",
-    )
-
-  def release_state(self):
-    deadline = time.monotonic() + 180
-    while True:
-      releases = sorted(
-        json.loads(self.heroku("releases", "--json", "--num", "100")),
-        key=lambda release: release["version"],
-        reverse=True,
-      )
-      require(releases, "Heroku returned no release records.")
-      latest = releases[0]
-      if latest["status"] != "pending":
-        break
-      require(time.monotonic() < deadline, "Heroku release is still pending.")
-      time.sleep(3)
-    current = [row for row in releases if row["current"]]
-    require(
-      len(current) == 1
-      and current[0]["status"] == "succeeded"
-      and latest["status"] in {"succeeded", "failed", "expired"},
-      "Could not identify the active successful Heroku release.",
-    )
-    return latest["version"], latest["status"], current[0]["version"]
-
-  def chatgpt(self, action: str, *options: str, timeout: int = 90) -> None:
-    self.run(
-      sys.executable,
-      "-m",
-      "deploy.integrations.chatgpt.heroku",
-      action,
-      "--app",
-      self.args.app,
-      *options,
-      timeout=timeout,
-    )
-
-  def verify(self, version: int) -> None:
-    with self.step("ChatGPT verification"):
-      self.chatgpt(
-        "verify",
-        "--total-wait-seconds",
-        str(self.args.total_wait_seconds),
-        "--release",
-        str(version),
-        timeout=self.args.total_wait_seconds + 90,
-      )
-      require(
-        self.release_state()[2] == version, "Heroku release changed during verification."
-      )
-      print(
-        f"ChatGPT and enabled Extensions verified on {self.args.app}, release v{version}.",
-        flush=True,
-      )
-
   def deploy(self, receipt_path):
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
     if receipt:
       self.start("previous release state")
-      self.recovery = receipt["recovery"]
+      self.database.recovery = receipt["recovery"]
       self.previous = receipt["before"]
       self.catalog_status = receipt["catalog"]
       self.release_status = "unknown"
-      latest, status, active = self.release_state()
+      latest, status, active = self.host.release_state()
       target = receipt["after"]
       if target is None:
         expected = receipt.get("expected", receipt["before"] + 1)
@@ -611,13 +437,14 @@ class Upgrade:
         if version is None:
           source = self.output("git", "show", f"{receipt['revision']}:pyproject.toml")
           version = tomllib.loads(source)["project"]["version"]
-        if version == self.args.version and receipt["project"] == self.target:
-          self.verify(active)
+        if version == self.args.version and receipt["project"] == self.database.key:
+          with self.step("ChatGPT verification"):
+            self.host.verify(active, self.args.total_wait_seconds)
           return
-      self.recovery = self.previous = None
+      self.database.recovery = self.previous = None
       self.release_status = self.catalog_status = "unchanged"
 
-    with self.step("Core image identity"):
+    with self.step("Python App image identity"):
       revision, base = self.revision()
     require(self.owner_url, f"Set {OWNER_URL} in the local process environment.")
     with tempfile.TemporaryDirectory(prefix="inkcre-chatgpt-") as scratch:
@@ -626,7 +453,7 @@ class Upgrade:
         registry_digest = self.transfer(checkout, revision, base)
 
       with self.step("local database contract"):
-        self.chatgpt("preflight")
+        self.host.preflight()
         self.run(
           "pdm",
           "install",
@@ -637,7 +464,7 @@ class Upgrade:
           cwd=checkout,
           timeout=900,
         )
-        parent = self.database_parent(checkout)
+        identity = self.check_database_target(checkout)
         if not self.readiness(checkout):
           require(
             self.args.reconcile_builtins,
@@ -645,90 +472,88 @@ class Upgrade:
           )
           self.gate(checkout)
           self.catalog_status = "reconciliation attempted"
-          self.database(
+          self.run_database(
             checkout, self.owner_url, "scripts/container.py", "db", "reconcile-builtins"
           )
           self.catalog_status = "reconciled"
           require(self.readiness(checkout), "Catalog still differs after reconciliation.")
 
       with self.step("release gate"):
-        state = self.release_state()
+        state = self.host.release_state()
         latest, _, previous = state
         require(
-          self.digest(self.registry) == registry_digest, "Heroku registry tag changed."
+          self.digest(self.host.registry) == registry_digest,
+          "Application registry tag changed.",
         )
         require(
-          self.database_parent(checkout) == parent,
+          self.check_database_target(checkout) == identity,
           "The target database changed during preflight.",
         )
         self.gate(checkout)
 
-      if self.neon:
-        with self.step("Neon recovery branch"):
-          self.backup(parent)
+      if self.database.backup is not None:
+        with self.step("database recovery point"):
+          self.database.backup(identity, now())
 
-      with self.step("Heroku release"):
+      with self.step(f"{self.host.name} release"):
         # Preflight can run into the protected window.
-        require(self.release_state() == state, "Heroku release changed before switching.")
         require(
-          self.digest(self.registry) == registry_digest, "Heroku registry tag changed."
+          self.host.release_state() == state,
+          "Application release changed before switching.",
+        )
+        require(
+          self.digest(self.host.registry) == registry_digest,
+          "Application registry tag changed.",
         )
         self.gate(checkout)
         self.previous = previous
         receipt = {
           "revision": revision,
           "version": self.args.version,
-          "project": self.target,
+          "project": self.database.key,
           "expected": latest + 1,
           "before": previous,
           "after": None,
-          "recovery": self.recovery,
+          "recovery": self.database.recovery,
           "catalog": self.catalog_status,
         }
         write_receipt(receipt_path, receipt)
         self.release_status = "unknown"
-        self.heroku("container:release", "web", timeout=300, allow_failure=True)
-        newest, status, current = self.release_state()
+        self.host.release()
+        newest, status, current = self.host.release_state()
         require(
-          newest == receipt["expected"], "Could not confirm a single new Heroku release."
+          newest == receipt["expected"],
+          "Could not confirm a single new application release.",
         )
         if status != "succeeded":
           receipt_path.unlink()
           self.release_status = f"unchanged (v{current}); release v{newest} {status}"
-          raise UpgradeError(f"Heroku release {status}.")
-        require(current == newest, "The new Heroku release is not active.")
+          raise UpgradeError(f"{self.host.name} release {status}.")
+        require(current == newest, "The new application release is not active.")
         self.release_status = f"released v{current}"
         write_receipt(receipt_path, {**receipt, "after": current})
 
-      self.verify(current)
+      with self.step("ChatGPT verification"):
+        self.host.verify(current, self.args.total_wait_seconds)
 
   def report(self):
     print(
-      f"Last completed: {self.completed}. Heroku: {self.release_status}. "
-      f"Registry: {self.registry_status}. Database catalog: {self.catalog_status}.",
+      f"Last completed: {self.completed}. {self.host.name}: {self.release_status}. "
+      f"Registry: {self.transfer_status}. Database catalog: {self.catalog_status}.",
       flush=True,
     )
-    if self.recovery:
-      print(f"Neon recovery: {self.recovery}", flush=True)
+    if self.database.recovery:
+      print(f"Database recovery: {self.database.recovery}", flush=True)
     if self.previous is not None:
       print(
-        "Heroku rollback: "
-        + shlex.join(
-          [
-            "heroku",
-            "releases:rollback",
-            f"v{self.previous}",
-            "--app",
-            self.args.app,
-          ]
-        ),
+        f"{self.host.name} rollback: {self.host.rollback_command(self.previous)}",
         flush=True,
       )
 
 
 def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("version", help="Stable Core version, e.g. 0.30.0")
+  parser.add_argument("version", help="Stable Python App version, e.g. 0.30.0")
   parser.add_argument("--app", required=True, help="Heroku app name")
   target = parser.add_mutually_exclusive_group(required=True)
   target.add_argument("--neon-project", help="Neon project ID")
@@ -745,7 +570,7 @@ def main(argv=None):
   parser.add_argument(
     "--skip-push",
     action="store_true",
-    help="Reuse a verified composition in the Heroku registry",
+    help="Reuse a verified composition in the Application registry",
   )
   parser.add_argument(
     "--transfer-retry-seconds",
@@ -795,17 +620,8 @@ def main(argv=None):
       "Supply a version X.Y.Z, valid app and project IDs, and a window of 1–359 minutes."
     )
 
+  upgrade = Upgrade(args)
   if args.plan:
-    destination = (
-      f"Neon project {args.neon_project}"
-      if args.neon_project
-      else f"PostgreSQL {args.postgres_target}"
-    )
-    recovery = (
-      "Create and read back a compute-free Neon branch expiring in seven days."
-      if args.neon_project
-      else "Direct PostgreSQL, no automatic recovery branch."
-    )
     transfer = (
       "verify pushed composition"
       if args.skip_push
@@ -817,17 +633,16 @@ def main(argv=None):
       else "read-only contract"
     )
     print(
-      f"Plan for {args.app}, Core {args.version}, {destination}:\n"
+      f"Plan for {args.app}, Python App {args.version}, {upgrade.database.description}:\n"
       f"1. Match version/stable/source SHA manifests and OCI revision.\n"
       f"2. {transfer}.\n"
       f"3. Preflight the matching local source and database ({catalog}).\n"
       f"4. Require no active Jobs and avoid 00:00/12:00 UTC by {args.block_minutes} min.\n"
-      f"5. {recovery}\n"
+      f"5. {upgrade.database.recovery_plan}\n"
       "6. Release web, verify ChatGPT and print recovery information."
     )
     return 0
 
-  upgrade = Upgrade(args)
   try:
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (args.state_dir / f"{args.app}.lock").open("a") as lock:

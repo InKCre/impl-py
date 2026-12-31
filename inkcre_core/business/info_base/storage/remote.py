@@ -14,10 +14,17 @@ from .external import ExternalWritableStorage, serialize_uuid_pointer
 from .http import check_storage_size, read_response_bytes
 
 
+class RemoteObjectNotFound(LookupError):
+  """Keep the storage lookup contract and the HTTP response code."""
+
+  status = 404
+
+
 class StorageRequestError(OSError):
   """A remote storage rejected an operation."""
 
   def __init__(self, method: str, status: int):
+    self.status = status
     super().__init__(f"Storage {method} failed with HTTP {status}")
 
 
@@ -30,7 +37,7 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
   async def get_raw_content(self, block_content: str) -> bytes:
     async with self._request("GET", block_content) as response:
       if response.status == 404:
-        raise LookupError(f"Storage object {block_content} not found")
+        raise RemoteObjectNotFound("Storage object not found")
       if response.status != 200:
         raise StorageRequestError("GET", response.status)
       return await read_response_bytes(response, self._config.max_bytes)

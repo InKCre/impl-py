@@ -23,7 +23,11 @@ class Target:
   body: str | None
   other_label: str | None
   cached: list[bytes]
-  retry: bool
+  previous_reason: str | None
+
+  @property
+  def retry(self) -> bool:
+    return self.previous_reason == "failed"
 
 
 @dataclass(frozen=True)
@@ -92,7 +96,7 @@ class SegmentRepository(Repository):
         e.label AS other_label,
         ARRAY(SELECT fingerprint FROM inkcre_internal.semantic_segments
               WHERE target = c.id) AS cached,
-        c.reason IS NOT DISTINCT FROM 'failed' AS retry
+        c.reason
       FROM claimed c
       LEFT JOIN inkcre.relations r ON r.id = c.relation
       JOIN inkcre.blocks b ON b.id = coalesce(c.block, r.from_)
@@ -129,8 +133,9 @@ class SegmentRepository(Repository):
     reason: str | None,
     retry_seconds: int | None = None,
   ) -> bool:
-    # CAS and writes share a transaction. A concurrent mutation either cancels
-    # our lease first, or marks the freshly written passages stale on commit.
+    # A writer can invalidate several targets in a different order from this
+    # batch. Never wait for it while holding another target. On commit its
+    # trigger requeues the changed target. On rollback the existing lease expires.
     changed = await self._session.execute(
       text("""
       UPDATE inkcre_internal.semantic_index_targets SET
@@ -138,7 +143,11 @@ class SegmentRepository(Repository):
         indexed_at = CASE WHEN CAST(:reason AS text) IS NULL THEN statement_timestamp()
                           ELSE indexed_at END,
         due_at = statement_timestamp() + CAST(:retry AS integer) * interval '1 second'
-      WHERE id = :id AND attempt = :attempt AND profile IN (
+      WHERE id = (
+        SELECT t.id FROM inkcre_internal.semantic_index_targets t
+        WHERE t.id = :id AND t.attempt = :attempt
+        FOR NO KEY UPDATE SKIP LOCKED
+      ) AND profile IN (
         SELECT p.id FROM inkcre.embedding_profiles p
         JOIN inkcre.ai_models m ON m.id = p.ai_model AND m.enabled
         JOIN inkcre.ai_providers a ON a.id = m.provider AND a.enabled

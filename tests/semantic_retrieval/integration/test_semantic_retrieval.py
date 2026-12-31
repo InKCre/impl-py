@@ -617,3 +617,41 @@ async def test_expired_claim_cannot_replace_a_new_attempt(segmented_profile):
     assert not await repo.finish(old, [], None)
     assert await repo.finish(new, [], "rate_limited", 60)
     assert profile not in await repo.pending()
+
+
+async def test_semantic_writeback_skips_a_concurrent_lexical_change(segmented_profile):
+  import asyncio
+
+  from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
+
+  profile = segmented_profile
+  ids = seed_block_ids((ALPHA, "beta"))
+  async with segment_uow() as repo:
+    claimed = await repo.claim(profile, 100)
+    stable, changing = sorted((t for t in claimed if t.block in ids), key=lambda t: t.id)
+  with TestSession() as writer:
+    # The lexical trigger invalidates this lease while holding the target row.
+    writer.connection().execute(
+      sqlalchemy.text("""
+        INSERT INTO inkcre.block_lexical_records
+          (block, label, text, projected_block_updated_at, search_vector)
+        SELECT id, 'updated', 'new', updated_at, to_tsvector('simple', 'new')
+        FROM inkcre.blocks WHERE id=:id
+      """),
+      {"id": changing.block},
+    )
+    async with segment_uow() as repo:
+      assert await repo.finish(stable, [], None)
+      # Waiting here would let a writer touching the same pair in reverse
+      # order deadlock the entire batch.
+      async with asyncio.timeout(5):
+        assert not await repo.finish(changing, [], None)
+    writer.commit()
+  async with segment_uow() as repo:
+    fresh = await repo.claim(profile, 100)
+    assert all(t.id != stable.id for t in fresh)
+    replacement = next(t for t in fresh if t.id == changing.id)
+    assert replacement.attempt != changing.attempt
+    assert replacement.label == "updated"
+    assert not await repo.finish(changing, [], None)
+    assert await repo.finish(replacement, [], None)

@@ -10,7 +10,7 @@ from inkcre_core.schemas.info_base.storage import StorageID
 from inkcre_core.schemas.job import JobModel
 
 from . import TwitterExtensionConfig
-from .media_storage import _download_url, save_captured_media
+from .media_storage import _download_urls, save_captured_media
 from .model import TwitterMedia
 
 
@@ -66,7 +66,7 @@ async def enqueue_media_collection(
   target = TwitterExtensionConfig.model_validate(installed.config).media_storage_id
   if target is None:
     return
-  candidates = sorted({block_ids[item.id] for item in media if _download_url(item)})
+  candidates = sorted({block_ids[item.id] for item in media if _download_urls(item)})
   if candidates:
     parameters = MediaCollectionParameters(
       media_block_ids=candidates, target_storage_id=target

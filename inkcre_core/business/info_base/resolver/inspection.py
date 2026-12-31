@@ -40,6 +40,16 @@ def detect_media_type(content: bytes) -> str | None:
   """Detect byte signatures, distinguishing Office packages by their ZIP directory."""
   if not content:
     return None
+  # Some fragmented MP4s start with two zero bytes. The short Sounder
+  # signature wins in puremagic even when ftyp explicitly advertises MP4.
+  if content[4:12] == b"ftypiso5":
+    end = int.from_bytes(content[:4], "big")
+    if (
+      20 <= end <= len(content)
+      and end % 4 == 0
+      and any(content[i : i + 4] in (b"mp41", b"mp42") for i in range(16, end, 4))
+    ):
+      return "video/mp4"
   try:
     detected = puremagic.from_string(content, mime=True)
   except puremagic.PureError:

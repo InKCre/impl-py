@@ -8,7 +8,8 @@ from typing import TypedDict
 
 import pytest
 
-from deploy.integrations.chatgpt import upgrade
+from deploy.integrations.chatgpt import database, heroku_release, upgrade
+from deploy.integrations.chatgpt.database import NeonProject, PostgresTarget
 
 
 class Release(TypedDict):
@@ -147,6 +148,7 @@ class Services:
     if tool == "heroku":
       return args[0], self.heroku(args[0])
     if tool == "neonctl":
+      assert self.case != "direct"
       return self.neon(args)
     if tool == "docker":
       revision = "a" * 40
@@ -176,7 +178,7 @@ class Services:
   def heroku(self, action: str) -> str:
     if action == "config:get":
       if self.case == "direct":
-        return "postgres://core:runtime-secret@db.example:11274/inkcre"
+        return "postgres://core:runtime-secret@db-pooler.example:11274/inkcre"
       url = "postgres://core:runtime-secret@ep-test-pooler.region.neon.tech/db"
       return url + "-other" if self.case == "wrong-db" else url
     current = self.releases[0]
@@ -228,11 +230,9 @@ def services(tmp_path, monkeypatch):
     "MIGRATION_DATABASE_URL", "postgres://owner:owner-secret@ep-test.region.neon.tech/db"
   )
   monkeypatch.setattr(upgrade.subprocess, "run", services.run)
-  monkeypatch.setattr(
-    upgrade,
-    "time",
-    SimpleNamespace(sleep=services.delays.append, monotonic=services.monotonic),
-  )
+  clock = SimpleNamespace(sleep=services.delays.append, monotonic=services.monotonic)
+  for module in (database, heroku_release, upgrade):
+    monkeypatch.setattr(module, "time", clock)
   monkeypatch.setattr(upgrade, "now", lambda: datetime(2026, 12, 25, 9, tzinfo=UTC))
   return services
 
@@ -284,7 +284,7 @@ def test_upgrade_orders_transfer_contract_and_recent_backup(services, capsys):
 
 def test_direct_postgres_checks_identity_and_reuses_verification(services, monkeypatch):
   services.case = "direct"
-  target = "db.example:11274/inkcre"
+  target = "db-pooler.example:11274/inkcre"
   monkeypatch.setenv("MIGRATION_DATABASE_URL", f"postgres://owner:owner-secret@{target}")
   args = [
     "0.30.0",
@@ -305,11 +305,21 @@ def test_direct_postgres_checks_identity_and_reuses_verification(services, monke
   assert log.count("verify") == 2
 
 
-def test_direct_postgres_keeps_pooler_suffix():
-  assert (
-    upgrade.database_identity("postgres://user@db-pooler.example/test")[0]
-    == "db-pooler.example"
+def test_pooler_alias_and_option_exception_belong_only_to_neon():
+  pooled = "postgres://user@db-pooler.example/test"
+  direct = "postgres://user@db.example/test"
+  target = PostgresTarget("db-pooler.example:5432/test")
+  assert target.resolve(pooled, pooled) == ("db-pooler.example", 5432, "test")
+  assert target.supports_options(pooled)
+  with pytest.raises(upgrade.UpgradeError):
+    target.resolve(direct, pooled)
+
+  project = NeonProject(
+    "example", lambda *_: {"endpoints": [{"host": "db.example", "branch_id": "br-live"}]}
   )
+  assert project.resolve(direct, pooled) == "br-live"
+  assert not project.supports_options(pooled)
+  assert project.supports_options(direct)
 
 
 def test_plan_runs_no_external_commands_and_creates_no_state(services, monkeypatch):

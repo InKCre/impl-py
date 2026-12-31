@@ -519,3 +519,122 @@ def test_cross_modal_features_are_composable_over_http_and_mcp(
     == 120000
   )
   assert len(calls) == before
+
+
+def test_source_http_backoff_tracks_current_pointer_and_status(
+  graph, async_runner, monkeypatch, caplog
+):
+  import aiohttp
+  from typing import cast
+
+  pid, _, ids = graph
+  block = ids[0]
+  status = 404
+
+  async def missing(self):
+    raise aiohttp.ClientResponseError(
+      cast(aiohttp.RequestInfo, None), (), status=status, message="signed-url-hidden"
+    )
+
+  # A broken log handler must not turn a missing file into an unclassified retry.
+  reported = []
+
+  def broken(record):
+    if getattr(record, "operation", None) == "media.read":
+      reported.append(record.reason)
+      raise RuntimeError("log backend is down")
+
+  monkeypatch.setattr(caplog.handler, "emit", broken)
+  monkeypatch.setattr(ImageResolver, "read_media", missing)
+  for status, reason, hours in (
+    (404, "http_404", 1),
+    (404, "http_404", 24),
+    (403, "http_403", 1),
+    (403, "http_403", 24),
+    (401, "http_401", 1),
+    (429, "http_429", 1),
+    (503, "http_503", 1),
+    (410, "http_410", 1),
+    (410, "http_410", 24),
+  ):
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("""
+        UPDATE inkcre_internal.semantic_index_targets
+        SET due_at=now()-interval '1 day' WHERE profile=:pid AND block=:b
+      """),
+        {"pid": pid, "b": block},
+      )
+      db.commit()
+    result = async_runner.run(
+      SemanticRetrievalManager.maintain(pid, EmbeddingMaintenanceOptions(scan_page_size=1))
+    )
+    assert result.failed == 1
+    assert result.diagnostics[0].reason == reason == reported[-1]
+    assert "signed-url-hidden" not in result.model_dump_json()
+    with TestSession() as db:
+      remaining = db.connection().scalar(
+        sqlalchemy.text("""
+        SELECT extract(epoch FROM due_at-now()) FROM inkcre_internal.semantic_index_targets
+        WHERE profile=:pid AND block=:b
+      """),
+        {"pid": pid, "b": block},
+      )
+      assert hours * 3600 - 30 < remaining <= hours * 3600
+  with TestSession() as db:
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.blocks SET content='new' WHERE id=:b"), {"b": block}
+    )
+    db.commit()
+  assert async_runner.run(coverage(pid, block)).targets == {"not_indexed": 1}
+
+
+def test_failure_details_do_not_require_known_ids_or_a_second_read(
+  graph, async_runner, monkeypatch, caplog
+):
+  from run import api_app, settings
+
+  pid, _, ids = graph
+  calls = []
+
+  async def timeout(self):
+    calls.append(1)
+    raise TimeoutError("private-signed-pointer")
+
+  monkeypatch.setattr(ImageResolver, "read_media", timeout)
+  report = async_runner.run(
+    SemanticRetrievalManager.maintain(
+      pid, EmbeddingMaintenanceOptions(scan_page_size=2, diagnostic_limit=1)
+    )
+  )
+  assert report.failed == 2 and report.diagnostics[0].reason == "source_timeout"
+  assert "private-signed-pointer" not in caplog.text
+  monkeypatch.setattr("run.RUNTIME_STATUS", SimpleNamespace(ready=True))
+  client = TestClient(
+    api_app, headers={"Authorization": f"Bearer {create_peer_jwt(settings.jwt_secret)}"}
+  )
+  params = {"profile": pid, "reason": "source_timeout", "limit": 1}
+  path = "/retrieval/media/status"
+  page = client.get(path, params=params).json()
+  assert page["targets"]["source_timeout"] == 2
+  assert page["matching"][0]["block"] == page["next_after_block"] == ids[0]
+  assert page["matching"][0]["retry_at"]
+  last = client.get(path, params={**params, "after_block": ids[0]}).json()
+  assert [item["block"] for item in last["matching"]] == [ids[1]]
+  assert not last.get("next_after_block")
+  assert len(calls) == 2
+  assert client.get(path, params={"after_block": ids[0]}).status_code == 422
+  assert client.get(path, params={**params, "block": ids[0]}).status_code == 422
+  for features in (["shape"], ["words", "shape"]):
+    response = client.post(
+      "/retrieval/features",
+      json={
+        "profile": pid,
+        "reference": {"block": ids[0]},
+        "features": features,
+        **({"query": "sea"} if "words" in features else {}),
+      },
+    )
+    assert response.status_code == 200
+    assert "source_timeout" in response.json()["errors"][0]["message"]
+    assert "private-signed-pointer" not in response.text

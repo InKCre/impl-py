@@ -152,9 +152,6 @@ class LexicalTargets(pydantic.BaseModel):
   next_cursor: SearchCursor | None = None
 
 
-DEFERRED_HTTP_REASONS = ("http_403", "http_404", "http_410")
-
-
 class LexicalMaintenanceDiagnostic(pydantic.BaseModel, extra="forbid", frozen=True):
   block: int
   outcome: ProjectionOutcome

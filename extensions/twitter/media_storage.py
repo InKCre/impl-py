@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Annotated, Literal
 from urllib.parse import SplitResult, parse_qs, urlsplit
@@ -11,7 +12,9 @@ from sqlalchemy.exc import NoResultFound
 
 from app.business.peer.routes import peer_capability
 from app.middleware import require_peer_jwt
+from inkcre_core.business.info_base.resolver.contracts import ResolverContentError
 from inkcre_core.business.info_base.resolver.inspection import detect_media_type
+from inkcre_core.business.info_base.storage.remote import StorageRequestError
 from inkcre_core.business.info_base.storage import (
   StorageManager,
   StorageContentTooLargeError,
@@ -77,49 +80,50 @@ def _mp4_url(url: str) -> bool:
   return parsed is not None and bool(re.fullmatch(r"/(?:[\w-]+/)*[\w-]+\.mp4", parsed.path))
 
 
-def _download_url(media: TwitterMedia) -> str | None:
+def _download_urls(media: TwitterMedia) -> tuple[str, ...]:
   if media.unavailable:
-    return None
-  if media.type == "photo" and _photo_url(media.url):
-    return media.url
-  if media.type != "photo" and media.video is not None:
-    variant = max(
-      (
-        variant
-        for variant in media.video.variants
-        if variant.type == "video/mp4" and _mp4_url(variant.url)
-      ),
-      key=lambda variant: variant.bitrate if variant.bitrate is not None else -1,
-      default=None,
-    )
-    if variant is not None:
-      return variant.url
-  return None
+    return ()
+  if media.type == "photo":
+    return (media.url,) if _photo_url(media.url) else ()
+  if media.video is None:
+    return ()
+  variants = sorted(
+    media.video.variants,
+    key=lambda v: v.bitrate if v.bitrate is not None else -1,
+    reverse=True,
+  )
+  return tuple(
+    dict.fromkeys(v.url for v in variants if v.type == "video/mp4" and _mp4_url(v.url))
+  )
 
 
-async def _fetch_media(url: str, resolver: str) -> bytes:
-  try:
-    async with aiohttp.ClientSession(
+async def _fetch_media(urls: tuple[str, ...], resolver: str) -> bytes:
+  # Each size rejection closes its response before the next variant. Never
+  # multiply the time budget or fan out on transient or access errors.
+  async with (
+    asyncio.timeout(30),
+    aiohttp.ClientSession(
       connector=AIOHTTP_CONNECTOR_GETTER(),
       timeout=aiohttp.ClientTimeout(total=30),
       auto_decompress=False,
       headers={"Accept-Encoding": "identity"},
-    ) as session:
+    ) as session,
+  ):
+    for url in urls:
       async with session.get(url, allow_redirects=False) as response:
+        if response.status >= 400:
+          response.raise_for_status()
         if response.status != 200:
-          raise fastapi.HTTPException(502, "X CDN did not return a complete media file")
-        body = await read_response_bytes(response, DEFAULT_MAX_RESPONSE_BYTES)
-  except StorageContentTooLargeError as error:
-    raise fastapi.HTTPException(413, "X media exceeds the download size limit") from error
-  except TimeoutError as error:
-    raise fastapi.HTTPException(504, "X CDN request timed out") from error
-  except aiohttp.ClientError as error:
-    raise fastapi.HTTPException(502, "X CDN request failed") from error
-
-  expected = _IMAGE_MIME_TYPES if resolver == _IMAGE_RESOLVER else {"video/mp4"}
-  if detect_media_type(body) not in expected:
-    raise fastapi.HTTPException(502, "X CDN response has an unsupported media format")
-  return body
+          raise StorageRequestError("GET", response.status)
+        try:
+          body = await read_response_bytes(response, DEFAULT_MAX_RESPONSE_BYTES)
+        except StorageContentTooLargeError:
+          continue
+        expected = _IMAGE_MIME_TYPES if resolver == _IMAGE_RESOLVER else {"video/mp4"}
+        if detect_media_type(body) not in expected:
+          raise ResolverContentError(resolver, "unsupported X CDN media format")
+        return body
+  raise StorageContentTooLargeError("X media exceeds the download size limit")
 
 
 async def _read_media(
@@ -159,8 +163,8 @@ async def save_captured_media(
     existing = await _existing_content(uow, block_id, resolver)
     if existing is not None:
       return existing
-    url = _download_url(media)
-    if url is None:
+    urls = _download_urls(media)
+    if not urls:
       raise fastapi.HTTPException(422, "No supported X CDN image or MP4 was captured")
     try:
       storage = await StorageManager.resolve_write_target(target_storage_id, uow.storage)
@@ -169,7 +173,22 @@ async def save_captured_media(
         409, "Selected Storage is unavailable for writes"
       ) from error
 
-  content = await _fetch_media(url, resolver)
+  try:
+    content = await _fetch_media(urls, resolver)
+  except StorageContentTooLargeError as error:
+    raise fastapi.HTTPException(413, "X media exceeds the download size limit") from error
+  except ResolverContentError as error:
+    raise fastapi.HTTPException(
+      502, "X CDN response has an unsupported media format"
+    ) from error
+  except StorageRequestError as error:
+    raise fastapi.HTTPException(
+      502, "X CDN did not return a complete media file"
+    ) from error
+  except TimeoutError as error:
+    raise fastapi.HTTPException(504, "X CDN request timed out") from error
+  except aiohttp.ClientError as error:
+    raise fastapi.HTTPException(502, "X CDN request failed") from error
 
   async with storage.prepare_write(content) as write_pointer, graph_uow() as uow:
     latest = await _read_media(uow, block_id, lock=True)
@@ -178,7 +197,7 @@ async def save_captured_media(
     existing = await _existing_content(uow, block_id, resolver)
     if existing is not None:
       return existing
-    if _download_url(latest) != url:
+    if _download_urls(latest) != urls:
       raise fastapi.HTTPException(409, "Twitter media changed during download. Try again")
     pointer = await write_pointer(uow.storage)
     child = await uow.blocks.create(

@@ -678,6 +678,10 @@ async def _check_media(client, call, media_profile):
   assert (await call("media_index_status", profile=media_profile))[
     "profile"
   ] == media_profile
+  failures = await call(
+    "media_index_status", profile=media_profile, reason="source_timeout", limit=1
+  )
+  assert failures["matching"] == []
   invalid = await client.call_tool(
     "query",
     {

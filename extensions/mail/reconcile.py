@@ -16,7 +16,7 @@ from app.schemas.info_base.relation import RelationCreateForm, RelationModel
 from app.schemas.source import SourceModel
 from app.persistence.source.uow import SourceUnitOfWork
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork
-from libs.obsrv.main import get_logger
+from inkcre_core.libs.obsrv.main import DiagnosticLogger
 
 from .schema import (
   CanonicalEmail,
@@ -46,7 +46,7 @@ from .newsletter import (
 )
 
 
-LOGGER = get_logger().getChild(__name__)
+LOGGER = DiagnosticLogger(f"inkcre.{__name__}")
 EMAIL_RESOLVER = "extensions.mail.email.v1"
 MAILBOX_RESOLVER = "extensions.mail.mailbox.v1"
 EMAIL_ADDRESS_RESOLVER = "extensions.mail.email_address.v1"
