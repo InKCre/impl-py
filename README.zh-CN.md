@@ -16,13 +16,6 @@
 
 助手可以按关键词或语义检索、沿关系查找并阅读资料。语义检索需要[配置嵌入模型](docs/30-unit-tdd/multilingual-search.md)。写回结论要单独授权。
 
-<details>
-<summary>查看 Web 应用里的订阅邮件阅读界面</summary>
-
-![左边是 Python Weekly 本期目录，右边显示选中的推荐内容](extensions/mail/docs/global/images/newsletter-reading-desktop.png)
-
-</details>
-
 ## 你的资料还能做什么？
 
 **整理旧邮箱，留住来信和附件。** 在装有 Mail 扩展和项目依赖的 Python 源码目录中，换成自己的文件路径，先预览一封邮件。
