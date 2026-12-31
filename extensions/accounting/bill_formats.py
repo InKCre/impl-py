@@ -36,6 +36,28 @@ MEITUAN = (
   "订单金额|实付金额|交易单号|商家单号|备注"
 )
 CCB = "序号|摘要|币别|钞汇|交易日期|交易金额|账户余额|交易地点/附言|对方账号与户名"
+CCB_CORPORATE = [
+  "账号",
+  "账户名称",
+  "交易时间",
+  "借方发生额（支取）",
+  "贷方发生额（收入）",
+  "余额",
+  "币种",
+  "对方户名",
+  "对方账号",
+  "对方开户机构",
+  "记账日期",
+  "摘要",
+  "备注",
+  "账户明细编号-交易流水号",
+  "企业流水号",
+  "凭证种类",
+  "凭证号",
+  *(f"个性化信息名称{n}" for n in range(1, 11)),
+  *(f"个性化信息{n}" for n in range(1, 11)),
+  "交易介质编号",
+]
 CCB_TYPES = frozenset(
   "消费 充值 转账支取 消费退货 网银支付 缴费 还款 利息存入 转账存入 "
   "跨行转出 "
@@ -92,6 +114,8 @@ class BillRow:
   transfer: str = ""
   fee: str = "0.00"
   mixed: bool = False
+  corporate_reference: str = ""
+  booking_date: str = ""
 
   @property
   def key(self) -> str:
@@ -114,6 +138,10 @@ class Statement:
   start: str = ""
   end: str = ""
   exported_at: str = ""
+  format: str = ""
+  bank_account_source: str | None = None
+  opening_balance: str | None = None
+  closing_balance: str | None = None
 
 
 def _text(value: object) -> str:
@@ -390,6 +418,9 @@ def _platform(source: str, preface: str, rows: list[tuple[int, list[str]]]) -> S
     start=timestamp("起始时间")[:10] or min(days, default=""),
     end=timestamp("终止时间")[:10] or max(days, default=""),
     exported_at=timestamp("导出时间"),
+    format={"wechat": "wechat_xlsx", "alipay": "alipay_csv", "meituan": "meituan_csv"}[
+      source
+    ],
   )
 
 
@@ -465,7 +496,186 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
   )
   if len({r.key for r in parsed}) != len(parsed):
     raise BillError("建行文件内出现无法区分的流水")
-  return Statement("ccb", parsed, account, start, end)
+  first = parsed[0] if parsed else None
+  opening = (
+    Decimal(first.balance) + (first.value if first.direction == "支出" else -first.value)
+    if first
+    else None
+  )
+  return Statement(
+    "ccb",
+    parsed,
+    account,
+    start,
+    end,
+    format="ccb_personal_xls",
+    bank_account_source="file",
+    opening_balance=str(opening) if opening is not None else None,
+    closing_balance=str(previous_balance) if previous_balance is not None else None,
+  )
+
+
+def _corporate_footer(fields: list[str]) -> tuple[str, str, Decimal, int, Decimal, int]:
+  if len(fields) != 5:
+    raise BillError("建行对公账单尾行应包含查询期间、借贷金额及笔数")
+  period, debit, debit_count, credit, credit_count = fields
+  start, end = _match(r"^本次查询时间[:：]\s*(\d{8})-(\d{8})$", period)
+  start, end = _time(start, bank=True)[:10], _time(end, bank=True)[:10]
+  if end < start:
+    raise BillError("银行账单起止日期颠倒")
+  (debit_amount,) = _match(r"^借方发生额[:：]\s*([0-9,.]+)$", debit)
+  (credit_amount,) = _match(r"^贷方发生额[:：]\s*([0-9,.]+)$", credit)
+  (debits,) = _match(r"^借方交易笔数[:：]\s*([0-9]+)$", debit_count)
+  (credits,) = _match(r"^贷方交易笔数[:：]\s*([0-9]+)$", credit_count)
+  return start, end, _money(debit_amount), int(debits), _money(credit_amount), int(credits)
+
+
+def _corporate_row(fields: list[str]) -> tuple[BillRow, str]:
+  if len(fields) != len(CCB_CORPORATE):
+    raise BillError("建行对公账单明细列数不符")
+  (
+    account,
+    account_name,
+    when,
+    debit,
+    credit,
+    balance,
+    currency,
+    party,
+    peer,
+    _,
+    booked,
+    kind,
+    note,
+    reference,
+  ) = fields[:14]
+  if not account.isdigit() or not account_name:
+    raise BillError("建行对公账单缺少账号或账户名称")
+  _known("币种", currency, {"人民币元"})
+  debit_value, credit_value = _money(debit), _money(credit)
+  if min(debit_value, credit_value) < ZERO or (debit_value > ZERO) == (credit_value > ZERO):
+    raise BillError("借贷金额必须恰有一方为正数")
+  if not re.fullmatch(r"[0-9]+-[A-Za-z0-9]+", reference):
+    raise BillError("账户明细编号-交易流水号格式不受支持")
+  at = datetime.strptime(when, "%Y%m%d %H:%M:%S").replace(tzinfo=CHINA).isoformat()
+  booking_date = _time(booked, bank=True)[:10]
+  number = hashlib.sha256(
+    encoded({"account": account, "reference": reference}).encode()
+  ).hexdigest()
+  return BillRow(
+    "ccb",
+    number,
+    at,
+    kind,
+    str(debit_value + credit_value),
+    f"建行账户({account})",
+    "支出" if debit_value else "收入",
+    party or kind,
+    party,
+    note,
+    balance=str(_money(balance)),
+    bank_account=account,
+    bank_peer=peer,
+    corporate_reference=reference,
+    booking_date=booking_date,
+  ), account_name
+
+
+def _ccb_corporate(rows: Iterable[Iterable[object]]) -> Statement:
+  parsed: list[BillRow] = []
+  header = False
+  footer = None
+  account_name = ""
+  opening = previous_balance = None
+  for line, raw in enumerate(rows, 1):
+    fields = [_text(cell) for cell in raw]
+    if not any(fields):
+      continue
+    if not header:
+      if fields != CCB_CORPORATE:
+        raise BillError("建行对公账单表头不符")
+      header = True
+      continue
+    if footer is not None:
+      raise BillError("建行对公账单尾行后仍有数据")
+    if fields[0].startswith("本次查询时间"):
+      footer = _corporate_footer(fields)
+      continue
+    try:
+      row, name = _corporate_row(fields)
+      value = row.value if row.direction == "收入" else -row.value
+      after = Decimal(row.balance)
+      if parsed:
+        if row.bank_account != parsed[0].bank_account or name != account_name:
+          raise BillError("建行对公账单存在多个账户")
+        if row.booking_date < parsed[-1].booking_date:
+          raise BillError("银行记账日期乱序")
+        assert previous_balance is not None
+        _expect("余额链", after, previous_balance + value)
+      else:
+        account_name = name
+        opening = after - value
+      previous_balance = after
+      parsed.append(row)
+    except ValueError as error:
+      message = str(error) if isinstance(error, BillError) else "日期或字段格式不受支持"
+      raise BillError(f"第 {line} 行：{message}") from None
+  if not header or footer is None:
+    raise BillError("建行对公账单缺少表头或查询汇总尾行")
+  start, end, debit, debits, credit, credits = footer
+  if any(not start <= row.booking_date <= end for row in parsed):
+    raise BillError("银行记账日期超出查询范围")
+  expenses = [row.value for row in parsed if row.direction == "支出"]
+  income = [row.value for row in parsed if row.direction == "收入"]
+  _expect("借方交易笔数", debits, len(expenses))
+  _expect("贷方交易笔数", credits, len(income))
+  _expect("借方发生额", debit, sum(expenses, ZERO))
+  _expect("贷方发生额", credit, sum(income, ZERO))
+  if len({row.key for row in parsed}) != len(parsed):
+    raise BillError("建行对公账单内出现重复流水编号")
+  return Statement(
+    "ccb",
+    parsed,
+    parsed[0].bank_account if parsed else "",
+    start,
+    end,
+    format="ccb_corporate_txt",
+    bank_account_source="file" if parsed else None,
+    opening_balance=str(opening) if opening is not None else None,
+    closing_balance=str(previous_balance) if previous_balance is not None else None,
+  )
+
+
+def _corporate_records(text: str) -> Iterable[list[str]]:
+  lines = list(StringIO(text, newline=""))
+  reader = csv.reader(lines, strict=True)
+  while True:
+    first = reader.line_num
+    try:
+      yield next(reader)
+    except StopIteration:
+      return
+    except csv.Error:
+      # CCB corporate exports sometimes write literal quotation marks in the remark
+      # field. Recover only one fully quoted 38-column record with an invalid remark.
+      if reader.line_num != first + 1:
+        raise
+      line = lines[first].rstrip("\r\n")
+      if not line.startswith('"') or not line.endswith('"'):
+        raise
+      cells = line[1:-1].split('","')
+      if len(cells) != len(CCB_CORPORATE):
+        raise
+      row = []
+      for index, cell in enumerate(cells):
+        if index == 12:
+          row.append(cell.replace('""', '"'))
+        else:
+          parsed = next(csv.reader([f'"{cell}"'], strict=True))
+          if len(parsed) != 1:
+            raise BillError("建行对公账单引号错误")
+          row.append(parsed[0])
+      yield row
 
 
 def _csv(raw: bytes) -> Statement:
@@ -477,12 +687,16 @@ def _csv(raw: bytes) -> Statement:
     first = {
       line.lstrip().partition(",")[0].strip('"') for line in text.split("\n", 129)[:129]
     }
+    if CCB_CORPORATE[0] in first:
+      return _ccb_corporate(_corporate_records(text))
     for source, header in (("alipay", ALIPAY), ("meituan", MEITUAN)):
       if header.partition("|")[0] in first:
         return _platform(
           source, *_table(csv.reader(StringIO(text, newline=""), strict=True), header)
         )
-  raise BillError("无法识别账单，支持微信 XLSX、支付宝或美团 CSV、建行全部明细 XLS")
+  raise BillError(
+    "无法识别账单，支持微信 XLSX、支付宝或美团 CSV、建行个人活期明细 XLS、建行对公明细 TXT"
+  )
 
 
 def _read_wechat(package) -> Statement:

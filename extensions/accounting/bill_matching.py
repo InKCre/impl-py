@@ -1,7 +1,7 @@
 """Reconcile immutable statement rows by funds movement before assigning accounts."""
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -169,18 +169,17 @@ def _bank_match(
   )
 
 
-def manual_match(
+def _manual_compatible(
   row: BillRow,
   bank: BillRow,
   methods: dict[str, int],
   funding: int | None = None,
 ) -> bool:
+  if bank.source != "ccb" or ignored(row) or ignored(bank):
+    return False
   if row.source == "ccb" and bank.source == "ccb":
     return (
-      not ignored(row)
-      and not ignored(bank)
-      and row.day == bank.day
-      and flow(row) == -flow(bank)
+      flow(row) * flow(bank) < ZERO
       and row.bank_account != bank.bank_account
       and (not row.bank_peer.strip("*") or _peer_matches(row.bank_peer, bank.bank_account))
       and (not bank.bank_peer.strip("*") or _peer_matches(bank.bank_peer, row.bank_account))
@@ -188,11 +187,7 @@ def manual_match(
   source = {"微信支付": "wechat", "支付宝支付": "alipay"}.get(row.method, row.source)
   if (
     row.source not in {"wechat", "alipay", "meituan"}
-    or bank.source != "ccb"
-    or ignored(row)
-    or ignored(bank)
-    or (row.day != bank.day and not _redemption(row, bank))
-    or (not (flow(row) <= flow(bank) < ZERO) if row.mixed else flow(row) != flow(bank))
+    or flow(row) * flow(bank) <= ZERO
     or (
       _channel(bank) not in {"", source}
       and not (_channel(bank) == "other" and _redemption(row, bank))
@@ -214,6 +209,77 @@ def manual_match(
       or methods[row.method] == methods[bank.method]
     )
   )
+
+
+def manual_groups(
+  items: dict[int, Item],
+  pairs: set[tuple[int, int]],
+  methods: dict[str, int],
+  funding: dict[int, int],
+  accounts: set[str],
+) -> list[Group]:
+  by_bank: defaultdict[int, set[int]] = defaultdict(set)
+  by_provider: defaultdict[int, set[int]] = defaultdict(set)
+  for bank, provider in pairs:
+    by_bank[bank].add(provider)
+    by_provider[provider].add(bank)
+  if (
+    by_bank.keys() & by_provider.keys()
+    or (by_bank.keys() | by_provider.keys()) - items.keys()
+  ):
+    raise ValueError("指定的证据重复或不属于本账簿")
+  if any(
+    len(by_bank[bank]) > 1 and len(by_provider[provider]) > 1 for bank, provider in pairs
+  ):
+    raise ValueError("请指定一对一、一对多或多对一的对应流水")
+  result = []
+  remaining = set(by_bank)
+  for bank in sorted(by_bank):
+    if bank not in remaining:
+      continue
+    providers = by_bank[bank]
+    banks = set().union(*(by_provider[provider] for provider in providers))
+    remaining.difference_update(banks)
+    bank_items = sorted(
+      (items[identity] for identity in banks), key=lambda item: item.order
+    )
+    primary = sorted(
+      (items[identity] for identity in providers), key=lambda item: item.order
+    )
+    bank_transfer = primary[0].row.source == "ccb"
+    if any((item.row.source == "ccb") != bank_transfer for item in primary):
+      raise ValueError("同组流水必须使用相同的对账类型")
+    for bank_item in bank_items:
+      if not bank_transfer and bank_counterparts(bank_item.row, accounts, methods):
+        raise ValueError("此银行行是自有账户转账，请指定另一侧银行流水")
+      if any(
+        not _manual_compatible(item.row, bank_item.row, methods, funding.get(item.id))
+        for item in primary
+      ):
+        raise ValueError("指定流水的方向、账户或渠道不一致")
+    primary_flow = sum((flow(item.row) for item in primary), ZERO)
+    bank_flow = sum((flow(item.row) for item in bank_items), ZERO)
+    if any(item.row.mixed for item in primary):
+      balanced = len(primary) == len(bank_items) == 1 and primary_flow <= bank_flow < ZERO
+    else:
+      balanced = primary_flow == (-bank_flow if bank_transfer else bank_flow)
+    if not balanced:
+      raise ValueError("指定流水的合计金额不一致")
+    if not bank_transfer and len({item.row.bank_account for item in bank_items}) != 1:
+      raise ValueError("同组平台扣款必须对应同一银行账户")
+    reasons = {"用户指定流水"}
+    if len(primary) + len(bank_items) > 2:
+      reasons.add("用户指定合并或拆分流水")
+    if len({item.row.day for item in [*primary, *bank_items]}) > 1:
+      reasons.add("对应流水交易日期不同")
+    if bank_transfer:
+      if primary_flow > ZERO:
+        primary, bank_items = bank_items, primary
+    else:
+      for item in bank_items:
+        reasons.update(_bank_inference(item))
+    result.append(Group(primary, bank_items, inferred=reasons))
+  return result
 
 
 def _allocate(
@@ -437,7 +503,7 @@ def reconcile(  # noqa: PLR0913
   methods: dict[str, int],
   coverage: list[tuple[str, str, str]],
   *,
-  matches: dict[int, int] | None = None,
+  matches: list[Group] | None = None,
   independent: set[int] | None = None,
   separate: set[frozenset[int]] | None = None,
   omitted: set[int] | None = None,
@@ -455,15 +521,9 @@ def reconcile(  # noqa: PLR0913
   def together(left: Item, right: Item) -> bool:
     return right.id not in distinct.get(left.id, ())
 
-  by_id = {item.id: item for item in items}
-  for bank_id, provider_id in (matches or {}).items():
-    bank, provider = by_id[bank_id], by_id[provider_id]
-    groups.append(
-      Group([provider], [bank], inferred={"用户指定流水"} | _bank_inference(bank))
-    )
-    if provider.row.source == "ccb" and flow(provider.row) > ZERO:
-      groups[-1] = Group([bank], [provider], inferred={"用户指定流水"})
-    fixed.update((bank.id, provider.id))
+  for group in matches or ():
+    groups.append(replace(group, details=list(group.details), inferred=set(group.inferred)))
+    fixed.update(item.id for item in group.items)
 
   for item in items:
     if item.id in omitted and item.id not in fixed:

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=80,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkcre-ext-webdav"
+version = "0.0.0"
+description = "Read existing files from a configured WebDAV collection"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+dependencies = [
+  "aiohttp>=3.14.4,<4.0.0",
+  "lxml>=5.0.0,<7.0.0",
+  "pydantic>=2.11.7,<3.0.0",
+  "yarl>=1.17,<2",
+]
+
+[project.entry-points."inkcre.core.extensions"]
+webdav = "extensions.webdav:Extension"
+
+[tool.inkcre-extension]
+name = "inkcre/webdav"
+nickname = "WebDAV"
+host-sdk = "core-py"
+host-sdk-version = ">=0.3.24 <0.4.0"
+
+[tool.setuptools]
+packages = ["extensions.webdav"]
+
+[tool.setuptools.package-dir]
+"extensions.webdav" = "."

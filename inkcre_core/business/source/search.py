@@ -64,6 +64,9 @@ class SourceHitBuffer:
 
   def append(self, hit: SourceSearchHit) -> bool:
     size = len(hit.model_dump_json().encode()) + int(bool(self.hits))
+    if hit.block is None:
+      # The Source can associate a persisted 32-bit Block ID after building the page.
+      size += len(str(2**31 - 1)) - len("null")
     if size > self._remaining:
       if not self.hits:
         raise SourceSearchError("invalid_result", "A single hit exceeds the inline budget")

@@ -1,10 +1,15 @@
 from datetime import UTC, datetime
 from fractions import Fraction
 
-from .catalog import BookContext, list_accounts, load_book
+from inkcre_core.schemas.info_base.relation import RelationModel
+
+from .catalog import BookContext, list_accounts, load_book, template_open_items
 from .domain import (
   Action,
   CashClassification,
+  DraftPatch,
+  DraftReview,
+  INACTIVE_DRAFT_STATES,
   Reverse,
   Reconciliation,
   Transfer,
@@ -158,7 +163,12 @@ def check_entry(  # noqa: PLR0913
       and not line["dimensions"].get("party")
     ):
       problems.append(
-        issue("dimensions.party", "this account requires a party", line=position)
+        issue(
+          "dimensions.party",
+          "this account requires a party for settlement",
+          line=position,
+          account_id=line["account_id"],
+        )
       )
     if line.get("quantity") is None:
       problems.append(
@@ -362,18 +372,25 @@ async def draft(  # noqa: PLR0913
     doc["reference"] = stored.get("reference")
   if doc["kind"] == "profit_transfer":
     fail("transaction", "regenerate the profit transfer draft to change its entries", 409)
-  await remove_draft_parts(graph, tx)
+  if "review_history" in stored:
+    doc["review_history"] = stored["review_history"]
+  await replace_draft_postings(graph, node, doc)
+  await replace_voucher_links(graph, node, doc)
   await graph.write(node.block, voucher_header(doc))
-  await graph.links(voucher_links(doc, tx))
-  await graph.append_postings([(tx, doc["lines"])])
   return await read_voucher(
     graph, require_node(await graph.nodes((tx,)), tx, "transaction", book)
   )
 
 
-def draft_node(nodes: dict[int, Node], book: int, tx: int) -> Node:
+def draft_node(
+  nodes: dict[int, Node], book: int, tx: int, *, reviewable: bool = False
+) -> Node:
   node = require_node(nodes, tx, "transaction", book)
-  if content(node.block)["state"] != "draft":
+  state = content(node.block)["state"]
+  if state in INACTIVE_DRAFT_STATES:
+    if not reviewable:
+      fail("transaction", "restore the held or excluded draft first", 409, state=state)
+  elif state != "draft":
     fail("transaction", "posted and void vouchers are immutable", 409)
   return node
 
@@ -382,21 +399,74 @@ async def require_draft(graph: Graph, book: int, tx: int):
   return draft_node(await graph.nodes((tx,)), book, tx).block
 
 
-async def remove_draft_parts(graph: Graph, tx: int) -> None:
-  lines = await graph.outgoing((tx,), "posting")
-  if graph.restrict_references:
-    # Replacing postings or deleting the draft cascades to incoming edges.
-    # Lock the targets first so concurrent FK writers cannot slip in between
-    # this check and deletion. Only our own posting edges may refer to them.
-    targets = [tx, *(line.to_ for line in lines)]
-    await graph.uow.blocks.get_many(targets, lock=True)
-    incoming = await graph.uow.relations.read_incident_edges(
-      targets, direction="in", contents=None, disabled_contents=(), limit=len(lines) + 1
-    )
-    if {link for _, link, *_ in incoming} != {row_id(line) for line in lines}:
-      fail("transaction", "cannot replace or delete a referenced draft", 409)
+async def remove_draft_postings(graph: Graph, tx: int, lines: list[RelationModel]) -> None:
+  # Replacing postings or deleting the draft cascades to incoming edges.
+  # Lock the targets first so concurrent FK writers cannot slip in between
+  # this check and deletion. Only our own posting edges may refer to them.
+  targets = [tx, *(line.to_ for line in lines)]
+  await graph.uow.blocks.get_many(targets, lock=True)
+  incoming = await graph.uow.relations.read_incident_edges(
+    targets, direction="in", contents=None, disabled_contents=(), limit=len(lines) + 1
+  )
+  if {link for _, link, *_ in incoming} != {row_id(line) for line in lines}:
+    fail("transaction", "cannot replace or delete a referenced draft", 409)
   for line in lines:
     await graph.uow.blocks.delete(line.to_)
+
+
+async def replace_draft_postings(graph: Graph, node: Node, doc: Data) -> None:
+  tx = row_id(node.block)
+  current = (await graph.postings((tx,), nodes={tx: node}))[tx]
+  unchanged = {
+    position
+    for position, (old, new) in enumerate(zip(current, doc["lines"]), 1)
+    if node.targets("currency") == [doc["currency_id"]]
+    and old["position"] == position
+    and all(old.get(key) == value for key, value in new.items())
+  }
+  removed = {line["id"] for line in current if line["position"] not in unchanged}
+  if removed:
+    await remove_draft_postings(
+      graph,
+      tx,
+      [
+        link
+        for link in node.links
+        if link.to_ in removed and link.content == edge("posting")
+      ],
+    )
+  rows = posting_rows(doc["lines"])
+  additions = [
+    (row, line)
+    for row, line in zip(rows, doc["lines"], strict=True)
+    if row["position"] not in unchanged
+  ]
+  blocks = await graph.add_many("posting", [row for row, _ in additions])
+  await graph.links(
+    [
+      link
+      for block, (_, line) in zip(blocks, additions, strict=True)
+      for link in posting_links(tx, row_id(block), line)
+    ]
+  )
+
+
+async def replace_voucher_links(graph: Graph, node: Node, doc: Data) -> None:
+  tx = row_id(node.block)
+  wanted = set(voucher_links(doc, tx))
+  current = {
+    (tx, link.to_, label): row_id(link)
+    for label in ("currency", "evidence", "reverses")
+    for link in node.links
+    if link.content == edge(label)
+  }
+  await graph.uow.relations.delete_many({current[link] for link in current.keys() - wanted})
+  await graph.links(sorted(wanted - current.keys()))
+
+
+async def remove_draft_parts(graph: Graph, tx: int) -> None:
+  lines = await graph.outgoing((tx,), "posting")
+  await remove_draft_postings(graph, tx, lines)
   links = [
     *await graph.outgoing((tx,), "currency"),
     *await graph.outgoing((tx,), "evidence"),
@@ -405,10 +475,41 @@ async def remove_draft_parts(graph: Graph, tx: int) -> None:
 
 
 async def delete_draft(graph: Graph, book: int, tx: int) -> Data:
-  await require_draft(graph, book, tx)
+  block = await require_draft(graph, book, tx)
+  if content(block).get("review_history"):
+    fail("transaction", "exclude the reviewed draft to preserve decision history", 409)
   await remove_draft_parts(graph, tx)
   await graph.uow.blocks.delete(tx)
   return {"id": tx, "deleted": True}
+
+
+async def review_draft(graph: Graph, book: int, tx: int, body: DraftReview) -> Data:
+  node = draft_node(await graph.nodes((tx,)), book, tx, reviewable=True)
+  header = content(node.block)
+  previous = header["state"]
+  if previous == body.state:
+    fail("state", "draft is already in this state", 409, state=previous)
+  header["state"] = body.state
+  header.setdefault("review_history", []).append(
+    {
+      **body.model_dump(mode="json"),
+      "previous": previous,
+      "at": datetime.now(UTC).isoformat(),
+      "evidence": sorted(node.targets("evidence")),
+    }
+  )
+  await graph.write(node.block, header)
+  return await read_voucher(graph, node)
+
+
+async def patch_draft(graph: Graph, book: int, tx: int, body: DraftPatch) -> Data:
+  node = draft_node(await graph.nodes((tx,)), book, tx, reviewable=True)
+  if body.memo is not None:
+    await graph.write(node.block, {**content(node.block), "memo": body.memo})
+  await append_evidence(
+    graph, book, tx, set(body.append_evidence) - set(node.targets("evidence"))
+  )
+  return await transaction(graph, book, tx)
 
 
 async def check_voucher(
@@ -435,11 +536,62 @@ async def check_voucher(
   return period, issues
 
 
-async def validate_draft(graph: Graph, book: int, tx: int) -> tuple[Data, Data, list[Data]]:
-  context = await load_book(graph, book, ids=(tx,))
-  doc = await read_voucher(graph, draft_node(context.nodes, book, tx))
-  period, issues = await check_voucher(graph, context, doc)
-  return doc, period, issues
+async def load_drafts(
+  graph: Graph, book: int, ids: list[int], *, reviewable: bool = False
+) -> tuple[BookContext, list[Data]]:
+  context = await load_book(graph, book, ids=ids)
+  nodes = {tx: draft_node(context.nodes, book, tx, reviewable=reviewable) for tx in ids}
+  postings = await graph.postings(ids, nodes=nodes)
+  return context, [voucher_with_lines(nodes[tx], postings[tx]) for tx in ids]
+
+
+def settlement_warnings(doc: Data, accounts: dict[int, Data]) -> list[Data]:
+  warnings = []
+  for position, line in enumerate(doc["lines"], 1):
+    account = accounts.get(line["account_id"])
+    if (
+      not account
+      or account["open_items"]
+      or account["category"] not in {"asset", "liability"}
+      or account["cash"]
+    ):
+      continue
+    has_party = bool(line["dimensions"].get("party"))
+    if (
+      has_party
+      or (account["code"], account["name"], account["category"]) in template_open_items()
+    ):
+      warnings.append(
+        issue(
+          "open_items",
+          "Settlement is disabled. This line will not appear in open items.",
+          line=position,
+          account_id=line["account_id"],
+          party_missing=not has_party,
+        )
+      )
+  return warnings
+
+
+async def validate_drafts(graph: Graph, book: int, ids: list[int]) -> list[Data]:
+  context, docs = await load_drafts(graph, book, ids, reviewable=True)
+  results = []
+  for doc in docs:
+    _, issues = await check_voucher(graph, context, doc)
+    if doc["state"] in INACTIVE_DRAFT_STATES:
+      issues.append(
+        issue("state", "restore the held or excluded draft first", state=doc["state"])
+      )
+    results.append(
+      {
+        "id": doc["id"],
+        "valid": not issues,
+        "issues": issues,
+        "warnings": settlement_warnings(doc, context.accounts),
+        "adjustment": doc.get("adjustment"),
+      }
+    )
+  return results
 
 
 def record_posting(
@@ -472,10 +624,7 @@ async def post_many(
 ) -> list[Data]:
   if not ids:
     return []
-  context = await load_book(graph, book, ids=ids)
-  nodes = {identity: draft_node(context.nodes, book, identity) for identity in ids}
-  postings = await graph.postings(ids, nodes=nodes)
-  docs = [voucher_with_lines(nodes[identity], postings[identity]) for identity in ids]
+  context, docs = await load_drafts(graph, book, ids)
   await graph.require_references(
     book,
     (identity for doc in docs for identity in doc["evidence"]),
@@ -498,7 +647,7 @@ async def post_many(
     key = period["key"]
     period = periods.setdefault(key, period)
     record_posting(context, doc, period, actor)
-    block = nodes[doc["id"]].block
+    block = context.nodes[doc["id"]].block
     block.content = encoded(voucher_header(doc))
     updated.append(block)
   new_periods = []
@@ -663,15 +812,27 @@ async def classify_cash(
 async def attach_evidence(
   graph: Graph, book: int, tx: int, target: int, *, add: bool
 ) -> Data:
-  await graph.block(tx, "transaction", book)
+  block = await graph.block(tx, "transaction", book)
   current = [link for link in await graph.outgoing((tx,), "evidence") if link.to_ == target]
   if add and not current:
-    if target == tx or target not in await graph.known_ids((target,)):
-      fail("block_id", "evidence must be a different existing block", 404)
-    await graph.links([(tx, target, "evidence")])
+    await append_evidence(graph, book, tx, {target})
   if not add:
+    if content(block)["state"] in INACTIVE_DRAFT_STATES:
+      fail("transaction", "restore the held or excluded draft first", 409)
     await graph.uow.relations.delete_many({row_id(link) for link in current})
   return {"block_id": target, "attached": add}
+
+
+async def append_evidence(graph: Graph, book: int, tx: int, targets: set[int]) -> None:
+  if not targets:
+    return
+  await graph.require_references(book, targets, ())
+  if tx in targets or targets - await graph.known_ids(targets):
+    fail("block_id", "evidence must be a different existing block", 404)
+  from .bills import require_unclaimed
+
+  await require_unclaimed(graph, book, {tx: targets}, proposing=True)
+  await graph.links([(tx, target, "evidence") for target in sorted(targets)])
 
 
 async def transfer_lines(
@@ -707,16 +868,20 @@ async def profit_transfer(
   if not accepts_postings(context.periods, key):
     fail("period", "period is closed", 409)
   if reject_pending:
-    pending = await graph.uow.blocks.incoming_json_fields(
-      book,
-      edge("book"),
-      resolver("transaction"),
-      filters=(
-        ("state", "eq", "draft"),
-        ("date", "eq", last.isoformat()),
-        ("kind", "eq", "profit_transfer"),
-      ),
-    )
+    pending = [
+      item
+      for state in ("draft", "held")
+      for item in await graph.uow.blocks.incoming_json_fields(
+        book,
+        edge("book"),
+        resolver("transaction"),
+        filters=(
+          ("state", "eq", state),
+          ("date", "eq", last.isoformat()),
+          ("kind", "eq", "profit_transfer"),
+        ),
+      )
+    ]
     if pending:
       fail(
         "period",
@@ -790,12 +955,16 @@ async def change_period(
         )
     if sum(item.closing for item in closing.values()):
       issues.append(issue("period", "trial balance differs from zero"))
-    drafts = await graph.uow.blocks.incoming_json_fields(
-      book,
-      edge("book"),
-      resolver("transaction"),
-      filters=(("state", "eq", "draft"), ("date", "lte", end.isoformat())),
-    )
+    drafts = [
+      item
+      for state in ("draft", "held")
+      for item in await graph.uow.blocks.incoming_json_fields(
+        book,
+        edge("book"),
+        resolver("transaction"),
+        filters=(("state", "eq", state), ("date", "lte", end.isoformat())),
+      )
+    ]
     if drafts:
       issues.append(
         issue(

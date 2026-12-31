@@ -21,6 +21,9 @@ from .domain import (
   Action,
   Book,
   Commodity,
+  DraftPatch,
+  DraftReview,
+  DraftBatch,
   Name,
   Input,
   Party,
@@ -30,13 +33,17 @@ from .domain import (
   Settlement,
   Transfer,
   Voucher,
+  VoucherState,
 )
 from .export import export_report
 from .graph import Data, Graph, resolver
 from .records import (
   AccountRecord,
+  BillCoverage,
+  BillInspection,
   BookRecord,
   DeletedDraft,
+  DraftValidation,
   DetailPage,
   Download,
   IssuedReport,
@@ -61,6 +68,10 @@ class BookKey(Input):
   book: ID
 
 
+class ValidateDrafts(BookKey, DraftBatch):
+  pass
+
+
 class VoucherKey(BookKey):
   tx: ID
 
@@ -79,11 +90,12 @@ class Page(Input):
 
 
 class VoucherQuery(DateWindow, Page):
-  state: Literal["draft", "posted", "void"] | None = None
+  state: VoucherState | None = None
 
 
 class BalanceQuery(DateWindow):
   quantity: bool = False
+  include_drafts: bool = False
 
 
 class LedgerQuery(DateWindow, Page):
@@ -104,6 +116,11 @@ class ReportKey(PeriodKey):
 
 class ReportQuery(ReportKey):
   trace: bool = False
+  include_drafts: bool = False
+
+
+class DefinitionsQuery(BookKey):
+  detail: bool = False
 
 
 class IssueReport(ReportKey):
@@ -147,6 +164,14 @@ class NewDraft(BookKey):
 
 class EditDraft(NewDraft):
   tx: ID
+
+
+class PatchDraft(VoucherKey):
+  body: DraftPatch
+
+
+class ReviewDraft(VoucherKey):
+  body: DraftReview
 
 
 class PostVoucher(VoucherKey):
@@ -217,7 +242,14 @@ def expose[T: Input](
     # explicitly opt in. In particular, importing an arbitrary file is unsafe.
     if issubclass(
       input_model,
-      (BookKey, ListBooks, bills.PaymentMethods, bills.Preview, bills.PostBills),
+      (
+        BookKey,
+        ListBooks,
+        bills.Coverage,
+        bills.PaymentMethods,
+        bills.Preview,
+        bills.PostBills,
+      ),
     ):
       _scoped.append(bind)
     return handler
@@ -260,16 +292,34 @@ async def vouchers(call: AccountingCall, args: VoucherQuery):
   )
 
 
+@expose(
+  ValidateDrafts,
+  list[DraftValidation],
+  "Check drafts for errors and settlement warnings before posting.",
+)
+async def validate_drafts(call: AccountingCall, args: ValidateDrafts):
+  return await journal.validate_drafts(call.graph, args.book, args.transactions)
+
+
 @expose(VoucherKey, VoucherRecord)
 async def voucher(call: AccountingCall, args: VoucherKey):
   return await journal.transaction(call.graph, args.book, args.tx)
 
 
-@expose(BalanceQuery, TrialBalance)
+@expose(
+  BalanceQuery,
+  TrialBalance,
+  "Use include_drafts=True for a non-posting trial with draft differences and exclusions.",
+)
 async def balances(call: AccountingCall, args: BalanceQuery):
   start, end = args.window()
   return await ledger.trial_balance(
-    call.graph, args.book, start, end, quantity=args.quantity
+    call.graph,
+    args.book,
+    start,
+    end,
+    quantity=args.quantity,
+    include_drafts=args.include_drafts,
   )
 
 
@@ -288,15 +338,29 @@ async def detail_ledger(call: AccountingCall, args: LedgerQuery):
   )
 
 
-@expose(BookKey, list[ReportDefinition])
-async def report_definitions(call: AccountingCall, args: BookKey):
-  return await catalog.definitions(call.graph, args.book)
+@expose(
+  DefinitionsQuery,
+  list[ReportDefinition],
+  "List report definitions. Use detail=True for their row rules.",
+)
+async def report_definitions(call: AccountingCall, args: DefinitionsQuery):
+  return await catalog.definitions(call.graph, args.book, detail=args.detail)
 
 
-@expose(ReportQuery, Report, "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY.")
+@expose(
+  ReportQuery,
+  Report,
+  "YYYY-MM, fiscal YYYY-Q1 to Q4, or YYYY. Check scope and issue_blockers. "
+  "Use include_drafts=True for a trial that cannot be issued.",
+)
 async def report(call: AccountingCall, args: ReportQuery):
   return await reports.preview(
-    call.graph, args.book, args.definition, args.period, trace=args.trace
+    call.graph,
+    args.book,
+    args.definition,
+    args.period,
+    trace=args.trace,
+    include_drafts=args.include_drafts,
   )
 
 
@@ -398,14 +462,36 @@ async def create_draft(call: AccountingCall, args: NewDraft):
 @expose(
   EditDraft,
   VoucherRecord,
-  "Replaces the draft. Keeps an omitted reference.",
+  "Edits the draft, retaining unchanged posting IDs and an omitted reference.",
   writes=True,
 )
 async def edit_draft(call: AccountingCall, args: EditDraft):
   return await journal.draft(call.graph, args.book, args.voucher, args.tx)
 
 
-@expose(VoucherKey, DeletedDraft, writes=True)
+@expose(
+  PatchDraft,
+  VoucherRecord,
+  "Update memo or append evidence, preserving entries.",
+  writes=True,
+)
+async def patch_draft(call: AccountingCall, args: PatchDraft):
+  return await journal.patch_draft(call.graph, args.book, args.tx, args.body)
+
+
+@expose(
+  ReviewDraft,
+  VoucherRecord,
+  "Hold, exclude or restore a draft with a recorded decision.",
+  writes=True,
+)
+async def review_draft(call: AccountingCall, args: ReviewDraft):
+  return await journal.review_draft(call.graph, args.book, args.tx, args.body)
+
+
+@expose(
+  VoucherKey, DeletedDraft, "Delete an unreviewed draft created in error.", writes=True
+)
 async def delete_draft(call: AccountingCall, args: VoucherKey):
   return await journal.delete_draft(call.graph, args.book, args.tx)
 
@@ -478,6 +564,20 @@ async def bill_import(call: AccountingCall, args: bills.ImportBill):
 
 
 @expose(
+  bills.ImportBill, BillInspection, "Inspect one bill file without importing any rows"
+)
+async def bill_inspect(call: AccountingCall, args: bills.ImportBill):
+  return await bills.inspect_bill(call.graph, args)
+
+
+@expose(
+  bills.Coverage, BillCoverage, "Find imported bank statement periods and gaps by account"
+)
+async def bill_coverage(call: AccountingCall, args: bills.Coverage):
+  return await bills.bill_coverage(call.graph, args)
+
+
+@expose(
   bills.PaymentMethods, Data, "Save payment method to funding account mappings", writes=True
 )
 async def bill_map(call: AccountingCall, args: bills.PaymentMethods):
@@ -512,9 +612,10 @@ PROGRAM = ExtensionProgram(
   "Every ID is a Block ID. Search vouchers by memo or reference with `query` and "
   '`features=["lexical"]`. Open one with `read_blocks` for its entries, evidence and '
   "reversals. New vouchers reach the search index later.\n\n"
-  "For personal bills use accounting_bill_preview with book and optional start/end "
-  "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, posted, "
-  "ignored, link, inferred, suspected or all. The default summary includes a review token "
+  "For imported bills use accounting_bill_preview with book and optional start/end "
+  "(UTC+8), rows (bill Block IDs), and status: unposted, pending, ready, draft, "
+  "held, excluded, posted, ignored, link, inferred, suspected or all. "
+  "The default summary includes a review token "
   "for the full filtered range. Group by party, name, kind or source. "
   "Set detail=True and use offset and limit to inspect exceptions and proposals.",
   tuple(_functions),
@@ -526,20 +627,33 @@ until its voucher is reversed or its draft deleted, and returns the existing vou
 When an earlier result is unclear, page through `accounting_vouchers` for that date, with
 no state filter, before creating it again. Use bill reconciliation for statement evidence.
 Set `evidence` to the Block IDs of the source email, bill or file.
+Use accounting_patch_draft to append evidence or edit the memo. For a reviewed draft,
+use accounting_review_draft with state held (pending), excluded (outside this book)
+or draft (resume), reason and actor. Held/excluded drafts retain their evidence and
+cannot be posted. Delete only a draft created in error.
 Tag receivable and payable lines with `"dimensions": {"party": party_id}` for settlement.
 
-For personal bills, find the attachment with query/read_blocks or use its Core file ID.
+For bills, find the attachment with query/read_blocks or use its Core file ID.
 For ZIP, use help("core"). If a password is needed, ask the user to provide it in the
 conversation and pass it in the action's password field.
 Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
 Call accounting_bill_import once per file using {"book": book, "file": block_id}.
+Supported bank exports include CCB personal current account XLS and CCB corporate TXT.
+Use accounting_bill_inspect before import to verify the file's own query dates, first and
+last transaction dates and any declared balance. Supply expected_start/expected_end
+when comparing dates stated in the email. An empty corporate export requires bank_account
+on import because the file does not identify the account; its balances remain unknown.
+Use accounting_bill_coverage with book, start, end and optional bank_account
+to review imported statement coverage and uncovered dates.
 Use accounting_accounts and accounting_bill_map to map exact payment methods to accounts.
 Preview the range with rules (first match wins; source/kind/party_contains/title_contains),
 overrides (row ID to category account, highest priority), default_expense, default_income
 and fee_account. Use detail=True and status pending, inferred or suspected to inspect
 exceptions. Check differences against existing vouchers. Correct their drafts, or reverse
 and regenerate posted vouchers when their entries are wrong.
-For the same transaction use matches (bank row ID to corresponding bill row ID).
+For the same transaction use matches (bank row ID to corresponding bill row ID or list
+of bill row IDs). For split payments, multiple bank row IDs may point to the same bill row.
+Amounts must balance, and differing transaction dates are flagged in preview.
 Use independent to request a standalone entry and funding_accounts (row ID to funding
 account) when the original method was unavailable. If preview lists duplicates, confirm
 the reviewed pairs with separate_from (row ID to a list of distinct row IDs).

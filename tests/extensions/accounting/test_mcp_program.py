@@ -50,6 +50,13 @@ async def exercise(mcp):
   assert "def accounting_accounts(" in guide
   assert "def accounting_post(" not in guide and "```python" not in guide
   assert "accounting_bill_preview" in guide and len(guide) < 8100
+  single = await query('help("accounting", "accounting_validate_drafts")')
+  assert "class DraftValidation(" in single and "class ValidateDrafts(" in single
+  assert "accounting_bill_preview" not in single
+  assert (await query('help("accounting", "post")', error=True))["kind"] == "function_error"
+  complete = await query('help("accounting", "*")')
+  assert "class DraftValidation(" in complete and "class VoucherQuery(" in complete
+  assert "def accounting_post(" not in complete
   chart = {
     item["code"]: item["id"] for item in await query(f"accounting_accounts({args!r})")
   }

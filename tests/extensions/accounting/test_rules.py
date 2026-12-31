@@ -129,6 +129,7 @@ def test_rebuilding_repairs_chains_recorded_before_the_rule(async_runner):
   async def run(rest):
     async with graph_uow() as uow:
       party = (await catalog.add_party(Graph(uow), rest.book, PARTY))["id"]
+    await rest.post("2026-11-01", "cash", "retained", "1")
     sale = await rest.post("2026-12-01", "receivable", "income", "120", party=party)
     transfer = await rest(
       "POST", "/periods/2026-12/profit-transfer", {"account_id": rest.accounts["retained"]}
@@ -433,3 +434,44 @@ def test_definitions_reject_rows_a_statement_cannot_calculate():
     Definition.model_validate(
       {"key": "d", "name": "d", "kind": "trial-balance", "rows": [row]}
     )
+
+
+@pytest.mark.database
+def test_settlement_preflight_on_legacy_and_new_accounts(async_runner):
+  async def run(rest):
+    legacy = await rest(
+      "POST", "/accounts", {"code": "2241", "name": "其他应付款", "category": "liability"}
+    )
+    account = rest.accounts["liability"] = legacy["id"]
+    first = rest.entry("2026-03-05", "expense", "liability", "210.01")
+    draft = await rest("POST", "/transactions", first)
+    second = await rest(
+      "POST", "/transactions", rest.entry("2026-03-05", "cash", "income", "2.50")
+    )
+    path = f"/transactions/{draft['id']}"
+    result = await rest("GET", path + "/validation")
+    assert result["valid"] and not result["issues"]
+    (warning,) = result["warnings"]
+    assert (
+      warning["party_missing"] and warning["line"] == 2 and warning["account_id"] == account
+    )
+    batch = {"transactions": [second["id"], draft["id"]]}
+    assert (await rest("POST", "/transactions/validate", batch))[1] == result
+    await rest("PATCH", f"/accounts/{account}", {"open_items": True})
+    ok, blocked = await rest("POST", "/transactions/validate", batch)
+    assert ok["valid"] and not ok["warnings"] and not blocked["valid"]
+    assert blocked["issues"][0]["field"] == "dimensions.party"
+    await rest("POST", path + "/post", {}, status=422)
+    party = await rest("POST", "/parties", {"name": "示例往来方"})
+    first["lines"][1]["dimensions"] = {"party": party["id"]}
+    await rest("PUT", path, first)
+    updated = await rest("GET", path + "/validation")
+    assert updated["valid"] and updated["warnings"] == []
+    await rest("POST", path + "/post", {})
+    await rest("PATCH", f"/accounts/{account}", {"open_items": False}, status=409)
+    page = await rest("GET", "/transactions", state="posted")
+    (row,) = page["rows"]
+    assert row["debit"] == row["credit"] == "210.01"
+    assert row["party_ids"] == [party["id"]] and row["evidence_count"] == 0
+
+  async_runner.run(scenario(run))

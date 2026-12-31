@@ -28,3 +28,8 @@ def test_template_discovery_only_requires_data(tmp_path, monkeypatch):
 
 def test_accounting_projection_is_excluded_from_vector_index():
   assert projection.RecordResolver.vector_index is False
+
+
+def test_other_receivables_and_payables_track_parties():
+  accounts = catalog.templates()["small-enterprise-cn"]["accounts"]
+  assert {"1221", "2241"} <= {row["code"] for row in accounts if row.get("open_items")}

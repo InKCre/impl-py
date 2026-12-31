@@ -58,6 +58,8 @@
 
 ## 开放扩展程序
 
+在 `query_extensions` 中用 `help()` 查找扩展，`help("accounting")` 查看当前权限下的函数。类型较多时，帮助会先给出函数清单。用 `help("accounting", "validate_drafts")` 查看单个函数的参数和返回类型，或用 `help("accounting", "*")` 取回全部类型。只读授权下，单独查询写函数也不会返回其定义。
+
 先在同一个 Peer 安装并启用目标扩展，再更新该 MCP Sink 的配置。下例授予一个扩展读写访问。只读访问可省略 `write` 或设为 `false`。省略 `extensions` 时，Sink 继续提供原有工具。
 
 ```json
@@ -90,6 +92,22 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 明文 ZIP 可省略 `password`。若工具提示需要密码，请在对话中请用户提供，然后填入 `password` 字段。若密码错误，请用户核对后再提交。密码字段仅供这次解压使用，脚本和摘要中应省略密码。InKCre 不把此字段写入块、任务、应用日志或追踪记录。客户端仍能看到它提交的参数。响应的 `files` 包含文件块 ID 和文件名。使用前检查 `complete`。解压件被删除时，响应标出不完整和已知的缺件数。重新提供密码可补齐缺件，保留现有文件块。沿 `core.zip.member` 可回到原 ZIP。
 
 支持存储或 Deflate 压缩的普通 ZIP、ZipCrypto 和 WinZip AES。每份 ZIP 最多 128 个成员，输入和单个文件上限均为 16 MiB，展开后合计上限为 32 MiB。文件名只用来显示。
+
+通过 `read_blocks` 的 `solved` 模式读取文件时，`detected_media_type` 根据当前文件字节重新计算。ZIP 与 Office 文件共享签名，因此进一步读取目录结构以区分 ZIP、DOCX、XLSX 和 PPTX。识别目录无需解密成员。此前因相同签名而误报 Word 类型的 Core 文件块重新读取后即可获得正确的识别结果，已保存的邮件附件也可以直接读取。文件元数据中的 `media_type` 仍记录保存时的类型。浏览时可与字节检测结果分别查看。旧词法投影中的媒体类型会保留到下次重建对应索引。
+
+### 读取文件中的纯文本
+
+对 `core.file.v1` 类型的文件块（包括 ZIP 解压后的 TXT 或 CSV），用 `invoke_resolver_methods` 调用以下参数读取首屏。其中 456 是实际文件块 ID。
+
+```json
+{
+  "calls": [
+    {"block": 456, "method": "get_text_page", "arguments": {"offset": 0}}
+  ]
+}
+```
+
+每页返回最多 8,000 个 Unicode 字符、`encoding`、`total_lines` 和 `next_offset`。把上一页的 `next_offset` 传入下一次的 `offset`，直到返回 `null`。偏移量以解码后的字符为单位。支持严格 UTF-8 及带 BOM 的 UTF-8、UTF-16、UTF-32，拒绝含非文本控制字符的内容。上述文本方法的文件读取上限为 16 MiB。小文件也可直接调用 `get_text`。
 
 ## 从名片查往来，按需启用人物整理
 

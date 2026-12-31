@@ -1,6 +1,6 @@
 {
   "name": "小企业会计准则",
-  "version": 1,
+  "version": 2,
   "sources": [
     "https://kjs.mof.gov.cn/zhengcefabu/201111/t20111107_605525.htm",
     "https://kjs.mof.gov.cn/zhengcefabu/201111/P020111118325852319878.pdf",
@@ -66,6 +66,7 @@
     {
       "code": "1221",
       "name": "其他应收款",
+      "open_items": true,
       "category": "asset"
     },
     {
@@ -229,6 +230,7 @@
     {
       "code": "2241",
       "name": "其他应付款",
+      "open_items": true,
       "category": "liability"
     },
     {

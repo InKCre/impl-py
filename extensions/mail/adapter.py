@@ -1040,12 +1040,21 @@ class IMAPAdapter:
     client.select_folder(mailbox_name, readonly=False)
     client.add_flags([uid], [b"\\Seen"], silent=True)
 
-  async def fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
-    return await self._run(self._fetch_part, mailbox_name, uid, part_id)
+  async def fetch_part(
+    self, mailbox_name: str, uid_validity: int, uid: int, part_id: str
+  ) -> bytes:
+    return await self._run(self._fetch_part, mailbox_name, uid_validity, uid, part_id)
 
-  def _fetch_part(self, mailbox_name: str, uid: int, part_id: str) -> bytes:
+  def _fetch_part(
+    self, mailbox_name: str, uid_validity: int, uid: int, part_id: str
+  ) -> bytes:
     client = self._connected()
-    client.select_folder(mailbox_name, readonly=True)
+    selected = client.select_folder(mailbox_name, readonly=True)
+    if (
+      selected.get(b"UIDVALIDITY") is None
+      or _number(selected[b"UIDVALIDITY"]) != uid_validity
+    ):
+      raise MailAdapterError("MIME part mailbox UIDVALIDITY changed")
     response = client.fetch([uid], [f"BODY.PEEK[{part_id}]"]).get(uid, {})
     payload = _response_value(response, f"BODY[{part_id}]".encode())
     if not isinstance(payload, bytes):

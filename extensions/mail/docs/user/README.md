@@ -8,6 +8,14 @@
 
 升级后，已有来源配置中明确保存的选择继续生效。旧来源若未保存 `ordinary_mark_as_seen`，将采用新默认值 `false`。希望继续在普通采集后标记邮件为已读时，可显式设为 `true`。
 
+## 从实时检索取回附件
+
+在 MCP 中查询 Mail Source 时，每条外部命中都带有邮箱名、UIDVALIDITY 和 UID。已经收集的邮件会同时返回该邮件的本地 `block` ID，可直接打开邮件。若 `block` 为 `null`，先执行普通采集或覆盖该邮件时间的历史回填，完成后重新查询同一来源。
+
+用 `read_blocks` 的 `solved` 模式读取邮件块，在 `mime_parts` 中选择所需附件块，再以该附件块 ID 读取 `solved` 内容。首次读取会按邮件的精确投递定位取回文件，并返回关联文件块的 ID。邮箱的 UIDVALIDITY 已变化时会报告取件失败，重新收集对应邮件后再读取。
+
+ZIP 文件可以交给 [Core 文件工具](../../../../docs/40-deployment/mcp-sink.md#解压-core-文件块) 解压。有了成员文件块 ID，TXT 和 CSV 等纯文本可在 MCP 中通过 `get_text_page` 分页读取。
+
 ## 导入本地邮件归档
 
 在安装了 Mail 扩展的 Python InKCre 主机上，使用本地操作员工具导入已导出的邮件。先确认当前 InKCre 运行环境配置指向要写入的信息库，准备好这一版本的 Python 依赖。在源码工作树中使用 PDM 运行，已安装的运行环境可直接使用其 Python。

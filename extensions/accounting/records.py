@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from .domain import VoucherState
+
 
 class Record(BaseModel):
   model_config = ConfigDict(extra="allow")
@@ -41,15 +43,42 @@ class BalanceRecord(AccountRecord, BalanceValues):
   pass
 
 
+class VoucherCounts(BaseModel):
+  posted: int
+  draft: int
+  held: int
+  excluded: int
+
+
+class ExcludedTrialDraft(BaseModel):
+  id: int
+  date: str
+  reason: Literal["held", "excluded", "incomplete_amounts"]
+
+
+class AccountingScope(BaseModel):
+  basis: Literal["posted", "posted_with_drafts"]
+  start: str | None
+  end: str | None
+  opening: VoucherCounts
+  period: VoucherCounts
+  opening_status: Literal["unbounded", "prior_posted_activity", "no_prior_posted_activity"]
+  period_closed: bool | None
+  locked_through: str | None
+  included_draft_ids: list[int] | None = None
+  excluded_drafts: list[ExcludedTrialDraft] | None = None
+
+
 class TrialBalance(BaseModel):
   rows: list[BalanceRecord]
   total: BalanceValues
+  scope: AccountingScope
 
 
 class VoucherHeader(Record):
   date: str
   memo: str
-  state: Literal["draft", "posted", "void"]
+  state: VoucherState
   series: str
   number: int | None
   reference: str | None = None
@@ -70,8 +99,23 @@ class VoucherRecord(VoucherHeader):
   lines: list[Posting]
 
 
+class DraftValidation(Record):
+  valid: bool
+  issues: list[dict]
+  warnings: list[dict]
+  adjustment: dict | None
+
+
+class VoucherSummary(VoucherHeader):
+  currency_id: int
+  debit: str
+  credit: str
+  evidence_count: int
+  party_ids: list[int]
+
+
 class Vouchers(BaseModel):
-  rows: list[VoucherHeader]
+  rows: list[VoucherSummary]
   total: int
 
 
@@ -105,6 +149,11 @@ class Report(BaseModel):
   rows: list[ReportLine]
   checks: list[ReportCheck]
   can_issue: bool
+  # Previously issued snapshots have no coverage metadata.
+  scope: AccountingScope | None = None
+  comparison_scope: AccountingScope | None = None
+  reconciliation_ok: bool | None = None
+  issue_blockers: list[str] | None = None
 
 
 class IssueReceipt(BaseModel):
@@ -158,18 +207,47 @@ class DeletedDraft(Record):
   deleted: bool
 
 
-class BillImportReceipt(BaseModel):
+class BillStatementFile(BaseModel):
   source: str
+  format: str
   count: int
   bank_account: str
+  bank_account_source: Literal["file", "provided"] | None
   start: str
   end: str
+  first_transaction_date: str | None
+  last_transaction_date: str | None
+  opening_balance: str | None
+  closing_balance: str | None
   methods: list[str]
   file: int
+
+
+class BillInspection(BillStatementFile):
+  warnings: list[str]
+
+
+class BillImportReceipt(BillInspection):
   added: int
   duplicates: int
   changed_status: int
   unmapped: list[str]
+
+
+class BillInterval(BaseModel):
+  start: str
+  end: str
+
+
+class BillAccountCoverage(BaseModel):
+  bank_account: str
+  covered: list[BillInterval]
+  gaps: list[BillInterval]
+  files: list[BillStatementFile]
+
+
+class BillCoverage(BillInterval):
+  accounts: list[BillAccountCoverage]
 
 
 class BillMethodMappings(BaseModel):
@@ -247,7 +325,9 @@ class BillReviewRow(BaseModel):
   model_config = ConfigDict(extra="allow")
 
   date: str
-  status: Literal["pending", "ready", "draft", "posted", "ignored", "link"]
+  status: Literal[
+    "pending", "ready", "draft", "held", "excluded", "posted", "ignored", "link"
+  ]
   reason: str
   voucher: int | None
   ownership_conflict: bool
@@ -302,11 +382,17 @@ class BillGenerateBatch(BaseModel):
 BillGenerateResult = BillGeneratePostedDetail | BillGenerateDetail | BillGenerateBatch
 
 
+class SkippedBillDraft(BaseModel):
+  id: int
+  state: Literal["held", "excluded"]
+
+
 class BillPostResult(BaseModel):
   posted: int
   remaining: int
   first: int | None
   last: int | None
+  skipped: list[SkippedBillDraft] = []
 
 
 class Download(BaseModel):

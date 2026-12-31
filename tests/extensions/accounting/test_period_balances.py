@@ -170,7 +170,7 @@ async def check_balances(client, book, accounts, docs, start, end, raw_dates):  
   with record_sql() as statements:
     response = await client.get(f"/books/{book}/ledgers/trial-balance", params=query)
   assert response.status_code == 200, response.text
-  assert len(statements) <= (6 if raw_dates else 4), statements
+  assert len(statements) <= (7 if raw_dates else 5), statements  # One coverage query.
   aggregates = [dates for sql, dates in statements if "denominator_totals" in sql]
   assert aggregates == ([raw_dates, raw_dates] if raw_dates else [])
   print(f"{start}..{end}: {len(statements)} database calls")
@@ -265,7 +265,7 @@ async def exercise_boundaries():
         f"/books/{book}/ledgers/trial-balance", params={"end": "2026-06-15"}
       )
     assert response.status_code == 200, response.text
-    assert len(statements) <= 5
+    assert len(statements) <= 6  # One coverage query.
     print(f"end=2026-06-15, base currency only: {len(statements)} database calls")
 
     await simulate_legacy_summaries(book)

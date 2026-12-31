@@ -121,7 +121,7 @@ class Bindings:
     self.context = context
     self.writable = writable
 
-  def help(self, extension: str | None = None) -> str:
+  def help(self, extension: str | None = None, function: str | None = None) -> str:
     if extension is None:
       return (
         "\n".join(
@@ -130,16 +130,33 @@ class Bindings:
         )
         or "No active extensions are exposed by this Sink."
       )
+    if not isinstance(extension, str):
+      raise FunctionError("Pass the extension name as a string")
     grant = self.grants.get(extension)
     if grant is None:
       raise FunctionError(
         f"Extension {extension!r} is disabled or unavailable to this Sink"
       )
+    prefix = extension.replace("-", "_")
+    if function is not None and function != "*":
+      if not isinstance(function, str):
+        raise FunctionError("Pass the function name as a string")
+      short = function.removeprefix(prefix + "_")
+      for candidate in grant.program.functions:
+        if candidate.name == short and (not candidate.writes or grant.write):
+          selected = replace(grant.program, functions=(candidate,))
+          return extension_stub(extension, selected, writable=grant.write)
+      raise FunctionError("No such function available to this Sink")
     sections = [grant.program.guide]
     if grant.write and grant.program.write_guide:
       sections.append(grant.program.write_guide)
     sections.append(
-      extension_stub(extension.replace("-", "_"), grant.program, writable=grant.write)
+      extension_stub(
+        extension,
+        grant.program,
+        writable=grant.write,
+        overview=function is None,
+      )
     )
     return "\n\n".join(sections)
 

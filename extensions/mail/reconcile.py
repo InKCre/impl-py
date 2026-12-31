@@ -7,6 +7,7 @@ import typing
 import pydantic
 
 from app.business.source import SourceManager
+from inkcre_core.business.source import SourceSearchPage
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
@@ -92,6 +93,68 @@ def _json(content: str) -> dict[str, typing.Any] | None:
   except (TypeError, json.JSONDecodeError):
     return None
   return value if isinstance(value, dict) else None
+
+
+async def _find_live_occurrences(
+  uow: SourceUnitOfWork, mailbox_id: int, uid_validity: int, uids: set[int]
+) -> dict[int, list[RelationModel]]:
+  matches = await uow.graph.relations.find_json_field_many(
+    "",
+    "uid",
+    {str(uid) for uid in uids},
+    from_ids=(mailbox_id,),
+  )
+  occurrences: dict[int, list[RelationModel]] = {}
+  for relation in matches:
+    value = _json(relation.content)
+    if (
+      value is not None
+      and value.get("type") == "contains"
+      and value.get("uid_validity") == uid_validity
+      and isinstance(uid := value.get("uid"), int)
+    ):
+      occurrences.setdefault(uid, []).append(relation)
+  return occurrences
+
+
+async def associate_collected_hits(
+  uow: SourceUnitOfWork, source_block: int, page: SourceSearchPage
+) -> SourceSearchPage:
+  """Resolve exact IMAP occurrences within the searched Source, without creating Blocks."""
+  if not page.hits:
+    return page
+  locator = page.hits[0].locator
+  mailbox = locator["mailbox"]
+  uid_validity = locator["uid_validity"]
+  anchors = await uow.graph.relations.get_outgoing_blocks(
+    (source_block,),
+    "manages",
+    target_field=((MAILBOX_RESOLVER,), "name", (str(mailbox),)),
+  )
+  mailbox_ids = {_persisted_id(block) for _, block in anchors}
+  if len(mailbox_ids) != 1:
+    return page
+  occurrences = await _find_live_occurrences(
+    uow,
+    next(iter(mailbox_ids)),
+    int(uid_validity),
+    {int(hit.locator["uid"]) for hit in page.hits},
+  )
+  unique = {
+    uid: relations[0].to_ for uid, relations in occurrences.items() if len(relations) == 1
+  }
+  blocks = {
+    block.id
+    for block in await uow.graph.blocks.get_many(tuple(set(unique.values())))
+    if block.resolver == EMAIL_RESOLVER
+  }
+  hits = []
+  for hit in page.hits:
+    block_id = unique.get(int(hit.locator["uid"]))
+    if block_id is not None and block_id in blocks:
+      hit = hit.model_copy(update={"block": block_id})
+    hits.append(hit)
+  return page.model_copy(update={"hits": tuple(hits)})
 
 
 class MailGraphReconciler:
@@ -480,15 +543,8 @@ class MailGraphReconciler:
     uid_validity: int,
     uid: int,
   ) -> RelationModel | None:
-    relations = await self.uow.graph.relations.get(mailbox_id, include_in=False)
-    matches = [
-      relation
-      for relation in relations
-      if (value := _json(relation.content))
-      and value.get("type") == "contains"
-      and value.get("uid_validity") == uid_validity
-      and value.get("uid") == uid
-    ]
+    occurrences = await _find_live_occurrences(self.uow, mailbox_id, uid_validity, {uid})
+    matches = occurrences.get(uid, [])
     return matches[0] if len(matches) == 1 else None
 
   async def _email_by_locator(

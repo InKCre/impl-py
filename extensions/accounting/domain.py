@@ -50,6 +50,9 @@ Amount = Annotated[
 ]
 Category = Literal["asset", "liability", "equity", "income", "expense", "cost"]
 Side = Literal["debit", "credit"]
+DraftState = Literal["draft", "held", "excluded"]
+VoucherState = Literal["draft", "held", "excluded", "posted", "void"]
+INACTIVE_DRAFT_STATES = frozenset({"held", "excluded"})
 Metric = Literal["opening", "closing", "debit", "credit", "party_debit", "party_credit"]
 ReportKind = Literal["balance-sheet", "income-statement", "cash-flow", "trial-balance"]
 # An income statement reports the period's activity, so balances have no meaning there.
@@ -106,7 +109,12 @@ class Account(Input):
     return self
 
 
+class DraftBatch(Input):
+  transactions: Annotated[list[ID], Field(min_length=1, max_length=1000)]
+
+
 class AccountPatch(Input):
+  open_items: bool | None = None
   name: Name | None = None
   category: Category | None = None
   inactive: bool | None = None
@@ -154,6 +162,17 @@ class Voucher(Input):
 class Action(Input):
   reason: Name
   actor: Name | None = None
+
+
+class DraftReview(Input):
+  state: DraftState
+  reason: Name
+  actor: Name
+
+
+class DraftPatch(Input):
+  memo: Notes | None = None
+  append_evidence: Annotated[list[ID], Field(max_length=100)] = Field(default_factory=list)
 
 
 class Post(Input):

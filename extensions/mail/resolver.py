@@ -501,7 +501,7 @@ class MailMimePartResolver(
 
   async def _materialize(self, root: CanonicalMimePart) -> BlockModel:
     context = await self._resolve_remote_context()
-    source, mailbox_name, uid, part_id = context
+    source, mailbox_name, uid_validity, uid, part_id = context
     setup = MailSourceConfig.model_validate(source.config)
     state = MailSourceState.model_validate(source.state or {})
     adapter = create_mail_adapter(setup.protocol, setup.parameters)
@@ -509,7 +509,7 @@ class MailMimePartResolver(
       async with adapter:
         if state.binding is None or state.binding != adapter.binding:
           raise MailMaterializationUnavailable("Mail Source access binding is unavailable")
-        raw = await adapter.fetch_part(mailbox_name, uid, part_id)
+        raw = await adapter.fetch_part(mailbox_name, uid_validity, uid, part_id)
     except MailAdapterError as error:
       raise MailMaterializationUnavailable(str(error)) from error
     content = decode_transfer(raw, root.transfer_encoding)
@@ -557,7 +557,7 @@ class MailMimePartResolver(
       )
       return child
 
-  async def _resolve_remote_context(self) -> tuple[SourceModel, str, int, str]:
+  async def _resolve_remote_context(self) -> tuple[SourceModel, str, int, int, str]:
     async with source_uow() as uow:
       owner_relations = await uow.graph.relations.get(self.block_id, include_out=False)
       owner_blocks = {
@@ -591,6 +591,7 @@ class MailMimePartResolver(
           not locator
           or locator.get("type") != "contains"
           or not isinstance(locator.get("uid"), int)
+          or not isinstance(locator.get("uid_validity"), int)
           or mailbox is None
           or mailbox.resolver != MAILBOX_RESOLVER
         ):
@@ -603,7 +604,13 @@ class MailMimePartResolver(
           if source is None or source.type != "extensions.mail.source.Source":
             continue
           mailbox_content = CanonicalMailbox.model_validate_json(mailbox.content)
-          return source, mailbox_content.name, locator["uid"], part_id
+          return (
+            source,
+            mailbox_content.name,
+            locator["uid_validity"],
+            locator["uid"],
+            part_id,
+          )
     raise MailMaterializationUnavailable("No live exact Mail occurrence is available")
 
   async def get_text(

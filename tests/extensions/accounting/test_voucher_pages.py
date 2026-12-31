@@ -40,10 +40,22 @@ async def exercise_pages():
     ]
     blocks = await graph.add_many("transaction", headers)
     await graph.links([(row_id(block), book["id"], "book") for block in blocks])
+    currency = book["base_currency_id"]
+    await graph.links([(row_id(block), currency, "currency") for block in blocks])
     # Two identical incoming edges must not duplicate a voucher or change the count.
     await graph.links([(row_id(blocks[0]), book["id"], "book")])
     await graph.add("transaction", headers[0], other["id"])
-    docs = [view(block) for block in blocks]
+    docs = [
+      dict(
+        view(block),
+        currency_id=currency,
+        debit="0",
+        credit="0",
+        evidence_count=0,
+        party_ids=[],
+      )
+      for block in blocks
+    ]
 
   app = FastAPI()
   app.include_router(api)
@@ -66,8 +78,9 @@ async def exercise_pages():
         event.remove(engine, "after_cursor_execute", observe)
       assert response.status_code == 200, response.text
       assert response.json() == {"rows": [docs[i] for i in indices], "total": total}
-      # Allow the book lookup and an independent count, even on a past-end page.
-      assert received and sum(received) <= len(indices) + 2, received
+      # Book lookup, count, page and one batch of links for just that page.
+      assert 0 < len(received) <= 4, received
+      assert sum(received) <= len(indices) * 3 + int(0 in indices) + 2, received
 
     await check([6, 4, 7, 2, 5, 3, 1, 0], 8)
     await check([2], 8, offset=3, limit=1)
