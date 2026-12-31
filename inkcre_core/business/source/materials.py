@@ -15,6 +15,8 @@ class UnsupportedReference(ValueError):
   pass
 
 
+REFERENCE_PREFIX = '{"type":"material reference",'
+
 type Original = tuple[int, str]
 type Target = Original | Webpage
 # A known link without a public copy must not trigger an anonymous fetch.
@@ -61,9 +63,17 @@ async def store_webpages(
     {f"source.webpage:{page.url}" for page in pages.values()}
   )
   text = {url: f"{page.title}\n{page.url}\n\n{page.text}" for url, page in pages.items()}
+  # Only another archived webpage can be reused. A verbatim personal copy is editable.
+  matches = await uow.blocks.matching_content("core.text.v1", text.values())
+  candidates = {row_id(b): b.content for b in matches if b.storage is None}
+  citations = await uow.relations.get_for_endpoints(
+    candidates, endpoint="to", content_prefix=REFERENCE_PREFIX
+  )
+  cited = {edge.to_block_id for edge in citations if edge.from_block_id is not None}
   ids: dict[str, int] = {}
-  for match in await uow.blocks.matching_content("core.text.v1", text.values()):
-    ids.setdefault(match.content, row_id(match))
+  for key, value in candidates.items():
+    if key in cited:
+      ids.setdefault(value, key)
   new = dict.fromkeys(value for value in text.values() if value not in ids)
   blocks = await uow.blocks.create_many(
     BlockForm(resolver="core.text.v1", content=s) for s in new
@@ -73,7 +83,7 @@ async def store_webpages(
 
 
 async def collect_reference(url: str, *, source_id: int | None) -> tuple[int, str]:
-  """Collect a standalone original without a referring Block."""
+  """A standalone copy has no incoming citation to identify it on a later call."""
   result = await resolve_reference(url, source_id=source_id)
   if not isinstance(result, Webpage):
     return result

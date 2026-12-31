@@ -33,7 +33,7 @@ from inkcre_core.business.organization import jobs as organization_jobs  # noqa:
 from inkcre_core.business.info_base.resolver import ResolverManager
 from inkcre_core.business.source import SourceManager
 from tests.jobs import execute_job, run_job
-from tests.database import isolated_config
+from tests.database import isolated_config, seed_block_id
 from inkcre_core.business.job import JobManager
 from inkcre_core.database_contract.jobs import (
   MATERIAL_SUMMARY,
@@ -161,8 +161,12 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   catalog = await expand_from_agent()
   assert isinstance(catalog, list) and len(catalog) == 3
   assert "editor" not in str(catalog) and not fetches
+  personal_copy = seed_block_id(
+    f"Primary source\n{FIRST}-final\n\nOriginal contribution from {FIRST}."
+  )
   collected = await expand_from_agent(url=FIRST)
   assert isinstance(collected, list) and len(collected) == 1
+  assert collected[0]["original"] != personal_copy
   assert fetches == [FIRST] and not prompts
   again = await execute_job(
     REFERENCE_EXPANSION.id, {"block": another.id, "action": "collect", "urls": [FIRST]}
@@ -248,6 +252,10 @@ async def test_expand_one_issue_and_resume_missing_work(monkeypatch, source):
   updated = await execute_job(MATERIAL_SUMMARY.id, {"block": one["original"], "model": 3})
   assert updated.state["items"][0]["summary"] != one["summary"]
   assert prompts[-1] == "Corrected fact"
+  with pytest.raises(ValueError, match=rf"original Blocks.*{one['original']}"):
+    await SynthesisBehaviorResolver.create_synthesis(
+      "Two versions of one source", [one["summary"], updated.state["items"][0]["summary"]]
+    )
   assert len(prompts) == 4
   await run()
   assert len(fetches) == 3

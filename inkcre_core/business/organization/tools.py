@@ -174,7 +174,8 @@ async def record_evidence_stance(input: EvidenceStanceProposal) -> JSONValue:
   description=(
     "Create reusable multi-source information preserving provenance, "
     "disagreement, uncertainty and speaker attribution; copies do not "
-    "multiply corroboration."
+    "multiply corroboration. Use summaries to select originals, then "
+    "read and cite the originals."
   ),
 )
 async def create_synthesis(input: SynthesisProposal) -> JSONValue:

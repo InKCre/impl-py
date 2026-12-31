@@ -1115,6 +1115,7 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     block_ids: typing.Collection[BlockID],
     contents: typing.Collection[str] | None,
     endpoint: RelationEndpoint = "both",
+    content_prefix: str | None = None,
   ) -> sa.Select[tuple[RelationModel]]:
     # One array is shared by both directions of an unordered scan.
     statement = sqlmodel.select(RelationModel).where(
@@ -1122,18 +1123,23 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     )
     if contents is not None:
       statement = statement.where(in_text(RELATION_CONTENT, contents))
+    if content_prefix is not None:
+      statement = statement.where(
+        RELATION_CONTENT.startswith(content_prefix, autoescape=True)
+      )
     return statement
 
   async def get_for_endpoints(
     self,
     block_ids: typing.Collection[BlockID],
     *,
-    contents: typing.Collection[str] | None,
+    contents: typing.Collection[str] | None = None,
     endpoint: RelationEndpoint = "both",
+    content_prefix: str | None = None,
   ) -> tuple[RelationModel, ...]:
     if not block_ids or (contents is not None and not contents):
       return ()
-    statement = self._for_endpoints(block_ids, contents, endpoint)
+    statement = self._for_endpoints(block_ids, contents, endpoint, content_prefix)
     return await self._rows(statement)
 
   async def scan_for_endpoints(
@@ -1290,14 +1296,13 @@ class RelationRepository(_GraphRepository[RelationModel, RelationCreateForm]):
     if not block_ids:
       return ()
     statement = self._for_endpoints(
-      block_ids, None if content is None else (content,), endpoint="from"
+      block_ids,
+      None if content is None else (content,),
+      endpoint="from",
+      content_prefix=content_prefix,
     )
     if to_ids is not None:
       statement = statement.where(in_ids(TO_BLOCK, to_ids))
-    if content_prefix is not None:
-      statement = statement.where(
-        RELATION_CONTENT.startswith(content_prefix, autoescape=True)
-      )
     return await self._rows(statement, lock=lock)
 
   async def outgoing_integer_candidates(

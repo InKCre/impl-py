@@ -74,10 +74,17 @@ class SynthesisBehaviorResolver(
       if previous is not None and previous not in found:
         raise ValueError("Previous synthesis Block does not exist")
 
-      if await uow.relations.get_outgoing_many(
-        sources, to_ids=sources, content_prefix=MATERIAL_SUMMARY_RELATION_PREFIX
-      ):
-        raise ValueError("A material and its summary cannot be independent sources")
+      summaries = await uow.relations.get_for_endpoints(
+        sources, endpoint="to", content_prefix=MATERIAL_SUMMARY_RELATION_PREFIX
+      )
+      if summaries:
+        originals = sorted(
+          {edge.from_block_id for edge in summaries if edge.from_block_id is not None}
+        )
+        raise ValueError(
+          "Summaries are not independent sources. Read and cite the original Blocks "
+          f"instead: {originals}"
+        )
       ids = await uow.blocks.matching_content_ids("core.text.v1", proposal.text)
       targets = ids if previous is None else (*ids, previous)
       origins: dict[BlockID, dict[BlockID, list[RelationModel]]] = defaultdict(dict)

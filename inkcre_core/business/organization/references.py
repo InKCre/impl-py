@@ -21,7 +21,6 @@ from .contracts import OrganizationExecutionError
 from .reference_policy import CollectionRule
 
 _REFERENCES = pydantic.TypeAdapter(list[MaterialReference])
-REFERENCE_PREFIX = '{"type":"material reference",'
 
 
 async def _select(
@@ -63,7 +62,9 @@ async def _select(
 
 
 async def _linked(uow: GraphUnitOfWork, block_id: int) -> dict[str, int]:
-  edges = await uow.relations.get_outgoing_many([block_id], content_prefix=REFERENCE_PREFIX)
+  edges = await uow.relations.get_outgoing_many(
+    [block_id], content_prefix=materials.REFERENCE_PREFIX
+  )
   # Whole-collection summaries follow the saved links, independent of the query plan.
   return {
     json.loads(edge.content)["url"]: edge.to_block_id for edge in sorted(edges, key=row_id)
@@ -77,7 +78,7 @@ async def collected_references(block_id: int) -> dict[str, int]:
 
 async def _archive(uow: GraphUnitOfWork, urls: set[str]) -> materials.Archive:
   """Only a saved webpage is reusable by URL. Native names may change hands."""
-  edges = await uow.relations.find_json_field_many(REFERENCE_PREFIX, "url", urls)
+  edges = await uow.relations.find_json_field_many(materials.REFERENCE_PREFIX, "url", urls)
   targets = await uow.blocks.metadata({edge.to_block_id for edge in edges})
   archive: materials.Archive = {}
   for edge in edges:
