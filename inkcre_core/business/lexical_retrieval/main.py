@@ -14,7 +14,11 @@ from inkcre_core.business.info_base.resolver import (
   UnsupportedResolverCapability,
 )
 from inkcre_core.business.info_base.storage import StorageManager
-from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow, lexical_uow
+from inkcre_core.persistence.lexical_retrieval.uow import (
+  lexical_read_uow,
+  lexical_uow,
+  store_projections,
+)
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.query import BlockQueryFilters
 from inkcre_core.schemas.lexical_retrieval import (
@@ -313,22 +317,20 @@ class LexicalRetrievalManager:
           )
       if filenames:
         try:
-          async with lexical_uow() as repository:
-            await repository.upsert(
-              filenames, replace_current=False, rebuild_cutoff=None, content_pending=True
-            )
+          await store_projections(
+            filenames, replace_current=False, rebuild_cutoff=None, content_pending=True
+          )
         except Exception:
           logger.exception(
             "File name indexing failed", extra={"batch_size": len(filenames)}
           )
       if projections:
         try:
-          async with lexical_uow() as repository:
-            indexed = await repository.upsert(
-              projections,
-              replace_current=materialize_missing,
-              rebuild_cutoff=rebuild_cutoff,
-            )
+          indexed = await store_projections(
+            projections,
+            replace_current=materialize_missing,
+            rebuild_cutoff=rebuild_cutoff,
+          )
         except Exception as error:
           logger.exception(
             "Lexical projection batch upsert failed",
