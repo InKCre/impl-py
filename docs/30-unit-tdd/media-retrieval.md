@@ -57,7 +57,9 @@ hits(found) | hits(found).expand(direction="in")
 
 `GET /retrieval/media/status?profile=7&block=42` 对应 MCP 的 `media_index_status({"profile":7,"block":42})`。省略 `block` 查整套索引。提供块 ID 时返回解析到的原件和 `positions` 中的各采样位置。状态查询不会发起模型请求。
 
-- `targets` 按材料计数。`not_indexed` 表示尚无目标，`pending` 等待处理，`processing` 正在处理，`partial` 等待续作。`unavailable` 表示没有适用材料，`source_failed` 表示原件读取失败，`decode_failed` 表示内容无法解码。
+- `targets` 按材料计数。`not_indexed` 表示尚无目标，`pending` 等待处理，`processing` 正在处理，`partial` 等待续作。`unavailable` 表示没有适用材料，`source_failed` 表示一般原件读取失败，`decode_failed` 表示内容无法解码。
+- X 视频索引与保存共用下载规则。优先选码率最高的可信 MP4，声明大小或流式读取超过 64 MiB 时依次尝试较小版本。请求共用 30 秒时限。访问被拒、重定向和格式不符时不会遍历其他版本。
+- 原件读取失败保留已有样本，一小时后重试。HTTP 403、404、410 分别记录为 `http_403`、`http_404`、`http_410`。连续出现同一状态后，每 24 小时重试一次。更新块内容、存储或 Resolver 后，原目标失效，下轮按新资料处理。
 - `samples` 按证据计数。`local` 是本地证据，`ready` 是已生成语义向量的画面。`duplicates` 是除首份以外的相同文件数。
 - `rejected` 表示提供商明确拒绝该内容。保留字节摘要、可用的图像特征、音频和已有文字。后续帧和其他材料继续处理。同一空间内有拒绝记录的样本不会自动重发，也不会转交其他提供商。整条视频可同时包含可搜帧和被拒帧。主动重建会清理旧记录并重新处理。
 - `declined` 是其他明确拒绝，`rate_limited` 按限流指示等待，`budget` 等待额度，`failed` 表示其他调用失败。查询阶段的通道问题单列在 `errors` 中，检索程序将部分失败写入 `diagnostics[].feature_error`，其他通道的命中仍会返回。

@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from aiohttp import ClientResponseError
+
 from inkcre_core.business.ai.budget import AIQuotaExceeded
 from inkcre_core.business.ai.contracts import (
   AIContentRejected,
@@ -17,7 +19,7 @@ from inkcre_core.database_contract.jobs import EmbeddingMaintenanceOptions
 from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.persistence.semantic_retrieval.segments import Target
 from inkcre_core.schemas.ai import EmbeddingProfileModel
-from inkcre_core.schemas.media_retrieval import Feature
+from inkcre_core.schemas.media_retrieval import MEDIA_SOURCE_FAILURES, Feature
 
 from .features import Sample, extract
 
@@ -63,6 +65,13 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
     samples = await read_samples(target.block)
   except MediaDecodeError:
     return [], "decode_failed", None, 0
+  except ClientResponseError as error:
+    # Never copy a signed source URL to the job diagnostics.
+    reason = f"http_{error.status}"
+    if reason in MEDIA_SOURCE_FAILURES:
+      retry = 86400 if target.previous_reason == reason else 3600
+      return [], reason, retry, 0
+    return [], "source_failed", 3600, 0
   except Exception:
     return [], "source_failed", 3600, 0
   if not samples:
@@ -145,7 +154,7 @@ async def maintain_media(
             "block",
             target.block,
             "failed"
-            if reason in ("failed", "decode_failed", "source_failed")
+            if reason in ("failed", "decode_failed", *MEDIA_SOURCE_FAILURES)
             else "unavailable",
             reason,
           )

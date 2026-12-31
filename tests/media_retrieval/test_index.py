@@ -519,3 +519,60 @@ def test_cross_modal_features_are_composable_over_http_and_mcp(
     == 120000
   )
   assert len(calls) == before
+
+
+def test_source_http_backoff_tracks_current_pointer_and_status(
+  graph, async_runner, monkeypatch
+):
+  import aiohttp
+  from typing import cast
+
+  pid, _, ids = graph
+  block = ids[0]
+  status = 404
+
+  async def missing(self):
+    raise aiohttp.ClientResponseError(
+      cast(aiohttp.RequestInfo, None), (), status=status, message="signed-url-hidden"
+    )
+
+  monkeypatch.setattr(ImageResolver, "read_media", missing)
+  for status, reason, hours in (
+    (404, "http_404", 1),
+    (404, "http_404", 24),
+    (403, "http_403", 1),
+    (403, "http_403", 24),
+    (503, "source_failed", 1),
+    (410, "http_410", 1),
+    (410, "http_410", 24),
+  ):
+    with TestSession() as db:
+      db.connection().execute(
+        sqlalchemy.text("""
+        UPDATE inkcre_internal.semantic_index_targets
+        SET due_at=now()-interval '1 day' WHERE profile=:pid AND block=:b
+      """),
+        {"pid": pid, "b": block},
+      )
+      db.commit()
+    result = async_runner.run(
+      SemanticRetrievalManager.maintain(pid, EmbeddingMaintenanceOptions(scan_page_size=1))
+    )
+    assert result.failed == 1
+    assert result.diagnostics[0].reason == reason
+    assert "signed-url-hidden" not in result.model_dump_json()
+    with TestSession() as db:
+      remaining = db.connection().scalar(
+        sqlalchemy.text("""
+        SELECT extract(epoch FROM due_at-now()) FROM inkcre_internal.semantic_index_targets
+        WHERE profile=:pid AND block=:b
+      """),
+        {"pid": pid, "b": block},
+      )
+      assert hours * 3600 - 30 < remaining <= hours * 3600
+  with TestSession() as db:
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.blocks SET content='new' WHERE id=:b"), {"b": block}
+    )
+    db.commit()
+  assert async_runner.run(coverage(pid, block)).targets == {"not_indexed": 1}

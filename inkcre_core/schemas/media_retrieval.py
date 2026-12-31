@@ -9,6 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from inkcre_core.schemas.retrieval import EvidenceTarget
 
 
+MEDIA_SOURCE_FAILURES = ("source_failed", "http_403", "http_404", "http_410")
+
+
 class Region(BaseModel):
   """Normalized coordinates in the upright image."""
 

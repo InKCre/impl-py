@@ -10,6 +10,7 @@ from sqlmodel import col, select
 from inkcre_core.persistence.uow import unit_of_work
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.schemas.media_retrieval import (
+  MEDIA_SOURCE_FAILURES,
   Feature,
   MediaCoverage,
   MediaSampleStatus,
@@ -97,7 +98,7 @@ class MediaRepository(SegmentRepository):
   ) -> bool:
     if not await self.finish(target, [], reason, retry):
       return False
-    if not features and reason == "source_failed":
+    if not features and reason in MEDIA_SOURCE_FAILURES:
       # A failed reread must not lose previous paid or explicitly rejected samples.
       return True
     await self._session.execute(

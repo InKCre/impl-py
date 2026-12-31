@@ -23,7 +23,11 @@ class Target:
   body: str | None
   other_label: str | None
   cached: list[bytes]
-  retry: bool
+  previous_reason: str | None
+
+  @property
+  def retry(self) -> bool:
+    return self.previous_reason == "failed"
 
 
 @dataclass(frozen=True)
@@ -92,7 +96,7 @@ class SegmentRepository(Repository):
         e.label AS other_label,
         ARRAY(SELECT fingerprint FROM inkcre_internal.semantic_segments
               WHERE target = c.id) AS cached,
-        c.reason IS NOT DISTINCT FROM 'failed' AS retry
+        c.reason
       FROM claimed c
       LEFT JOIN inkcre.relations r ON r.id = c.relation
       JOIN inkcre.blocks b ON b.id = coalesce(c.block, r.from_)
