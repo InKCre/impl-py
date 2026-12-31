@@ -68,6 +68,23 @@ class JobRepository(Repository):
       )
     )
 
+  async def latest_and_open(self, type_: str) -> list[JobModel]:
+    """Newest attempt and any earlier live requests, newest first."""
+    latest = (
+      sqlalchemy.select(_JOBS.c.id)
+      .where(_JOBS.c.type == type_)
+      .order_by(_JOBS.c.id.desc())
+      .limit(1)
+      .scalar_subquery()
+    )
+    live = _JOBS.c.status.in_((JobStatus.PENDING, JobStatus.RUNNING))
+    statement = (
+      sqlmodel.select(JobModel)
+      .where(_JOBS.c.type == type_, live | (_JOBS.c.id == latest))
+      .order_by(_JOBS.c.id.desc())
+    )
+    return list(await self._session.scalars(statement))
+
   async def create(self, job: JobModel) -> JobModel:
     await self._save_and_refresh(job)
     return job

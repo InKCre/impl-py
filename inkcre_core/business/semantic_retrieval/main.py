@@ -361,9 +361,13 @@ class SemanticRetrievalManager:
     cls,
     profile: EmbeddingProfileID | None = None,
     options: EmbeddingMaintenanceOptions | None = None,
+    *,
+    automatic: bool = False,
   ) -> EmbeddingMaintenanceReport:
     """Embed only missing/stale records and resume through durable successes."""
     selected = await cls._maintenance_profile(profile)
+    if automatic and not (selected.segmented or selected.media):
+      raise SemanticRetrievalNotConfiguredError("Automatic indexing is disabled")
     return await cls._maintain(
       selected,
       options or EmbeddingMaintenanceOptions(),
@@ -385,17 +389,6 @@ class SemanticRetrievalManager:
       options or EmbeddingMaintenanceOptions(),
       rebuild_cutoff=cutoff,
     )
-
-  @classmethod
-  async def maintain_default(
-    cls,
-    options: EmbeddingMaintenanceOptions,
-  ) -> EmbeddingMaintenanceReport | None:
-    """Scheduled no-op when this deployment has no selected default Profile."""
-    try:
-      return await cls.maintain(options=options)
-    except SemanticRetrievalNotConfiguredError:
-      return None
 
   @classmethod
   async def _maintain(

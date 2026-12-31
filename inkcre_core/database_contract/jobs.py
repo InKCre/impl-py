@@ -57,6 +57,12 @@ class EmbeddingMaintenanceJobParameters(pydantic.BaseModel, extra="forbid", froz
   )
 
 
+class SemanticMaintainParameters(EmbeddingMaintenanceJobParameters):
+  """Automatic work may only consume enabled index targets."""
+
+  automatic: bool = False
+
+
 class MediaInterpretationJobParameters(pydantic.BaseModel, extra="forbid", frozen=True):
   after_block: int | None = pydantic.Field(
     default=None,
@@ -184,7 +190,7 @@ LEXICAL_AUTO_MAINTAIN = JobDefinition(
 SEMANTIC_MAINTAIN = JobDefinition(
   "core.semantic_retrieval.maintain.v1",
   "Maintain missing or stale semantic embedding records.",
-  EmbeddingMaintenanceJobParameters,
+  SemanticMaintainParameters,
   900,
 )
 SEMANTIC_REBUILD = JobDefinition(

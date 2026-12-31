@@ -591,6 +591,60 @@ async def test_automatic_index_and_grouped_representation(
   assert limited.errors and limited.errors[0].message == "AI budget unavailable"
 
 
+async def test_automatic_turns_obey_profile_withdrawal(
+  segmented_profile, embedding_profile, seed_record, job_execution, monkeypatch
+):
+  from unittest.mock import AsyncMock
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.business.semantic_retrieval.job import (
+    SEMANTIC_MAINTAIN_JOB_TYPE as kind,
+    schedule_automatic_semantic_maintenance as schedule,
+  )
+
+  register_core_resolvers()
+  first = segmented_profile
+  second = seed_record(
+    EmbeddingProfileModel(ai_model=embedding_profile.ai_model, dimensions=3, segmented=True)
+  ).id
+  with TestSession.begin() as db:
+    seed_block_ids([ALPHA, BETA, DISTRACTOR], db)
+  await LexicalRetrievalManager.maintain()
+  embed = AsyncMock(return_value=(_vector(ALPHA),))
+  monkeypatch.setattr(AIManager, "embed", embed)
+  # Delay only the wake-up. The real worker claims each persisted request below.
+  monkeypatch.setattr(JobManager, "notify_worker", AsyncMock())
+  options = EmbeddingMaintenanceOptions(max_embeddings=1)
+
+  async def schedule_next(profile):
+    assert await schedule(options)
+    jobs, _ = await JobManager.list_jobs(type_=kind, limit=1)
+    assert jobs[0].parameters["profile"] == profile
+    assert jobs[0].id is not None
+    return jobs[0].id
+
+  for expected in (first, second):
+    assert await JobManager.run(await schedule_next(expected))
+  queued = await schedule_next(first)
+  assert await schedule_next(first) == queued
+  with TestSession.begin() as db:
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.embedding_profiles SET segmented=false WHERE id=:p"),
+      {"p": first},
+    )
+  assert await JobManager.run(queued)
+  skipped = await JobManager.get(queued)
+  assert skipped and skipped.state["skipped"] == "no_longer_due"
+  assert embed.await_count == 2
+  # An explicit Job still has the original whole-Block maintenance contract.
+  manual = await JobManager.create(
+    kind, {"profile": first, "options": options.model_dump()}
+  )
+  assert manual.id is not None and await JobManager.run(manual.id)
+  assert embed.await_count == 3
+  assert await JobManager.run(await schedule_next(second))
+  assert embed.await_count == 4
+
+
 async def test_expired_claim_cannot_replace_a_new_attempt(segmented_profile):
   from inkcre_core.persistence.semantic_retrieval.segments import segment_uow
 
