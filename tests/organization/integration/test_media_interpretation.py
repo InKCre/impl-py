@@ -7,7 +7,6 @@ from tests.database import read_relations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 import typing
 
@@ -20,6 +19,7 @@ from yarl import URL
 import inkcre_core.business.organization_job  # noqa: F401  # exact Job registration
 from inkcre_core.business.ai import AIManager
 from inkcre_core.business.cron import CronManager
+from inkcre_core.business.info_base import read_failure
 from inkcre_core.business.info_base.resolver import ResolverManager, register_core_resolvers
 from inkcre_core.business.info_base.resolver.audio import (
   AUDIO_RESOLVER_CONFIG_KEY,
@@ -460,7 +460,7 @@ def test_media_textualization_interpretation_and_lexical_recall(
 
 
 def test_media_job_scan_advances_past_failed_first_batch(
-  async_runner, job_execution, monkeypatch, caplog
+  async_runner, job_execution, monkeypatch
 ):
   _reset_runtime_rows()
   register_core_resolvers()
@@ -507,10 +507,10 @@ def test_media_job_scan_advances_past_failed_first_batch(
   monkeypatch.setattr(media_interpretation, "_config", config)
   monkeypatch.setattr(media_interpretation, "_can_execute", can_execute)
   monkeypatch.setattr(media_interpretation, "_run_agent", run_agent)
-  # Capture this module's records independently of process-wide logging configuration.
-  logger = logging.Logger(media_interpretation.__name__)
-  logger.addHandler(caplog.handler)
-  monkeypatch.setattr(media_interpretation, "logger", logger)
+  events = []
+  monkeypatch.setattr(
+    read_failure, "emit_event", lambda name, attrs: events.append((name, attrs))
+  )
 
   async def job_state(after_block):
     job = await JobManager.create(
@@ -536,11 +536,17 @@ def test_media_job_scan_advances_past_failed_first_batch(
       "http_403",
       "ValueError",
     ]
-    assert "http_403" in caplog.text and "http_404" in caplog.text
-    assert any(r.__dict__.get("error.type") == "ValueError" for r in caplog.records)
-    assert "corrupt image" not in caplog.text
-    assert "secret-value" not in json.dumps(first) + caplog.text
-    assert "media.invalid" not in json.dumps(first) + caplog.text
+    assert len(events) == len(images)
+    assert all(name == "source.read_failed" for name, _ in events)
+    assert all(attrs["operation"] == "media.interpret" for _, attrs in events)
+    by_id = {attrs["inkcre.block.id"]: attrs for _, attrs in events}
+    assert by_id[images[0].id]["reason"] == "http_404"
+    assert by_id[images[1].id]["reason"] == "http_403"
+    assert by_id[images[2].id]["error.type"] == "ValueError"
+    exported = json.dumps([first, events])
+    assert "corrupt image" not in exported
+    assert "secret-value" not in exported
+    assert "media.invalid" not in exported
 
     second = async_runner.run(job_state(first["next_after_block"]))
     assert second["selected"] == second["interpreted"] == 1
