@@ -1,4 +1,4 @@
-"""Real persistence checks for publication grouping and lossless body upgrades."""
+"""Real persistence checks for publication grouping and reading modes."""
 
 import datetime
 
@@ -10,6 +10,7 @@ from inkcre_core.persistence.source.uow import source_uow
 from extensions.mail.newsletter import MAILING_LIST_RESOLVER, NEWSLETTER_HTML_RESOLVER
 from extensions.mail.management import ManageMailingList
 from extensions.mail.reconcile import MailGraphReconciler
+from extensions.mail.resolver import EmailResolver
 from extensions.mail.schema import (
   BodyFact,
   CanonicalEmail,
@@ -24,7 +25,7 @@ from tests.extensions.mail.test_newsletter import HTML
 pytestmark = pytest.mark.database
 
 
-async def test_publication_grouping_replay_and_historical_body_upgrade(source):
+async def test_publication_grouping_replay_keeps_the_historical_body(source):
   publication = CanonicalMailingList(list_id="weekly.example.org", name="Research Weekly")
   message = MessageFact(
     uid=1,
@@ -78,10 +79,9 @@ async def test_publication_grouping_replay_and_historical_body_upgrade(source):
     await reconciler.reconcile_message(
       mailbox, legacy_fact.model_copy(update={"mailing_list": publication})
     )
-    upgraded = await uow.graph.blocks.get(old_body_id)
-    assert upgraded is not None
-    assert upgraded.resolver == NEWSLETTER_HTML_RESOLVER
-    assert upgraded.content == HTML
+    stored = await uow.graph.blocks.get(old_body_id)
+    assert stored is not None and stored.resolver == "core.html.v1"
+    assert stored.content == HTML
     publications = await uow.graph.blocks.find_json_field(
       MAILING_LIST_RESOLVER, "list_id", publication.list_id
     )
@@ -129,6 +129,7 @@ async def test_publication_grouping_replay_and_historical_body_upgrade(source):
   assert (
     await ResolverManager.get(listing).get_solved_content()
   ).list_id == publication.list_id
+  assert "Preview noise" not in await EmailResolver(legacy).get_text()
   issues = await ResolverManager.invoke_method(listing, "read_issues", {})
   assert len(issues) == 5
 
@@ -203,7 +204,8 @@ async def test_manage_existing_list_round_trip(monkeypatch, source):
     return {hit.block.id for hit in hits.matches}
 
   original = await read(first)
-  body_ids = {b.block.id for b in original.bodies}
+  stored = {b.block.id: b.block.resolver for b in original.bodies}
+  assert set(stored.values()) == {NEWSLETTER_TEXT_RESOLVER, NEWSLETTER_HTML_RESOLVER}
   assert not await indexed()
   assert await manage(" Studio Dispatch ", True) == {"lists": 2, "bodies_changed": 0}
   assert await indexed() == {publication.id, second.id}
@@ -213,25 +215,28 @@ async def test_manage_existing_list_round_trip(monkeypatch, source):
   label = await ResolverManager.get(current.block).get_label()
   assert "Studio Dispatch" in label
 
-  assert (await manage("Studio Dispatch", False))["bodies_changed"] == 2
   assert (await manage("Studio Dispatch", False))["bodies_changed"] == 0
   assert (await collect(1)).id == first.id
   new = await collect(2)
   for message in (first, new):
     ordinary = await read(message)
     assert ordinary.mailing_lists[0].solved_content.as_newsletter is False
-    assert {b.block.resolver for b in ordinary.bodies} == {"core.text.v1", "core.html.v1"}
-    assert {b.block.content for b in ordinary.bodies} == {plain, HTML}
+    assert {b.solved_content for b in ordinary.bodies} == {plain, HTML}
+    assert "Preview noise" in await EmailResolver(message).get_text()
+    assert not await ResolverManager.invoke_method(message, "read_references", {})
 
-  assert (await manage(None, True))["bodies_changed"] == 4
+  assert (await manage(None, True))["bodies_changed"] == 0
   assert not await indexed()
-  restored = await read(first)
-  assert restored.mailing_lists[0].solved_content == declared
-  assert {b.block.id for b in restored.bodies} == body_ids
-  assert {b.block.resolver for b in restored.bodies} == {
-    NEWSLETTER_TEXT_RESOLVER,
-    NEWSLETTER_HTML_RESOLVER,
-  }
+  for message in (first, new):
+    restored = await read(message)
+    assert restored.mailing_lists[0].solved_content == declared
+    assert all("Unsubscribe" not in b.solved_content for b in restored.bodies)
+    assert "Preview noise" not in await EmailResolver(message).get_text()
+    assert await ResolverManager.invoke_method(message, "read_references", {})
+    if message is first:
+      assert {b.block.id: b.block.resolver for b in restored.bodies} == stored
+    else:
+      assert {b.block.resolver for b in restored.bodies} == {"core.text.v1", "core.html.v1"}
   async with source_uow() as uow:
     attachment = await uow.graph.blocks.get(unrelated.id)
     assert attachment is not None and attachment.resolver == "core.text.v1"

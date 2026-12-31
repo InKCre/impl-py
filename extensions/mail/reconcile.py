@@ -695,10 +695,6 @@ class MailGraphReconciler:
         block = await attach(resolver, body.content, compact_json(edge))
       elif block.resolver not in compatible:
         continue
-      elif fact.mailing_list is not None and block.resolver != resolver:
-        # A historical body can gain a list reader without replacing its bytes.
-        block.resolver = resolver
-        await graph.blocks.save(block)
       if body.media_type == "text/html" and block.storage is None:
         html.append((row_id(block), block.content))
 

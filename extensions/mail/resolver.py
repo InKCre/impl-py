@@ -89,6 +89,12 @@ async def _solve_block(block: BlockModel, *, refresh: bool) -> SolvedBlock:
 class _Body(typing.NamedTuple):
   block: BlockModel
   relation: ComponentRelation
+  newsletter: bool
+
+  def reader(self):
+    if self.block.resolver in HTML_BODY_RESOLVERS:
+      return (NewsletterHTMLResolver if self.newsletter else HTMLResolver)(self.block)
+    return (NewsletterTextResolver if self.newsletter else TextResolver)(self.block)
 
 
 def reading_bodies[T: _Body | SolvedBody](bodies: typing.Iterable[T]) -> list[T]:
@@ -204,14 +210,17 @@ class EmailResolver(
 
   async def _parts(
     self, *, refresh: bool, bodies_only: bool = False
-  ) -> tuple[list[_Body], list[_Link]]:
-    edges = await self.get_relations(refresh=refresh, include_in=not bodies_only)
+  ) -> tuple[list[_Body], list[SolvedBlock], list[_Link]]:
+    edges = await self.get_relations(refresh=refresh)
     links: list[tuple[RelationModel, int, dict[str, object]]] = []
     for edge in edges:
       value = _json(edge.content) or {}
       if value.get("type") == "material reference":
         continue
-      if bodies_only and value.get("role") != "body":
+      if bodies_only and not (
+        (edge.from_block_id == self.block_id and value.get("role") == "body")
+        or (edge.to_block_id == self.block_id and edge.content == "publishes")
+      ):
         continue
       other = (
         edge.to_block_id if edge.from_block_id == self.block_id else edge.from_block_id
@@ -220,6 +229,19 @@ class EmailResolver(
 
     blocks = await BlockService.get_many_indexed({other for _, other, _ in links})
 
+    # Opening the email uses today's list preference. Stored bodies keep their identity.
+    lists = [
+      SolvedBlock(
+        block=block,
+        solved_content=CanonicalMailingList.model_validate_json(block.content),
+      )
+      for edge, other, _ in links
+      if edge.to_block_id == self.block_id
+      and edge.content == "publishes"
+      and (block := blocks.get(other)) is not None
+      and block.resolver == MAILING_LIST_RESOLVER
+    ]
+    as_newsletter = all(item.solved_content.as_newsletter for item in lists)
     bodies: list[_Body] = []
     details: list[_Link] = []
     for edge, other, value in links:
@@ -228,29 +250,34 @@ class EmailResolver(
         continue
       if edge.from_block_id == self.block_id and value.get("role") == "body":
         if block.resolver in TEXT_BODY_RESOLVERS | HTML_BODY_RESOLVERS:
-          bodies.append(_Body(block, ComponentRelation.model_validate(value)))
-      else:
+          newsletter = (
+            as_newsletter
+            if lists
+            else block.resolver in {NEWSLETTER_HTML_RESOLVER, NEWSLETTER_TEXT_RESOLVER}
+          )
+          bodies.append(_Body(block, ComponentRelation.model_validate(value), newsletter))
+      elif not bodies_only and edge.content != "publishes":
         details.append(_Link(edge, block, value))
-    return bodies, details
+    return bodies, lists, details
 
   async def read_references(self) -> list[MaterialReference]:
     """Read direct references from the archived publication bodies, without using IMAP."""
     from .recommendations import discover_references
 
-    parts = [
-      edge.to_block_id
-      for edge in await self.get_relations(include_in=False)
-      if (_json(edge.content) or {}).get("role") == "body"
-    ]
-    bodies = await BlockService.get_many(parts)
+    bodies, _, _ = await self._parts(refresh=False, bodies_only=True)
 
-    def body(resolver: str) -> str:
-      return "\n".join(b.content for b in bodies if b.resolver == resolver)
+    # Discovery is offline. Mail stores the original body inline.
+    def original(formats: set[str]) -> str:
+      return "\n".join(
+        body.block.content
+        for body in bodies
+        if body.newsletter and body.block.storage is None and body.block.resolver in formats
+      )
 
     items = await asyncio.to_thread(
       discover_references,
-      html=body(NEWSLETTER_HTML_RESOLVER),
-      text=body(NEWSLETTER_TEXT_RESOLVER),
+      html=original(HTML_BODY_RESOLVERS),
+      text=original(TEXT_BODY_RESOLVERS),
     )
     return [
       MaterialReference(
@@ -271,18 +298,17 @@ class EmailResolver(
   ) -> SolvedEmail:
     del materialize_missing
     root = CanonicalEmail.model_validate_json(await self.get_raw_content(refresh=refresh))
-    parts, details = await self._parts(refresh=refresh)
+    parts, mailing_lists, details = await self._parts(refresh=refresh)
     bodies = [
       SolvedBody(
-        block=block,
-        relation=relation,
-        solved_content=await ResolverManager.get(block).get_solved_content(
+        block=part.block,
+        relation=part.relation,
+        solved_content=await part.reader().get_solved_content(
           refresh=refresh, materialize_missing=False
         ),
       )
-      for block, relation in parts
+      for part in parts
     ]
-    mailing_lists: list[SolvedBlock] = []
     mime_parts: list[SolvedBlock] = []
     participants: list[dict[str, typing.Any]] = []
     mailboxes: list[dict[str, typing.Any]] = []
@@ -309,13 +335,6 @@ class EmailResolver(
         ):
           links = parents if edge.content.startswith("parent:") else references
           links.append(_email_reference(block))
-      elif edge.content == "publishes" and block.resolver == MAILING_LIST_RESOLVER:
-        mailing_lists.append(
-          SolvedBlock(
-            block=block,
-            solved_content=CanonicalMailingList.model_validate_json(block.content),
-          )
-        )
       elif value.get("type") == "contains" and block.resolver == MAILBOX_RESOLVER:
         mailboxes.append(
           {"relation": value, "mailbox": await _solve_block(block, refresh=refresh)}
@@ -345,14 +364,10 @@ class EmailResolver(
     if context == "lexical":
       return root.subject or root.message_id or "email"
 
-    bodies, _ = await self._parts(refresh=refresh, bodies_only=True)
+    bodies, _, _ = await self._parts(refresh=refresh, bodies_only=True)
     texts = [root.subject]
     for body in reading_bodies(bodies):
-      texts.append(
-        await ResolverManager.get(body.block).get_text(
-          refresh=refresh, materialize_missing=False
-        )
-      )
+      texts.append(await body.reader().get_text(refresh=refresh, materialize_missing=False))
     return "\n\n".join(item for item in texts if item) or root.message_id or "email"
 
   async def get_label(self, *, refresh: bool = False) -> str:
