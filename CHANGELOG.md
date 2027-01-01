@@ -4,6 +4,18 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.42.1 - 2027-01-01
+
+### Changed
+
+- 支持为自动词法、语义及媒体索引配置数据库容量阈值。Jupyter 和 draw.io 文件优先索引可读文字，避免对嵌入图片和绘图编码进行分段。 (#index-capacity)
+
+### Fixed
+
+- 词法和媒体索引在每批处理内复用远端读取连接，已知超出整件读取上限的 WebDAV 引用会在请求前报告超限。多个语义索引配置有积压时轮流处理，避免媒体导入长期阻塞文本检索更新。
+  修复一份原件包含空字符时同批词法索引全部回滚的问题，保留原件和检索词边界。 (#index-remote-reads)
+
+
 ## 0.42.0 - 2027-01-01
 
 ### Added
