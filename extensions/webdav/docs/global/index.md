@@ -1,38 +1,43 @@
-# WebDAV 资料来源
+# 连接已有的 WebDAV 目录
 
-WebDAV Source 通过已有 DAV 目录采集资料原件，每个 Source 可指定一个根目录。原有的 WebDAV Storage 是归 InKCre 管理的二进制写入位置，这里读取 Nextcloud 等服务中的既有文件。Source 使用 `PROPFIND (Depth: 1)` 逐目录遍历，只使用 `GET` 下载文件，不修改远程目录。
+WebDAV Source 把目录、文件引用和成员关系写入信息库。文件继续保存在原来的 WebDAV 服务器。浏览目录和普通采集只发出 `PROPFIND`。读取内容时，Core 的 WebDAV Storage 根据文件块中的指针取回原件。已启用的全文、语义和媒体处理也会自动读取适用资料，产生传输、派生索引和相应的模型用量。
 
-## 配置
+## 配置一次连接
 
-在执行采集任务的 Peer 中配置一个专用环境变量，名称形式为 `INKCRE_WEBDAV_CONNECTION_<ID>`。其值为 JSON（下例是合成数据）：
+在需要采集或读取原件的 Peer 的秘密配置中提供环境变量 `INKCRE_WEBDAV_CONNECTION_WORK`。下面的地址和凭据仅作示例。
 
 ```json
 {
-  "root_url": "https://dav.example.org/remote.php/dav/files/user/finance/",
+  "root_url": "https://dav.example.org/files/user/",
   "username": "user",
   "password": "APP_PASSWORD"
 }
 ```
 
-请通过部署的秘密配置机制提供该值。连接根目录约束该凭据可发送到的 HTTPS 主机和路径，建议使用服务端限制为所需目录的只读账号。配置 URL 应为目录 URL，末尾包含 `/`，允许 URL 编码的目录名。HTTP 仅限本机回环地址测试。
+目录地址须以 `/` 结尾。凭据只发往授权根目录或其子目录，不跟随重定向。使用 HTTPS，本机回环测试也可以用 HTTP。账号只需具备实际操作所需的权限。
 
-安装并在执行 Peer 启用 `inkcre/webdav` 后，新建 Source，类型为 `extensions.webdav.source.Source`，配置如下：
+安装并启用 `inkcre/webdav`，创建类型为 `extensions.webdav.source.Source` 的 Source。Storage 留空，第一次成功采集会关联匹配的 WebDAV Storage，多个配置相同的来源可复用它。来源与存储只保存连接标识、目录和读取配置。
 
 ```json
 {
-  "collection_url": "https://dav.example.org/remote.php/dav/files/user/finance/",
-  "connection_id": "FINANCE"
+  "collection_url": "https://dav.example.org/files/user/",
+  "connection_id": "WORK",
+  "exclude_paths": ["^临时/", "(?:.*/)?[.]git/", ".*[.]tmp$"]
 }
 ```
 
-上例使用环境变量 `INKCRE_WEBDAV_CONNECTION_FINANCE`。Source 配置只保存连接 ID 与目录，普通 Source API 不传递凭据。目录可以是连接授权根目录或其子目录。连接仅存在于配置了相应秘密的 Peer。
+`exclude_paths` 默认为空。规则按 Python 正则表达式的 `match` 从路径开头匹配。路径相对采集根，已解码，使用 `/` 分隔，不含开头的 `/`，目录带末尾的 `/`。例子会略过顶层的「临时」、任意层级的「.git」和所有以「.tmp」结尾的文件。命中目录就跳过整棵子树。无效正则在配置时报告。
 
-Source 的 Storage 字段指定 InKCre 存放已采集原件的位置。省略则使用 Core 默认 Source Storage（默认 PostgreSQL）。可以将其配置为其他 InKCre 可写 Storage。应为 InKCre 选择独立于原件目录的存储位置。
+## 采集与变化
 
-## 采集及查阅
+通过普通 Collect 或定时采集刷新。Source 锚点代表采集根，沿 `contains` 关系可以浏览文件夹和文件，包括空目录。文件名、类型、大小和来源跟指针保存在同一个块。按文件名或已索引的正文搜索，可以直接打开这个块。
 
-使用普通 Source 的 Collect 命令启动采集，也可以通过现有 Job 调度定期运行。每份原件保留相对路径、采集时服务器报告的修改时间（如有）和内容摘要。每次按目录遍历，通过强 ETag 跳过已采集的文件版本。无 ETag 时，通过内容 SHA-256 复用原件。文件变更会保留新旧快照，远程移除不会清除已收入的信息库原件。根目录下的同源文件才会被访问，HTTP 跳转不会被跟随。
+只有完整清单才会替换当前视图。重复采集复用相同路径的块。强 ETag 有变化时刷新内容版本。缺少强 ETag 时参考修改时间和大小。没有可靠的版本信息时重新交给索引处理。失去权限、网络中断或目录清单无效时保留上一次的视图并报告错误。远端移除和新增排除规则只移除对应的目录关系与无其它关联的引用块。已有独立快照和其它业务引用保留。排除规则只管来源范围，不能代替账号权限或清除已归档的资料。
 
-采集结果关联到该 Source 的锚点块，`extensions.webdav.revision.v1` 包含可检索的远端路径、URL、内容摘要，并关联一个可通过现有文件读取工具打开的 `core.file.v1` 原件块。搜索路径或文件名可定位账单，再通过同一文件块使用现有的账单导入工具。
+0.1 版保存的修订及原件快照仍可读取。升级后新采集只建立引用。曾显式选择副本写入目标的来源，需要清空该 Storage 让来源自动绑定。已有的单文件读取配置继续有效。
 
-`request_timeout_seconds` 默认为 30 秒，`max_listing_bytes` 默认为 8 MiB（每次目录清单），`max_file_bytes` 默认为 16 MiB（每文件）。超限和其他读取失败会使任务报告失败，已成功收录的文件仍可安全重试。
+每份目录清单默认上限 8 MiB（`max_listing_bytes`），整件读取默认上限 64 MiB（`max_file_bytes`），网络超时默认 30 秒（`request_timeout_seconds`）。文件大小不影响建立引用。超出整件读取能力时仍可查找文件名、通过文件接口流式读写，依赖完整字节的正文和媒体处理会报告超限。Source 的 `state` 列出上次成功采集的文件、目录、新增、更新、移除引用和超出整件读取上限的数量。
+
+## 管理远端文件
+
+具有 Peer 身份的客户端可以使用 Python 扩展文档中的文件接口列目录、流式下载上传、创建目录、改名、移动、复制和删除。修改直接作用于远端。创建和复制不会覆盖同名目标。需要替换、移动、复制或删除时，从目录清单取当前强 ETag。文件操作需要强 ETag。若服务器不支持目录版本校验，调用方可以明确选择只检查目录存在。目录删除会连同子项一起删除。操作成功后会排队刷新来源，远端直接改动可通过下次 Collect 同步。

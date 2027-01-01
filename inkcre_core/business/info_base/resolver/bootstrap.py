@@ -8,6 +8,7 @@ def register_core_resolvers() -> None:
   from .audio import AudioResolver
   from .epub import EPUBResolver
   from .file import FileResolver
+  from .folder import FolderResolver
   from .html import HTMLResolver
   from .image import ImageResolver
   from .pdf import PDFResolver
@@ -27,6 +28,7 @@ def register_core_resolvers() -> None:
     EPUBResolver,
     ZIPResolver,
     FileResolver,
+    FolderResolver,
     SourceResolver,
   ):
     ResolverManager.register_resolver(resolver_class)

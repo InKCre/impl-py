@@ -549,6 +549,22 @@ class BlockRepository(Repository):
     await self._session.flush()
     return True
 
+  async def delete_unlinked(self, block_ids: typing.Collection[BlockID]) -> None:
+    """Retire owned Blocks only if no references remain after detaching membership."""
+    if not block_ids:
+      return
+    block = sqlmodel.col(BlockModel.id)
+    linked = sqlalchemy.exists().where(
+      sqlalchemy.or_(
+        sqlmodel.col(RelationModel.from_) == block, sqlmodel.col(RelationModel.to_) == block
+      )
+    )
+    await self._session.execute(
+      sqlalchemy.delete(BlockModel)
+      .where(block.in_(tuple(block_ids)), ~linked)
+      .execution_options(synchronize_session=False)
+    )
+
   async def get_recent(
     self, num: int = 10, resolver: Opt[ResolverType] = None
   ) -> tuple[BlockModel, ...]:
