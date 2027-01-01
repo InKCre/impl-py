@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.42.0 - 2027-01-01
+
+### Added
+
+- 可用 core.files 配置上传文件、导入文件和 ZIP 解出文件的默认写入存储，支持外部写入池和重复上传复用。文本分段可在单独部署中选择 halfvec 存储，检索时仍按单精度计算距离。 (#compact-files)
+
+
 ## 0.41.0 - 2027-01-01
 
 ### Added
