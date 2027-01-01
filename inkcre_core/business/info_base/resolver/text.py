@@ -2,6 +2,7 @@ from typing import Annotated
 
 import pydantic
 
+from .document_text import lexical_document_text
 from .inspection import decode_text, decode_unicode_bytes
 from .label import format_label
 from .main import Resolver, TextProjectionContext
@@ -41,11 +42,13 @@ class TextResolver(Resolver[str, str | bytes], rso_type="core.text.v1"):
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
-    del context
-    return await self.get_solved_content(
+    text = await self.get_solved_content(
       refresh=refresh,
       materialize_missing=materialize_missing,
     )
+    if context == "lexical":
+      return await lexical_document_text(self._block.filename, text)
+    return text
 
   async def get_text_page(
     self, *, offset: Annotated[int, pydantic.Field(ge=0)] = 0
