@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,10 +10,14 @@ from inkcre_core.context import current_core
 async def transaction() -> AsyncGenerator[AsyncSession, None]:
   """Open one Core-owned transaction and attach its optional commit observer."""
   core = current_core()
-  async with core.sessions.begin() as session:
+  async with AsyncExitStack() as abort, core.sessions.begin() as session:
     if core.on_transaction is not None:
       core.on_transaction(session)
+    session.info["abort_cleanup"] = abort
     yield session
+    # A failed COMMIT acknowledgement may still mean success. Never remove
+    # adopted external objects once the transaction body has completed.
+    abort.pop_all()
 
 
 def statement_unit_of_work[R](

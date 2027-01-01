@@ -6,6 +6,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Executable
 
+from inkcre_core.persistence.deployment_config.repository import DeploymentConfigRepository
 from inkcre_core.persistence.job.repository import JobRepository
 from inkcre_core.persistence.job.uow import JobUnitOfWork
 from inkcre_core.persistence.source.repository import SourceRepository
@@ -21,6 +22,7 @@ class GraphUnitOfWork:
   blocks: BlockRepository
   relations: RelationRepository
   storage: StorageRepository
+  configuration: DeploymentConfigRepository
   job_admission: JobUnitOfWork | None = None
 
   @classmethod
@@ -43,6 +45,7 @@ class GraphUnitOfWork:
       BlockRepository(session),
       RelationRepository(session, write_publication),
       StorageRepository(session),
+      DeploymentConfigRepository(session),
       job_admission,
     )
 

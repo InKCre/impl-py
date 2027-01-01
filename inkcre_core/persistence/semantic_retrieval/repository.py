@@ -42,6 +42,20 @@ type ProfileExecutionRecords = tuple[
 ]
 
 
+def _passage_distance(column, vectors):
+  sa = sqlalchemy
+  # halfvec <=> vector implicitly rounds the query to half precision.
+  # Keep scoring in float32 on either physical storage layout.
+  embedding = sa.cast(column, VECTOR())
+  distances = [
+    embedding.op("<=>", return_type=sa.Float)(sa.bindparam(f"q{i}", v, type_=VECTOR()))
+    for i, v in enumerate(vectors)
+  ]
+  return (distances[0] if len(distances) == 1 else sa.func.least(*distances)).label(
+    "distance"
+  )
+
+
 class SemanticRetrievalRepository(Repository):
   def __init__(
     self, session: AsyncSession, excluded_resolvers: tuple[ResolverType, ...] = ()
@@ -264,13 +278,7 @@ class SemanticRetrievalRepository(Repository):
       schema="inkcre_internal",
     )
     t, s = targets.c, segments.c
-    distances = [
-      s.embedding.op("<=>", return_type=sa.Float)(sa.bindparam(f"q{i}", v, type_=VECTOR()))
-      for i, v in enumerate(vectors)
-    ]
-    distance = (distances[0] if len(distances) == 1 else sa.func.least(*distances)).label(
-      "distance"
-    )
+    distance = _passage_distance(s.embedding, vectors)
     base = (
       sa.select(t.block, t.relation, distance, s.start_offset, s.end_offset)
       .select_from(targets)
