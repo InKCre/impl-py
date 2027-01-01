@@ -47,9 +47,9 @@ def ignored(row: BillRow) -> bool:
 
 def flow(row: BillRow) -> Decimal:
   """Amount added to or removed from the external funding account."""
-  if row.kind == "零钱提现":
+  if row.source == "wechat" and row.kind == "零钱提现":
     return row.value - Decimal(row.fee)
-  if row.kind.startswith("零钱通转出-到"):
+  if row.source == "wechat" and row.kind.startswith("零钱通转出-到"):
     return row.value if row.transfer == "零钱通" else -row.value
   if row.transfer:
     return row.value if "小荷包" in row.name and "转出" in row.name else -row.value

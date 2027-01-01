@@ -336,6 +336,23 @@ def test_manual_group_can_be_reconciled_twice_with_merchant_details():
   assert reviewed.details == matched.details
 
 
+@pytest.mark.parametrize("summary", ["其他款项", "薪金报酬", "零钱提现", "新增摘要"])
+def test_ccb_summary_is_descriptive_not_a_closed_enum(summary):
+  raw = _fixture(BANK_A)
+  original = parse_statement(raw)
+  changed = raw.replace("转账支取".encode("utf-16le"), summary.encode("utf-16le"))
+  statement = parse_statement(changed)
+  (before,) = [r for r in original.rows if r.kind == "转账支取"]
+  (after,) = [r for r in statement.rows if r.kind == summary]
+  assert after.number != before.number
+  assert flow(after) == flow(before) < 0
+  assert statement.closing_balance == original.closing_balance
+
+  blank = raw.replace("转账支取".encode("utf-16le"), "    ".encode("utf-16le"))
+  with pytest.raises(BillError, match="建行摘要为空"):
+    parse_statement(blank)
+
+
 @pytest.mark.parametrize("discount", ["碰一下立减", "现金抵价券", "红包&优惠"])
 def test_alipay_fully_discounted_purchase(discount):
   source = _fixture(ALIPAY).decode("gb18030")

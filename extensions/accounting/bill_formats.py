@@ -58,12 +58,6 @@ CCB_CORPORATE = [
   *(f"个性化信息{n}" for n in range(1, 11)),
   "交易介质编号",
 ]
-CCB_TYPES = frozenset(
-  "消费 充值 转账支取 消费退货 网银支付 缴费 还款 利息存入 转账存入 "
-  "跨行转出 "
-  "汇兑 小额账户管理费 基金赎回 普通汇兑 支付机构提现 银联无卡支付 "
-  "无卡自助交易 银联入账".split()
-)
 ALIPAY_TYPES = frozenset(
   "餐饮美食 其他 交通出行 日用百货 商业服务 家居家装 数码电器 服饰装扮 转账红包 "
   "账户存取 退款 文化休闲 生活服务 收入 教育培训 美容美发 保险 酒店旅游 信用借还".split()
@@ -445,7 +439,8 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
     try:
       sequence, kind, currency, tender, when, amount, balance, note, counterparty = fields
       _expect("流水序号", int(sequence), index)
-      _known("建行摘要", kind, CCB_TYPES)
+      if not kind:
+        raise BillError("建行摘要为空")
       _known("币别", currency, {"人民币元"})
       _known("钞汇", tender, {"钞"})
       at = _time(when, bank=True)

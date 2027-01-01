@@ -60,6 +60,8 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 ## 账单导入与银行对账
 
+建行个人活期明细保留银行原始摘要，按金额正负判断方向。新增摘要不影响整份导入，仍校验币别、流水序号、日期、余额链和汇总。支付宝零元全额抵扣可以只列优惠名称。零元行保留在账单内，核对时跳过，不生成凭证。
+
 同一组账单操作通过 MCP 函数和 REST 暴露，两条入口共用同一实现。HTTP 客户端使用 [REST API](#rest-api) 中的账单路由完成同一流程；路由把 `book` 放在路径中，请求体不再重复 `book`，其余参数和响应与下列 `accounting_bill_*` 函数一致。
 
 1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
