@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator, AsyncIterable, AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from time import monotonic
 
 import aiohttp
 from lxml import etree
@@ -11,6 +12,8 @@ from inkcre_core.business.info_base.storage.http import (
   read_response_bytes,
   StorageContentTooLargeError,
 )
+from inkcre_core.libs.obsrv.telemetry import emit_event
+from inkcre_core.schemas.info_base.read_failure import ReadFailure
 from inkcre_core.utils.base import AIOHTTP_CONNECTOR_GETTER
 
 from inkcre_core.business.info_base.read_failure import read_failure_reason
@@ -126,6 +129,71 @@ class WebDAVRequestError(WebDAVError):
     super().__init__(f"WebDAV {method} rejected with HTTP {status}")
 
 
+_RECONNECT_DELAYS = (0.2, 0.5, 1.0)
+
+
+def _exchange(
+  method: str,
+  stage: str,
+  outcome: str,
+  *,
+  result: Exception | int,
+  started: float | None = None,
+) -> None:
+  # Do not send URLs, response text or exception messages to telemetry.
+  details: dict[str, str | int] = {
+    "http.request.method": method,
+    "operation": stage,
+    "outcome": outcome,
+  }
+  if isinstance(result, Exception):
+    details["error.type"] = type(result).__name__
+    details["reason"] = read_failure_reason(result)
+  else:
+    details["http.response.status_code"] = result
+  if started is not None:
+    details["duration_ms"] = int((monotonic() - started) * 1000)
+  emit_event("webdav.exchange", details)
+
+
+async def _send(
+  request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType
+) -> aiohttp.ClientResponse:
+  """Decide replay before aiohttp can retry PUT/DELETE on a dropped connection."""
+  # GET has no body and our PROPFIND payload is immutable. A write can have
+  # succeeded remotely even if no response reached us. Never replay it.
+  delays = iter(_RECONNECT_DELAYS if request.method in {"PROPFIND", "GET"} else ())
+  started = monotonic()
+  retried = False
+  while True:
+    try:
+      response = await handler(request)
+    except (aiohttp.ClientError, ConnectionError, TimeoutError) as error:
+      reason = read_failure_reason(error)
+      delay = next(delays, None) if reason == ReadFailure.CONNECTION else None
+      _exchange(
+        request.method,
+        "response_headers",
+        "retry" if delay is not None else "error",
+        result=error,
+        started=started,
+      )
+      if delay is None:
+        raise WebDAVError(f"WebDAV {request.method} failed: {reason}") from None
+      retried = True
+      await asyncio.sleep(delay)
+    else:
+      if retried:
+        _exchange(
+          request.method,
+          "response_headers",
+          "reconnected",
+          result=response.status,
+          started=started,
+        )
+      return response
+
+
 class WebDAVClient:
   def __init__(self, config: WebDAVSourceConfig):
     self.config = config
@@ -143,6 +211,7 @@ class WebDAVClient:
       ),
       headers={"Authorization": self.connection.authorization()},
       auto_decompress=False,
+      middlewares=(_send,),
     )
     return self
 
@@ -166,6 +235,7 @@ class WebDAVClient:
   ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
     if self.session is None:
       raise RuntimeError("WebDAV client session is closed")
+    stage = "response_headers"
     try:
       async with self.session.request(
         method,
@@ -186,10 +256,14 @@ class WebDAVClient:
         else:
           success = response.status in (200, 201, 204)
         if not success:
+          _exchange(method, stage, "error", result=response.status)
           raise WebDAVRequestError(method, response.status)
+        stage = "response_body"
         yield response
     except (aiohttp.ClientError, TimeoutError) as error:
-      raise WebDAVError(f"WebDAV {method} failed: {read_failure_reason(error)}") from None
+      reason = read_failure_reason(error)
+      _exchange(method, stage, "error", result=error)
+      raise WebDAVError(f"WebDAV {method} failed: {reason}") from None
 
   async def list_directory(self, path: str) -> list[Resource]:
     async with self.request(
