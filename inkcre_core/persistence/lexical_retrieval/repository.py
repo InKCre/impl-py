@@ -442,20 +442,24 @@ class LexicalRepository(Repository):
     for projection in projections:
       if versions.get(projection.block) != projection.block_updated_at:
         continue
+      # PostgreSQL text cannot contain NUL. Keep the word boundary and offsets
+      # in both the literal projection and the full-text vector.
+      label = projection.label.replace("\x00", " ")
+      text = projection.text.replace("\x00", " ") if projection.text is not None else None
       label_vector = sqlalchemy.func.setweight(
-        sqlalchemy.func.to_tsvector("simple", projection.label),
+        sqlalchemy.func.to_tsvector("simple", label),
         sqlalchemy.literal_column("'A'::\"char\""),
       )
       text_vector = sqlalchemy.func.setweight(
-        sqlalchemy.func.to_tsvector("simple", projection.text or ""),
+        sqlalchemy.func.to_tsvector("simple", text or ""),
         sqlalchemy.literal_column("'D'::\"char\""),
       )
       rows.append(
         {
           "block": projection.block,
           "projected_block_updated_at": projection.block_updated_at,
-          "label": projection.label,
-          "text": projection.text,
+          "label": label,
+          "text": text,
           "shallow_projection_at": now if projection.shallow else None,
           "content_pending_at": now if content_pending else None,
           "search_vector": label_vector.op("||")(text_vector)
