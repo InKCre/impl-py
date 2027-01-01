@@ -3,16 +3,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from inkcre_core.business.semantic_retrieval import job
+from inkcre_core.context import CoreOptions
 from inkcre_core.database_contract.jobs import EmbeddingMaintenanceOptions
 
 
 def test_busy_media_profile_does_not_starve_text(monkeypatch, async_runner):
   last = []
   scheduled = []
+  pending = AsyncMock(return_value=[2, 3, 5])
+  options = CoreOptions(paused_index_storage_ids=frozenset({4}))
 
   @asynccontextmanager
   async def targets():
-    yield SimpleNamespace(discover=AsyncMock(), pending=AsyncMock(return_value=[2, 3, 5]))
+    yield SimpleNamespace(discover=AsyncMock(), pending=pending)
 
   async def list_jobs(**kwargs):
     return (last if kwargs["status"] is None else []), None
@@ -29,7 +32,9 @@ def test_busy_media_profile_does_not_starve_text(monkeypatch, async_runner):
     last[:] = [SimpleNamespace(parameters=parameters)]
     scheduled.append(parameters["profile"])
 
-  monkeypatch.setattr(job, "current_core", lambda: SimpleNamespace(accepting_jobs=True))
+  monkeypatch.setattr(
+    job, "current_core", lambda: SimpleNamespace(accepting_jobs=True, options=options)
+  )
   monkeypatch.setattr(job, "media_uow", targets)
   monkeypatch.setattr(job, "job_uow", jobs)
   monkeypatch.setattr(
@@ -41,4 +46,5 @@ def test_busy_media_profile_does_not_starve_text(monkeypatch, async_runner):
     assert async_runner.run(
       job.schedule_automatic_semantic_maintenance(EmbeddingMaintenanceOptions())
     )
+  pending.assert_awaited_with(paused_media_storages=options.paused_index_storage_ids)
   assert scheduled == [2, 3, 5, 2]
