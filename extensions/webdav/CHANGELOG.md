@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.2.0 - 2027-01-01
+
+### Added
+
+- WebDAV Source 按目录同步引用，支持正则排除路径和远端文件管理。既有修订快照保留，新采集不再保存原件副本。 (#references)
+
+
 ## 0.1.0 - 2026-12-31
 
 ### Added

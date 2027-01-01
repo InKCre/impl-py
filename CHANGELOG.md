@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.41.0 - 2027-01-01
+
+### Added
+
+- WebDAV Storage 支持使用部署连接按版本读取远端原件，保留自管 UUID 对象读写。新增 core.files.folder.v1 解释目录成员。 (#webdav-references)
+
+
 ## 0.40.7 - 2027-01-01
 
 ### Fixed
