@@ -54,16 +54,19 @@ def _text(content: str) -> int:
   return block.id
 
 
-def test_original_filename_and_body_find_the_same_block(async_runner):
+@pytest.mark.parametrize("body", [b"stellar wind", b"stellar\x00wind"])
+def test_original_filename_and_body_find_the_same_block(async_runner, body):
   _reset()
   register_core_resolvers()
+
+  neighbor = _text("同批记录")
 
   async def scenario():
     await StorageManager.setup_builtin_storages_async()
     storage = await StorageManager.get_storage_async(-4)
     assert isinstance(storage, WritableStorage)
     async with graph_uow() as uow:
-      pointer = await storage.create_content(b"Content about stellar wind", uow.storage)
+      pointer = await storage.create_content(body, uow.storage)
       original = await uow.blocks.create(
         BlockForm(
           storage=-4,
@@ -76,7 +79,10 @@ def test_original_filename_and_body_find_the_same_block(async_runner):
     assert original.id is not None
     try:
       report = await LexicalRetrievalManager.maintain(LexicalMaintenanceOptions())
-      assert report.indexed == 1
+      assert (report.indexed, report.failed) == (2, 0)
+      other = await LexicalRetrievalManager.retrieve_local("同批记录")
+      assert [hit.block.id for hit in other.matches] == [neighbor]
+      assert await storage.get_raw_content(pointer) == body
       for term in ("观测报表", "stellar wind"):
         result = await LexicalRetrievalManager.retrieve_local(term)
         assert [hit.block.id for hit in result.matches] == [original.id]

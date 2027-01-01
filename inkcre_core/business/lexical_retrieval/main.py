@@ -7,6 +7,7 @@ import logging
 import typing
 
 from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.business.info_base.storage.remote import reuse_storage_reads
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
   UnknownResolverError,
@@ -263,6 +264,7 @@ class LexicalRetrievalManager:
     return await cls._maintain(options, rebuild_cutoff=cutoff, materialize_missing=True)
 
   @classmethod
+  @reuse_storage_reads()
   async def _maintain(
     cls,
     options: LexicalMaintenanceOptions,

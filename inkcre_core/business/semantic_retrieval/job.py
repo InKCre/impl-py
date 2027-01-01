@@ -54,6 +54,15 @@ async def schedule_automatic_semantic_maintenance(
   async with media_uow() as repo:
     await repo.discover(kinds())
     pending = await repo.pending()
+  # One maintenance slot is shared by media and text. Continue after the last
+  # admitted profile so a large import cannot monopolize it across restarts.
+  if len(pending) > 1:
+    async with job_uow() as uow:
+      recent, _ = await uow.jobs.list_jobs(
+        limit=1, cursor=None, type_=SEMANTIC_MAINTAIN_JOB_TYPE, status=None
+      )
+    if recent and (last := recent[0].parameters.get("profile")) is not None:
+      pending.sort(key=lambda profile: (profile <= last, profile))
   for profile in pending:
     if not await SemanticRetrievalManager.can_maintain(profile):
       continue
