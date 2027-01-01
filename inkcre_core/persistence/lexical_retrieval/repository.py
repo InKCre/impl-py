@@ -7,6 +7,7 @@ from sqlalchemy.orm import aliased
 import sqlmodel
 from sqlmodel import col
 
+from inkcre_core.context import current_core
 from inkcre_core.persistence.discovery import metadata_page
 from inkcre_core.persistence.repository import Repository
 from inkcre_core.schemas.pagination import DEFAULT_MATCHES_LIMIT
@@ -290,10 +291,12 @@ class LexicalRepository(Repository):
     page_size: int,
     rebuild_cutoff: datetime.datetime | None,
     *,
-    include_shallow: bool,
+    automatic: bool,
   ) -> tuple[list[tuple[BlockModel, bool]], int, bool]:
     key = col(BlockModel.id)
-    statement = self._candidates(rebuild_cutoff, include_shallow).where(key > cursor)
+    statement = self._candidates(
+      rebuild_cutoff, automatic=automatic, include_shallow=not automatic
+    ).where(key > cursor)
     result = await self._session.execute(statement.order_by(key).limit(page_size + 1))
     candidates = [(block, bool(shallow)) for block, shallow in result]
     blocks = candidates[:page_size]
@@ -358,7 +361,7 @@ class LexicalRepository(Repository):
   async def pending_versions(self, limit: int) -> dict[int, datetime.datetime]:
     """Bounded scheduling probe. No content or external reads."""
     statement = (
-      self._candidates(None)
+      self._candidates(None, automatic=True)
       .with_only_columns(col(BlockModel.id), col(BlockModel.updated_at))
       .order_by(col(BlockModel.updated_at).desc())
       .limit(limit)
@@ -374,13 +377,32 @@ class LexicalRepository(Repository):
     return bool(await self._session.scalar(sqlalchemy.select(candidates.exists())))
 
   @staticmethod
-  def _candidates(rebuild_cutoff: datetime.datetime | None, include_shallow: bool = False):
+  def _candidates(
+    rebuild_cutoff: datetime.datetime | None,
+    *,
+    automatic: bool = False,
+    include_shallow: bool = False,
+  ):
     record = BlockLexicalRecordModel
     version = col(record.projected_block_updated_at)
     updated = col(BlockModel.updated_at)
+    pending = _content_pending()
+    if automatic:
+      # The last job may cover another page or have truncated diagnostics.
+      # Only defer a failed read of the same version, never a changed pointer.
+      pending = sqlalchemy.and_(
+        pending,
+        col(record.content_pending_at)
+        <= sqlalchemy.func.statement_timestamp() - datetime.timedelta(hours=6),
+      )
     needs_projection = sqlalchemy.or_(
-      col(record.block).is_(None), version.is_distinct_from(updated), _content_pending()
+      col(record.block).is_(None), version.is_distinct_from(updated), pending
     )
+    if automatic and (paused := current_core().options.paused_index_storage_ids):
+      storage = col(BlockModel.storage)
+      needs_projection = sqlalchemy.and_(
+        needs_projection, sqlalchemy.or_(storage.is_(None), storage.not_in(paused))
+      )
     shallow = sqlalchemy.false()
     if rebuild_cutoff is not None:
       needs_projection = sqlalchemy.and_(
@@ -469,6 +491,21 @@ class LexicalRepository(Repository):
       )
     if not rows:
       return 0
+    if content_pending:
+      # Renew only the retry clock. Rewriting the label/text would invalidate
+      # downstream segments, and a concurrent successful read must always win.
+      record = BlockLexicalRecordModel
+      await self._session.execute(
+        sqlalchemy.update(record)
+        .where(
+          col(record.block).in_([row["block"] for row in rows]),
+          col(record.projected_block_updated_at) == col(BlockModel.updated_at),
+          col(record.block) == col(BlockModel.id),
+          _content_pending(),
+        )
+        .values(content_pending_at=now, updated_at=now)
+        .execution_options(synchronize_session=False)
+      )
     statement = insert(BlockLexicalRecordModel).values(rows)
     recorded_version = col(BlockLexicalRecordModel.projected_block_updated_at)
     can_replace = recorded_version.is_distinct_from(

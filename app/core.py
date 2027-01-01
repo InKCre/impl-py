@@ -19,6 +19,7 @@ def create_core() -> Core:
       jwt_default_lifetime_seconds=settings.jwt_default_lifetime_seconds,
       peer_http_timeout_seconds=settings.peer_http_timeout_seconds,
       agent_debug=settings.obsrv.agent_debug,
+      paused_index_storage_ids=settings.paused_index_storage_ids,
     ),
   )
 

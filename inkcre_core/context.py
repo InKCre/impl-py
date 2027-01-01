@@ -35,6 +35,7 @@ class CoreOptions:
   jwt_default_lifetime_seconds: int = 60
   peer_http_timeout_seconds: float = 30
   agent_debug: bool = False
+  paused_index_storage_ids: frozenset[int] = frozenset()
 
 
 _CURRENT: ContextVar[Core] = ContextVar("inkcre_core")

@@ -53,7 +53,9 @@ async def schedule_automatic_semantic_maintenance(
 
   async with media_uow() as repo:
     await repo.discover(kinds())
-    pending = await repo.pending()
+    pending = await repo.pending(
+      paused_media_storages=current_core().options.paused_index_storage_ids
+    )
   # One maintenance slot is shared by media and text. Continue after the last
   # admitted profile so a large import cannot monopolize it across restarts.
   if len(pending) > 1:

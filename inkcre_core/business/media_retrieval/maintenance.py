@@ -15,6 +15,7 @@ from inkcre_core.business.ai.contracts import (
 from inkcre_core.business.ai.main import AIManager
 from inkcre_core.business.info_base.resolver.main import ResolverManager
 from inkcre_core.business.info_base.services import BlockService
+from inkcre_core.context import current_core
 from inkcre_core.database_contract.jobs import EmbeddingMaintenanceOptions
 from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.persistence.semantic_retrieval.segments import Target
@@ -22,7 +23,6 @@ from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.business.info_base.read_failure import report_read_failure
 from inkcre_core.business.info_base.storage.remote import reuse_storage_reads
 from inkcre_core.schemas.info_base.read_failure import (
-  DEFERRED_HTTP_REASONS,
   ReadFailure,
   is_read_failure,
 )
@@ -88,8 +88,8 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
     return [], "decode_failed", None, 0, describe_failure(error)
   except MediaReadError as error:
     reason = str(error)
-    repeated = reason in DEFERRED_HTTP_REASONS and target.previous_reason == reason
-    return [], reason, 86400 if repeated else 3600, 0, error.failure
+    slow_retry = reason == ReadFailure.TOO_LARGE or target.previous_reason == reason
+    return [], reason, 86400 if slow_retry else 3600, 0, error.failure
   if not samples:
     return [], "unavailable", None, 0, None
   digests = [s.feature.digest for s in samples if s.jpeg]
@@ -158,10 +158,11 @@ async def maintain_media(
     if rebuild:
       await repo.reset(profile.id)
     await repo.discover(kinds())
+  paused = frozenset() if rebuild else current_core().options.paused_index_storage_ids
   remaining = options.max_embeddings
   for _ in range(options.scan_page_size):
     async with media_uow() as repo:
-      claimed = await repo.claim(profile.id, 1)
+      claimed = await repo.claim(profile.id, 1, paused_storages=paused)
     if not claimed:
       break
     target = claimed[0]

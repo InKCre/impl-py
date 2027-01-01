@@ -545,6 +545,7 @@ def test_source_http_backoff_tracks_current_pointer_and_status(
     (401, "http_401", 1),
     (429, "http_429", 1),
     (503, "http_503", 1),
+    (503, "http_503", 24),
     (410, "http_410", 1),
     (410, "http_410", 24),
   ):
@@ -629,3 +630,32 @@ def test_failure_details_do_not_require_known_ids_or_a_second_read(
     assert response.status_code == 200
     assert "source_timeout" in response.json()["errors"][0]["message"]
     assert "private-signed-pointer" not in response.text
+
+
+def test_paused_media_skipped_before_claim_limit(graph, async_runner):
+  from inkcre_core.business.info_base.storage import StorageManager
+
+  pid, _, ids = graph
+  run = async_runner.run
+  run(StorageManager.setup_builtin_storages_async())
+  with TestSession() as db, db.begin():
+    db.connection().execute(
+      sqlalchemy.text("UPDATE inkcre.blocks SET storage=-4 WHERE id=ANY(:ids)"),
+      {"ids": ids[:2]},
+    )
+
+  async def exercise():
+    from inkcre_core.business.media_retrieval.maintenance import kinds
+
+    paused = frozenset({-4})
+    async with media_uow() as repo:
+      await repo.discover(kinds())
+      assert pid in await repo.pending(paused_media_storages=paused)
+      (target,) = await repo.claim(pid, 1, paused_storages=paused)
+      assert target.block == ids[2]
+      assert pid not in await repo.pending(paused_media_storages=paused)
+      assert not await repo.claim(pid, 1, paused_storages=paused)
+      assert pid in await repo.pending()
+      assert {t.block for t in await repo.claim(pid, 3)} == set(ids[:2])
+
+  run(exercise())
