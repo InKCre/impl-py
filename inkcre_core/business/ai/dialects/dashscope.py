@@ -7,6 +7,7 @@ from decimal import Decimal
 import httpx
 import pydantic
 
+from inkcre_core.libs.obsrv.failure import UpstreamResponse
 from inkcre_core.schemas.ai import AICapabilityType
 from inkcre_core.schemas.ai.cost import TokenTariff
 
@@ -105,13 +106,19 @@ class DashScopeMediaDialect(AIDialectAdapter):
         retry = response.headers.get("Retry-After", "")
         raise AIRateLimited(
           min(86400, max(1, int(retry))) if retry.isdigit() and len(retry) < 9 else 60
-        )
+        ) from UpstreamResponse(response)
       if isinstance(data, dict) and str(data.get("code", "")).lower() in _REJECTIONS:
-        raise AIContentRejected("Provider rejected media content")
+        raise AIContentRejected("Provider rejected media content") from UpstreamResponse(
+          response
+        )
       if response.status_code in (400, 401, 403, 404, 413, 422):
-        raise AIRequestDeclined("DashScope declined embedding request")
+        raise AIRequestDeclined(
+          "DashScope declined embedding request"
+        ) from UpstreamResponse(response)
       if response.status_code != 200 or not isinstance(data, dict):
-        raise AIOutputContractError("Missing DashScope response")
+        raise AIOutputContractError("Missing DashScope response") from UpstreamResponse(
+          response
+        )
       try:
         (item,) = data["output"]["embeddings"]
         usage = data["usage"]
@@ -132,6 +139,8 @@ class DashScopeMediaDialect(AIDialectAdapter):
           raise ValueError
         return tuple(float(v) for v in values), tokens, visual
       except (ValueError, TypeError, KeyError, OverflowError):
-        raise AIOutputContractError("Invalid DashScope usage or embedding") from None
+        raise AIOutputContractError(
+          "Invalid DashScope usage or embedding"
+        ) from UpstreamResponse(response)
 
     return MediaEmbeddingRequest(send, tariff)

@@ -4,9 +4,8 @@ import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
-import logging
 import math
 import typing
 
@@ -17,6 +16,9 @@ from inkcre_core.business.lexical_retrieval import LexicalRetrievalManager
 from inkcre_core.business.ai import AIExecutionRequirement, AIManager
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.business.diagnostics import Diagnostics, DiagnosticContext
+from inkcre_core.libs.obsrv.failure import describe_failure
+from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.business.info_base.services import RelationService
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -53,8 +55,6 @@ from inkcre_core.schemas.semantic_retrieval import (
   VectorRetrievalOptions,
 )
 
-
-logger = logging.getLogger(__name__)
 
 SEMANTIC_RETRIEVAL_CONFIG_KEY = "semantic_retrieval"
 SEMANTIC_RETRIEVAL_CONFIG_SCHEMA = "core.semantic_retrieval.config.v1"
@@ -104,12 +104,10 @@ class _ReportBuilder:
   profile: EmbeddingProfileID
   diagnostic_limit: int
   embedded: int = 0
-  unavailable: int = 0
-  failed: int = 0
-  diagnostics: list[EmbeddingMaintenanceDiagnostic] | None = None
+  diagnostics: Diagnostics[EmbeddingMaintenanceDiagnostic] = field(init=False)
 
   def __post_init__(self) -> None:
-    self.diagnostics = []
+    self.diagnostics = Diagnostics(self.diagnostic_limit)
 
   def record(
     self,
@@ -117,29 +115,24 @@ class _ReportBuilder:
     entity: int,
     outcome: typing.Literal["unavailable", "failed"],
     reason: str,
+    context: DiagnosticContext = DiagnosticContext("semantic.project"),
   ) -> None:
-    if outcome == "unavailable":
-      self.unavailable += 1
-    else:
-      self.failed += 1
-    diagnostics = typing.cast(list[EmbeddingMaintenanceDiagnostic], self.diagnostics)
-    if len(diagnostics) < self.diagnostic_limit:
-      diagnostics.append(
-        EmbeddingMaintenanceDiagnostic(
-          entity_type=entity_type,
-          entity=entity,
-          outcome=outcome,
-          reason=reason,
-        )
-      )
+    self.diagnostics.add(
+      EmbeddingMaintenanceDiagnostic(
+        entity_type=entity_type, entity=entity, outcome=outcome, reason=reason
+      ),
+      context,
+    )
 
   def build(self) -> EmbeddingMaintenanceReport:
     return EmbeddingMaintenanceReport(
       profile=self.profile,
       embedded=self.embedded,
-      unavailable=self.unavailable,
-      failed=self.failed,
-      diagnostics=tuple(self.diagnostics or ()),
+      unavailable=self.diagnostics.count("unavailable"),
+      failed=self.diagnostics.count("failed"),
+      diagnostics=self.diagnostics.examples,
+      diagnostic_groups=self.diagnostics.groups,
+      diagnostics_omitted=self.diagnostics.omitted,
     )
 
 
@@ -499,7 +492,13 @@ class SemanticRetrievalManager:
           profile=profile_id,
           entity=(entity_type, entity_id),
         )
-        report.record(entity_type, entity_id, "failed", reason or type(error).__name__)
+        report.record(
+          entity_type,
+          entity_id,
+          "failed",
+          reason or type(error).__name__,
+          DiagnosticContext("semantic.project", describe_failure(error)),
+        )
         return True
       batch.append(_Candidate(entity_type, entity_id, entity, text))
       if (
@@ -515,18 +514,17 @@ class SemanticRetrievalManager:
       current = tuple(batch)
       batch.clear()
       try:
-        await cls._embed_and_upsert(profile, current)
+        with operation("semantic.embed_and_store"):
+          await cls._embed_and_upsert(profile, current)
       except Exception as error:
-        logger.exception(
-          "Semantic embedding batch failed",
-          extra={"profile": profile_id, "batch_size": len(current)},
-        )
+        context = DiagnosticContext("semantic.embed_and_store", describe_failure(error))
         for candidate in current:
           report.record(
             candidate.entity_type,
             candidate.entity_id,
             "failed",
             type(error).__name__,
+            context,
           )
         return False
       report.embedded += len(current)

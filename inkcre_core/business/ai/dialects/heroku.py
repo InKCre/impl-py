@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 import httpx
 import pydantic
 
+from inkcre_core.libs.obsrv.failure import UpstreamResponse
 from inkcre_core.schemas.ai import AICapabilityType
 from inkcre_core.schemas.ai.cost import TokenTariff
 from inkcre_core.schemas.info_base.main import Vector
@@ -226,21 +227,29 @@ def _request(
       seconds = (
         int(delay) if delay.isascii() and delay.isdigit() and len(delay) < 10 else 60
       )
-      raise AIRateLimited(max(seconds, 1))
+      raise AIRateLimited(max(seconds, 1)) from UpstreamResponse(response)
     if response.status_code in {400, 401, 403, 404, 413, 422}:
-      raise AIRequestDeclined(f"Heroku embedding rejected (HTTP {response.status_code})")
+      raise AIRequestDeclined(
+        f"Heroku embedding rejected (HTTP {response.status_code})"
+      ) from UpstreamResponse(response)
     if not response.is_success:
-      raise AIOutputContractError(f"Heroku embedding HTTP {response.status_code}")
+      raise AIOutputContractError(
+        f"Heroku embedding HTTP {response.status_code}"
+      ) from UpstreamResponse(response)
     try:
       result = _Response.model_validate_json(response.content, strict=True)
     except pydantic.ValidationError:
-      raise AIOutputContractError("Invalid Heroku embedding response") from None
+      raise AIOutputContractError(
+        "Invalid Heroku embedding response"
+      ) from UpstreamResponse(response)
     if (
       result.model not in _RECEIPT_MODELS
       or result.usage.prompt_tokens != result.usage.total_tokens
       or sorted(item.index for item in result.data) != list(range(len(inputs)))
     ):
-      raise AIOutputContractError("Inconsistent Heroku embedding receipt")
+      raise AIOutputContractError(
+        "Inconsistent Heroku embedding receipt"
+      ) from UpstreamResponse(response)
     record_response_usage("embeddings", result.usage)
     vectors = tuple(
       tuple(item.embedding) for item in sorted(result.data, key=lambda item: item.index)

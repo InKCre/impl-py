@@ -3,10 +3,9 @@ import re
 
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses.response_usage import ResponseUsage
-from opentelemetry import trace
 from opentelemetry.util.types import AttributeValue
 
-from inkcre_core.libs.obsrv.telemetry import is_enabled, record_ai_usage
+from inkcre_core.libs.obsrv.telemetry import record_ai_usage, set_operation_attribute
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
@@ -38,9 +37,6 @@ def record_response_usage(
   finish_reasons: Sequence[str] = (),
 ) -> None:
   """Record one response's totals once; absent or invalid totals stay unknown."""
-  if not is_enabled():
-    return
-  span = trace.get_current_span()
   if isinstance(usage, ResponseUsage):
     input_tokens = usage.input_tokens
     output_tokens = usage.output_tokens
@@ -56,12 +52,12 @@ def record_response_usage(
     output_tokens if type(output_tokens) is int and 0 <= output_tokens < 2**63 else None
   )
   for direction, value in (("input", input_tokens), ("output", output_tokens)):
-    span.set_attribute(
+    set_operation_attribute(
       f"inkcre.ai.usage.{direction}.source",
       "provider" if value is not None else "unavailable",
     )
     if value is not None:
-      span.set_attribute(f"gen_ai.usage.{direction}_tokens", value)
+      set_operation_attribute(f"gen_ai.usage.{direction}_tokens", value)
   if isinstance(usage, (ResponseUsage, CompletionUsage)):
     if isinstance(usage, ResponseUsage):
       input_details = usage.input_tokens_details
@@ -80,9 +76,9 @@ def record_response_usage(
       ),
     ):
       if type(value) is int and 0 <= value < 2**63:
-        span.set_attribute(key, value)
+        set_operation_attribute(key, value)
   if finish_reasons:
-    span.set_attribute(
+    set_operation_attribute(
       "gen_ai.response.finish_reasons",
       tuple(
         reason if isinstance(reason, str) and reason in _FINISH_REASONS else "other"

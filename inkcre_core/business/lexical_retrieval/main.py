@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import datetime
-import logging
 import typing
 
 from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.business.diagnostics import Diagnostics, DiagnosticContext
+from inkcre_core.libs.obsrv.failure import describe_failure
+from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.business.info_base.storage.remote import reuse_storage_reads
 from inkcre_core.business.info_base.resolver import (
   ResolverManager,
@@ -45,8 +47,6 @@ from inkcre_core.schemas.pagination import (
 )
 
 
-logger = logging.getLogger(__name__)
-
 _EXCERPT_LIMIT = 280
 
 
@@ -62,35 +62,39 @@ class _ProjectionUnavailable(Exception):
 class _ReportBuilder:
   diagnostic_limit: int
   indexed: int = 0
-  unavailable: int = 0
-  failed: int = 0
   deferred: int = 0
-  diagnostics: list[LexicalMaintenanceDiagnostic] = field(default_factory=list, init=False)
+  supplementary_failures: int = 0
+  diagnostics: Diagnostics[LexicalMaintenanceDiagnostic] = field(init=False)
+
+  def __post_init__(self) -> None:
+    self.diagnostics = Diagnostics(self.diagnostic_limit)
 
   def record(
     self,
     block: int,
     outcome: typing.Literal["unavailable", "failed"],
     reason: str,
+    context: DiagnosticContext = DiagnosticContext("lexical.project"),
   ) -> None:
-    if outcome == "unavailable":
-      self.unavailable += 1
-    else:
-      self.failed += 1
-    if len(self.diagnostics) < self.diagnostic_limit:
-      self.diagnostics.append(
-        LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason)
-      )
+    if outcome == "failed" and context.stage in ("lexical.extract", "lexical.filename"):
+      self.supplementary_failures += 1
+    self.diagnostics.add(
+      LexicalMaintenanceDiagnostic(block=block, outcome=outcome, reason=reason),
+      context,
+    )
 
   def build(
     self, next_after_block: int | None, rebuild_cutoff: datetime.datetime | None
   ) -> LexicalMaintenanceReport:
     return LexicalMaintenanceReport(
       indexed=self.indexed,
-      unavailable=self.unavailable,
-      failed=self.failed,
+      unavailable=self.diagnostics.count("unavailable"),
+      failed=self.diagnostics.count("failed") - self.supplementary_failures,
+      supplementary_failures=self.supplementary_failures,
       deferred=self.deferred,
-      diagnostics=tuple(self.diagnostics),
+      diagnostics=self.diagnostics.examples,
+      diagnostic_groups=self.diagnostics.groups,
+      diagnostics_omitted=self.diagnostics.omitted,
       next_after_block=next_after_block,
       rebuild_cutoff=rebuild_cutoff,
     )
@@ -305,7 +309,12 @@ class LexicalRetrievalManager:
           report.record(block_id, "unavailable", str(error))
         except Exception as error:
           reason = report_read_failure("lexical.project", error, entity=("block", block_id))
-          report.record(block_id, "failed", reason or type(error).__name__)
+          report.record(
+            block_id,
+            "failed",
+            reason or type(error).__name__,
+            DiagnosticContext("lexical.project", describe_failure(error)),
+          )
         finally:
           # A candidate page holds every Block until it is fully consumed.
           block.release_hydrated_content()
@@ -315,34 +324,38 @@ class LexicalRetrievalManager:
           )
       if filenames:
         try:
-          await store_projections(
-            filenames, replace_current=False, rebuild_cutoff=None, content_pending=True
-          )
-        except Exception:
-          logger.exception(
-            "File name indexing failed", extra={"batch_size": len(filenames)}
-          )
+          with operation("lexical.filename"):
+            await store_projections(
+              filenames, replace_current=False, rebuild_cutoff=None, content_pending=True
+            )
+        except Exception as error:
+          context = DiagnosticContext("lexical.filename", describe_failure(error))
+          for item in filenames:
+            report.record(item.block, "failed", "failed", context)
       if projections:
         try:
-          indexed = await store_projections(
-            projections,
-            replace_current=materialize_missing,
-            rebuild_cutoff=rebuild_cutoff,
-          )
+          with operation("lexical.store"):
+            indexed = await store_projections(
+              projections,
+              replace_current=materialize_missing,
+              rebuild_cutoff=rebuild_cutoff,
+            )
         except Exception as error:
-          logger.exception(
-            "Lexical projection batch upsert failed",
-            extra={"batch_size": len(projections)},
-          )
+          context = DiagnosticContext("lexical.store", describe_failure(error))
           for projection in projections:
-            report.record(projection.block, "failed", type(error).__name__)
+            report.record(
+              projection.block,
+              "failed",
+              type(error).__name__,
+              context,
+            )
         else:
           report.indexed += indexed
           report.deferred += len(projections) - indexed
           if materialize_missing:
             pending.extend((p.block, p.block_updated_at) for p in projections if p.shallow)
       if pending and (exhausted or processed == options.max_records):
-        await cls._materialize(pending)
+        await cls._materialize(pending, report)
         pending.clear()
         # Children have their own IDs. Use the remaining budget to index them.
         if exhausted and rebuild_cutoff is None:
@@ -367,7 +380,9 @@ class LexicalRetrievalManager:
         raise _ProjectionUnavailable("storage_unavailable") from error
 
   @staticmethod
-  async def _materialize(pending: list[tuple[int, datetime.datetime]]) -> None:
+  async def _materialize(
+    pending: list[tuple[int, datetime.datetime]], report: _ReportBuilder
+  ) -> None:
     for block_id, version in pending:
       async with lexical_uow() as repository:
         block = await repository.claim_materialization(block_id, version)
@@ -378,7 +393,13 @@ class LexicalRetrievalManager:
           context="lexical", materialize_missing=True
         )
       except Exception as error:
-        report_read_failure("lexical.extract", error, entity=("block", block_id))
+        reason = report_read_failure("lexical.extract", error, entity=("block", block_id))
+        report.record(
+          block_id,
+          "failed",
+          reason or "failed",
+          DiagnosticContext("lexical.extract", describe_failure(error)),
+        )
 
   @classmethod
   async def _project(

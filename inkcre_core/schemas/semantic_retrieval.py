@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from inkcre_core.schemas.info_base.main import Vector
 
 import pydantic
+from inkcre_core.schemas.diagnostics import DiagnosticReport
 
 from inkcre_core.database_contract.jobs import (
   EmbeddingMaintenanceOptions as EmbeddingMaintenanceOptions,
@@ -129,9 +130,7 @@ class EmbeddingMaintenanceDiagnostic(pydantic.BaseModel):
   reason: str
 
 
-class EmbeddingMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class EmbeddingMaintenanceReport(DiagnosticReport):
   profile: EmbeddingProfileID
   embedded: int = 0
   unavailable: int = 0

@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
@@ -19,6 +20,8 @@ from .records import (
   ObservationPage,
   ObservationStatus,
 )
+
+JOB_ID: ContextVar[int | None] = ContextVar("job_id", default=None)
 
 _METADATA = frozenset(
   {
@@ -107,7 +110,16 @@ _METADATA = frozenset(
     "inkcre.relation.id",
     "inkcre.retrieval.profile",
     "inkcre.peer.target_id",
+    "inkcre.peer.outcome",
     "error.type",
+    "inkcre.failure.category",
+    "inkcre.upstream.status",
+    "inkcre.upstream.request_id",
+    "inkcre.job.failed",
+    "inkcre.ai.provider.id",
+    "inkcre.ai.dialect",
+    "inkcre.ai.purpose",
+    "inkcre.ai.inputs",
     "reason",
     "outcome",
     "duration_ms",
@@ -119,6 +131,11 @@ _METADATA = frozenset(
     "gen_ai.provider.name",
     "gen_ai.request.model",
     "gen_ai.response.model",
+    "gen_ai.response.finish_reasons",
+    "gen_ai.request.stream",
+    "gen_ai.response.time_to_first_chunk",
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.reasoning.output_tokens",
     "gen_ai.usage.input_tokens",
     "gen_ai.usage.output_tokens",
     "http.request.method",
@@ -320,7 +337,10 @@ def record_event(
         severity_text=severity_text,
         trace_id=f"{span.trace_id:032x}" if span.is_valid else TRACE_ID.get(),
         span_id=f"{span.span_id:016x}" if span.is_valid else SPAN_ID.get(),
-        attributes=dict(attributes),
+        attributes={
+          key: list(value) if isinstance(value, tuple) else value
+          for key, value in attributes.items()
+        },
       )
     )
   except (ValueError, TypeError):
@@ -337,6 +357,8 @@ class ObservationLogHandler(logging.Handler):
       return
     try:
       adapted = adapt_log_record(record)
+      if (job := JOB_ID.get()) is not None:
+        adapted.attributes.setdefault("inkcre.job.id", job)
       runtime.emit(
         ObservationRecord(
           id=str(uuid.uuid4()),

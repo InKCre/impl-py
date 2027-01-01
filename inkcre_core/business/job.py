@@ -14,7 +14,7 @@ from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.schemas.job import JobID, JobModel, JobStatus, JobTypeID, JobTypeModel
 from inkcre_core.libs.obsrv.main import get_logger
-from inkcre_core.libs.obsrv.telemetry import emit_event, operation
+from inkcre_core.libs.obsrv.telemetry import emit_event, job_scope, operation
 from inkcre_core.libs.obsrv.propagation import submission_context, submission_links
 from opentelemetry.context import Context
 
@@ -205,7 +205,6 @@ class JobManager:
       raise ValueError("Job timeout_seconds must be positive")
 
     with operation("job.submit") as observation:
-      span = observation.span
       carrier = submission_context()
       job = JobModel(
         type=job_type,
@@ -215,8 +214,8 @@ class JobManager:
         submission_tracestate=carrier["submission_tracestate"],
       )
       job = await uow.jobs.create(job)
-      span.set_attribute("inkcre.job.id", job.id or 0)
-      span.set_attribute("inkcre.job.write_phase", "flushed")
+      observation.attributes["inkcre.job.id"] = job.id or 0
+      observation.attributes["inkcre.job.write_phase"] = "flushed"
       return job
 
   @classmethod
@@ -345,13 +344,13 @@ class JobManager:
       parameters = handler.validate_parameters(candidate.parameters)
       owner = await handler.execution_owner(parameters)
     except pydantic.ValidationError as error:
-      LOGGER.exception("Persisted Job parameters are invalid", extra={"job_id": job_id})
+      LOGGER.error("Persisted Job parameters are invalid", extra={"job_id": job_id})
       claimed = await cls._claim(job_id)
       if claimed is None:
         return False
       claimed.state = {
         **claimed.state,
-        "error": str(error),
+        "error": type(error).__name__,
         "failure_code": "invalid_parameters",
       }
       await cls._close(claimed, JobStatus.FAILED)
@@ -374,6 +373,7 @@ class JobManager:
     assert task is not None
     current_core().active_jobs[job_id] = _Execution(task)
     with (
+      job_scope(job_id),
       database_traffic_scope("job", claimed.type),
       operation(
         "job.execute",
@@ -384,7 +384,6 @@ class JobManager:
         ),
       ) as observation,
     ):
-      span = observation.span
       emit_event("job.started", {"inkcre.job.id": job_id})
       try:
         async with asyncio.timeout(claimed.timeout_seconds):
@@ -392,22 +391,43 @@ class JobManager:
       except asyncio.CancelledError:
         LOGGER.info("Job execution aborted", extra={"job_id": job_id})
         observation.outcome = "cancelled"
-        span.set_attribute("inkcre.job.status", "aborted")
+        observation.attributes["inkcre.job.status"] = "aborted"
         await cls._close(claimed, JobStatus.ABORTED)
-      except TimeoutError:
+      except TimeoutError as error:
         LOGGER.warning("Job execution timed out", extra={"job_id": job_id})
-        observation.outcome = "error"
-        span.set_attribute("inkcre.job.status", "timed_out")
+        failure = observation.fail(error)
+        claimed.state = {**claimed.state, "failure": failure.attributes()}
+        observation.attributes["inkcre.job.status"] = "timed_out"
         await cls._close(claimed, JobStatus.TIMED_OUT)
       except Exception as error:
-        LOGGER.exception("Job execution failed", extra={"job_id": job_id})
-        observation.outcome = "error"
-        span.set_attribute("error.type", type(error).__name__)
-        span.set_attribute("inkcre.job.status", "failed")
-        claimed.state = {**claimed.state, "error": str(error)}
+        failure = observation.fail(error)
+        observation.attributes["inkcre.job.status"] = "failed"
+        LOGGER.error(
+          "Job execution failed (job=%s, type=%s, category=%s, status=%s)",
+          job_id,
+          failure.error_type,
+          failure.category,
+          failure.status,
+        )
+        claimed.state = {
+          **claimed.state,
+          "error": failure.error_type,
+          "failure": failure.attributes(),
+        }
         await cls._close(claimed, JobStatus.FAILED)
       else:
-        span.set_attribute("inkcre.job.status", "finished")
+        observation.attributes["inkcre.job.status"] = "finished"
+        counts = claimed.state.get("counts")
+        failed = sum(
+          n
+          for source in (claimed.state, counts)
+          if isinstance(source, dict)
+          for key in ("failed", "supplementary_failures")
+          if type(n := source.get(key)) is int and n > 0
+        )
+        if failed:
+          observation.outcome = "partial"
+          observation.attributes["inkcre.job.failed"] = failed
         await cls._close(claimed, JobStatus.FINISHED)
       finally:
         current_core().active_jobs.pop(job_id, None)

@@ -259,32 +259,51 @@ class AIManager:
     purpose: EmbeddingPurpose,
   ) -> Vector:
     """One item, one vector, one metered request even for a fused query."""
-    if not (text or image):
-      raise AIInputUnavailableError("Missing media embedding input")
-    target = await cls._load_target_async(model)
-    capability = cls._capability(target.model, "embedding")
-    for modality, value in (("text", text), ("image", image)):
-      if value:
-        cls._require_modalities(target.model, capability, input_=modality, output="vector")
-    if target.adapter.embedding_mode == "query" and purpose != "query":
-      raise AIInputUnavailableError("This Peer can embed queries only")
-    request = target.adapter.prepare_media_embedding(
-      target.config, target.model.native_model_id, text, image, dimensions
-    )
-    reservation = await reserve(request.tariff, purpose, 1, provider=target.model.provider)
-    try:
-      vector, tokens, visual = await request.send()
-    except AIRequestDeclined:
-      await release(reservation)
-      raise
-    await settle(reservation, tokens, visual)
-    if (
-      len(vector) != dimensions
-      or not any(vector)
-      or not all(math.isfinite(v) for v in vector)
-    ):
-      raise AIOutputContractError("Invalid media embedding vector")
-    return vector
+    with operation(
+      "ai.embed_media",
+      kind=SpanKind.CLIENT,
+      attributes={
+        "gen_ai.operation.name": "embeddings",
+        "inkcre.ai.model.id": model,
+        "inkcre.ai.purpose": purpose,
+        "inkcre.ai.inputs": 1,
+      },
+    ) as observation:
+      if not (text or image):
+        raise AIInputUnavailableError("Missing media embedding input")
+      target = await cls._load_target_async(model)
+      observation.attributes.update(
+        model_attributes(
+          target.model.native_model_id, target.provider.dialect, target.model.provider
+        )
+      )
+      capability = cls._capability(target.model, "embedding")
+      for modality, value in (("text", text), ("image", image)):
+        if value:
+          cls._require_modalities(
+            target.model, capability, input_=modality, output="vector"
+          )
+      if target.adapter.embedding_mode == "query" and purpose != "query":
+        raise AIInputUnavailableError("This Peer can embed queries only")
+      request = target.adapter.prepare_media_embedding(
+        target.config, target.model.native_model_id, text, image, dimensions
+      )
+      reservation = await reserve(
+        request.tariff, purpose, 1, provider=target.model.provider
+      )
+      try:
+        vector, tokens, visual = await request.send()
+      except AIRequestDeclined:
+        await release(reservation)
+        raise
+      await settle(reservation, tokens, visual)
+      if (
+        len(vector) != dimensions
+        or not any(vector)
+        or not all(math.isfinite(v) for v in vector)
+      ):
+        raise AIOutputContractError("Invalid media embedding vector")
+      return vector
 
   @classmethod
   async def embed(
@@ -302,12 +321,13 @@ class AIManager:
       kind=SpanKind.CLIENT,
       attributes={
         "gen_ai.operation.name": "embeddings",
+        "inkcre.ai.purpose": purpose,
+        "inkcre.ai.inputs": len(inputs),
         "inkcre.ai.model.id": model,
         "inkcre.ai.usage.input.source": "unavailable",
         "inkcre.ai.usage.output.source": "unavailable",
       },
     ) as observation:
-      span = observation.span
       if not inputs:
         raise ValueError("embedding inputs must not be empty")
       if dimensions <= 0:
@@ -317,7 +337,7 @@ class AIManager:
         if records is None
         else cls._execution_target(model, *records)
       )
-      span.set_attributes(
+      observation.attributes.update(
         model_attributes(
           target.model.native_model_id, target.provider.dialect, target.model.provider
         )
@@ -355,21 +375,21 @@ class AIManager:
           reservation = await reserve(
             request.tariff, purpose, len(batch), provider=target.model.provider
           )
-          span.set_attribute("inkcre.ai.reserved_nusd", reservation.ceiling)
+          observation.attributes["inkcre.ai.reserved_nusd"] = reservation.ceiling
         # No retries or refunds on ambiguous outcomes (including cancellation).
         try:
           vectors, tokens = await request.send()
         except AIRequestDeclined:
           if reservation is not None:
             await release(reservation)
-            span.set_attribute("inkcre.ai.released_nusd", reservation.ceiling)
+            observation.attributes["inkcre.ai.released_nusd"] = reservation.ceiling
           raise
         if reservation is not None:
           if tokens is None:
             raise AIOutputContractError("Missing metered embedding receipt")
           await settle(reservation, tokens)
-          span.set_attribute(
-            "inkcre.ai.settled_nusd", reservation.tariff.input_cost(tokens)
+          observation.attributes["inkcre.ai.settled_nusd"] = reservation.tariff.input_cost(
+            tokens
           )
         if len(vectors) != len(batch):
           raise AIOutputContractError(
@@ -423,10 +443,9 @@ class AIManager:
         "inkcre.ai.usage.output.source": "unavailable",
       },
     ) as observation:
-      span = observation.span
       history = validate_message_history(messages)
       target = await cls._load_target_async(model)
-      span.set_attributes(
+      observation.attributes.update(
         model_attributes(
           target.model.native_model_id, target.provider.dialect, target.model.provider
         )
@@ -491,7 +510,7 @@ class AIManager:
       if not isinstance(audio, AudioContentPart):
         raise AIInputUnavailableError("Transcription requires an AudioContentPart")
       target = await cls._load_target_async(model)
-      observation.span.set_attributes(
+      observation.attributes.update(
         model_attributes(
           target.model.native_model_id, target.provider.dialect, target.model.provider
         )
@@ -524,7 +543,7 @@ class AIManager:
       if not isinstance(image, ImageContentPart):
         raise AIInputUnavailableError("OCR requires an ImageContentPart")
       target = await cls._load_target_async(model)
-      observation.span.set_attributes(
+      observation.attributes.update(
         model_attributes(
           target.model.native_model_id, target.provider.dialect, target.model.provider
         )

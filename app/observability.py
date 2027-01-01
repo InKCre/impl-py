@@ -209,7 +209,6 @@ class TelemetryMiddleware:
       ) as observation,
       observe_database_bytes(attributes) if transport is not None else nullcontext(),
     ):
-      span = observation.span
 
       async def observed_send(message: Message) -> None:
         if message["type"] == "http.response.start":
@@ -220,7 +219,7 @@ class TelemetryMiddleware:
             and route is not None
             and isinstance(getattr(route, "path", None), str)
           ):
-            span.set_attribute("http.route", route.path)
+            observation.attributes["http.route"] = route.path
           if message["status"] >= 500:
             observation.outcome = "error"
         if transport is not None:

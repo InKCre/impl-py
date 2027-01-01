@@ -433,13 +433,13 @@ def test_response_usage_reports_cache_reasoning_and_totals(monkeypatch):
 
   from inkcre_core.business.ai import telemetry
 
-  span = Mock()
+  from inkcre_core.libs.obsrv.telemetry import operation
+
   count = Mock()
-  monkeypatch.setattr(telemetry, "is_enabled", lambda: True)
-  monkeypatch.setattr(telemetry.trace, "get_current_span", lambda: span)
   monkeypatch.setattr(telemetry, "record_ai_usage", count)
-  telemetry.record_response_usage("chat", ResponseUsage.model_validate(_USAGE))
-  attrs = dict(call.args for call in span.set_attribute.call_args_list)
+  with operation("ai.chat") as observed:
+    telemetry.record_response_usage("chat", ResponseUsage.model_validate(_USAGE))
+  attrs = observed.attributes
   assert attrs["gen_ai.usage.input_tokens"] == 12
   assert attrs["gen_ai.usage.output_tokens"] == 9
   assert attrs["gen_ai.usage.cache_read.input_tokens"] == 5

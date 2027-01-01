@@ -102,11 +102,13 @@ async def _cleanup(
     )
 
 
-def _profile(db):
+def _profile(db, *, managed=False):
+  from inkcre_core.business.ai.dialects import heroku
+
   provider = AIProviderModel(
     name="Semantic retrieval integration provider",
-    dialect="core.openai-compatible.v1",
-    config={"api_key": "unused"},
+    dialect="core.heroku-inference.v2" if managed else "core.openai-compatible.v1",
+    config={} if managed else {"api_key": "unused"},
   )
   db.add(provider)
   db.flush()
@@ -114,7 +116,7 @@ def _profile(db):
   assert provider_id is not None
   model = AIModelModel(
     provider=provider_id,
-    native_model_id="semantic-retrieval-integration-model",
+    native_model_id=heroku.MODEL if managed else "semantic-retrieval-integration-model",
     capabilities=(
       EmbeddingCapability(
         input_modalities=["text"],
@@ -128,7 +130,8 @@ def _profile(db):
   profile = EmbeddingProfileModel(
     name="Semantic retrieval integration profile",
     ai_model=model.id,
-    dimensions=3,
+    dimensions=1024 if managed else 3,
+    segmented=managed,
   )
   db.add(profile)
   db.flush()
@@ -953,3 +956,86 @@ def test_compact_passages_do_not_round_the_query():
       sqlalchemy.text("SELECT '[1,0]'::vector <=> '[1,1.0004]'::vector")
     )
     assert actual == expected
+
+
+def test_decline_survives_real_job_and_sink_redaction(
+  async_runner, job_execution, monkeypatch
+):
+  from dataclasses import replace
+  from uuid import uuid4
+  import httpx
+  from app.business.sink.system_resources import read_system_resources
+  from inkcre_core.business.ai.dialects import heroku
+  from inkcre_core.business.job import JobManager
+  from inkcre_core.database_contract.jobs import SEMANTIC_MAINTAIN
+  from inkcre_core.schemas.job import JobModel, JobStatus
+
+  register_core_resolvers()
+  monkeypatch.setenv("INFERENCE_KEY", "private-test-key")
+  monkeypatch.setenv("HEROKU_INFERENCE_MONTHLY_USD", "0.001")
+  monkeypatch.setattr(heroku, "_TARIFF", replace(heroku._TARIFF, account=uuid4().hex))
+  from inkcre_core.libs.obsrv import telemetry
+
+  events = []
+  monkeypatch.setattr(
+    telemetry, "record_event", lambda name, attrs, **kw: events.append((name, attrs))
+  )
+  request_id = "a" * 54 + "=="
+
+  async def decline(client, request, **kwargs):
+    return httpx.Response(
+      403,
+      headers={"Server": "CloudFront", "X-Amz-Cf-Id": request_id},
+      text="Request blocked private-response",
+    )
+
+  monkeypatch.setattr(httpx.AsyncClient, "send", decline)
+  run = async_runner.run
+  previous = run(DeploymentConfigService.read(SEMANTIC_RETRIEVAL_CONFIG_KEY))
+  with TestSession() as db:
+    provider, profile = _profile(db, managed=True)
+    block = BlockModel(resolver="core.text.v1", content=ALPHA)
+    db.add(block)
+    db.flush()
+    assert block.id is not None
+    identity = block.id
+    db.commit()
+  job_id = None
+  try:
+    run(JobManager.sync_job_types())
+    run(LexicalRetrievalManager.maintain(materialize_missing=False))
+    job = run(
+      JobManager.create(
+        SEMANTIC_MAINTAIN.id, {"profile": profile, "options": {"diagnostic_limit": 1}}
+      )
+    )
+    job_id = job.id
+    assert job_id and run(JobManager.run(job_id))
+    persisted = run(JobManager.get(job_id))
+    assert persisted and persisted.status == JobStatus.FINISHED
+    traces = {name: attrs for name, attrs in events if attrs.get("inkcre.job.id") == job_id}
+    assert traces["job.execute"]["outcome"] == "partial"
+    assert traces["ai.embed"]["inkcre.upstream.request_id"] == request_id
+    assert "private-" not in str(traces) and ALPHA not in str(traces)
+    data = persisted.state
+    assert data["failed"] >= 1 and data["diagnostics"][0]["outcome"] == "failed"
+    assert any(g.get("sample_request_id") == request_id for g in data["diagnostic_groups"])
+    assert "private-" not in str(data) and ALPHA not in str(data)
+    page = run(
+      read_system_resources("jobs", id_=str(job_id), cursor=None, limit=1, job_filters=None)
+    )
+    state = page["results"][0]["state"]
+    assert request_id not in str(state)
+    assert any(
+      g.get("category") == "cloudfront_blocked"
+      and g["status"] == 403
+      and g["retry_seconds"] == 300
+      and g["stage"] == "semantic.embed"
+      for g in state["diagnostic_groups"]
+    )
+  finally:
+    if job_id:
+      with TestSession() as db:
+        db.connection().execute(sqlalchemy.delete(JobModel).filter_by(id=job_id))
+        db.commit()
+    run(_cleanup(provider, profile, (identity,), previous))

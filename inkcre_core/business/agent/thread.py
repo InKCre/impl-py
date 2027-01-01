@@ -536,7 +536,6 @@ class Thread:
         "inkcre.agent.turn": self._turn_index,
       },
     ) as observation:
-      span = observation.span
       started = time.monotonic()
       await trace(
         "agent.turn.started",
@@ -548,7 +547,7 @@ class Thread:
       )
 
       async def finish(outcome: str, **details: object) -> None:
-        span.set_attribute("inkcre.agent.outcome", outcome)
+        observation.attributes["inkcre.agent.outcome"] = outcome
         await self._emit(
           AgentEndEvent(
             thread_id=self.id,
@@ -581,7 +580,7 @@ class Thread:
         )
         raise
       await finish(outcome.value)
-      span.set_attribute("inkcre.agent.model_calls", self._model_calls)
+      observation.attributes["inkcre.agent.model_calls"] = self._model_calls
       return outcome
 
   async def _execute_turn(
@@ -791,10 +790,9 @@ class Thread:
         ).hexdigest(),
       },
     ) as observation:
-      span = observation.span
       tool = self._resolve_tool(call.tool)
       if tool is not None:
-        span.set_attribute("gen_ai.tool.name", tool.definition.id)
+        observation.attributes["gen_ai.tool.name"] = tool.definition.id
       await trace(
         "agent.tool.started",
         self.id,
@@ -807,7 +805,7 @@ class Thread:
       try:
         result, output = await self._invoke_tool_call(call, tool, allocate_output_id)
       except asyncio.CancelledError:
-        span.set_attribute("inkcre.agent.outcome", "cancelled")
+        observation.attributes["inkcre.agent.outcome"] = "cancelled"
         await trace(
           "agent.tool.cancelled",
           self.id,
@@ -837,11 +835,11 @@ class Thread:
           elapsed_seconds=elapsed,
         )
       )
-      span.set_attribute(
-        "inkcre.agent.outcome", "error" if result.is_error else "completed"
+      observation.attributes["inkcre.agent.outcome"] = (
+        "error" if result.is_error else "completed"
       )
       if result.is_error:
-        span.set_attribute("error.type", "ToolResultError")
+        observation.attributes["error.type"] = "ToolResultError"
         observation.outcome = "error"
       return result, output
 

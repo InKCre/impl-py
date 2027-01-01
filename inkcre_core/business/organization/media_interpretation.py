@@ -20,6 +20,9 @@ from inkcre_core.business.deployment_config import (
   DeploymentConfigService,
 )
 from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.business.diagnostics import Diagnostics
+from inkcre_core.libs.obsrv.failure import Failure, describe_failure
+from inkcre_core.business.diagnostics import DiagnosticContext
 from inkcre_core.schemas.info_base.read_failure import DEFERRED_HTTP_REASONS
 from inkcre_core.business.info_base.resolver import (
   Resolver,
@@ -677,20 +680,21 @@ async def _interpret_missing_media(
   if config is None:
     return MediaInterpretationReport()
   selected = interpreted = unavailable = failed = no_output = 0
-  diagnostics: list[MediaInterpretationDiagnostic] = []
+  diagnostics = Diagnostics[MediaInterpretationDiagnostic](_DIAGNOSTIC_LIMIT)
 
   def diagnostic(
     block: int,
     modality: _Modality,
     outcome: typing.Literal["unavailable", "failed", "no_output"],
     reason: str,
+    failure: Failure | None = None,
   ) -> None:
-    if len(diagnostics) < _DIAGNOSTIC_LIMIT:
-      diagnostics.append(
-        MediaInterpretationDiagnostic(
-          block=block, modality=modality, outcome=outcome, reason=reason
-        )
-      )
+    diagnostics.add(
+      MediaInterpretationDiagnostic(
+        block=block, modality=modality, outcome=outcome, reason=reason
+      ),
+      DiagnosticContext("media.interpret", failure),
+    )
 
   candidates = await _candidates(after_block, retry_deferred=retry_deferred)
   batch = candidates[:_CANDIDATE_LIMIT]
@@ -724,7 +728,7 @@ async def _interpret_missing_media(
       reason = report_read_failure("media.interpret", error, entity=("block", block_id))
       reason = reason or type(error).__name__
       permanent = isinstance(error, ResolverContentError) or reason in DEFERRED_HTTP_REASONS
-      diagnostic(block_id, modality, "failed", reason)
+      diagnostic(block_id, modality, "failed", reason, describe_failure(error))
       if permanent:
         await _record_deferred(
           block, "failed", reason, attempt_started_at=attempt_started_at
@@ -753,6 +757,8 @@ async def _interpret_missing_media(
     unavailable=unavailable,
     failed=failed,
     no_output=no_output,
-    diagnostics=tuple(diagnostics),
+    diagnostics=diagnostics.examples,
+    diagnostic_groups=diagnostics.groups,
+    diagnostics_omitted=diagnostics.omitted,
     next_after_block=_block_id(batch[-1]) if len(candidates) > len(batch) else None,
   )

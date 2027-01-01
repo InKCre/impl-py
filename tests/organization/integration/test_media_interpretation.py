@@ -402,6 +402,14 @@ def test_media_textualization_interpretation_and_lexical_recall(
       assert persisted is not None
       assert persisted.status == JobStatus.FINISHED
       assert persisted.state == {
+        "diagnostic_groups": [
+          {
+            "stage": "media.interpret",
+            "outcome": "unavailable",
+            "reason": "agent_not_locally_executable",
+            "count": 1,
+          }
+        ],
         "selected": 3,
         "interpreted": 2,
         "unavailable": 1,

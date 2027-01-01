@@ -1,6 +1,7 @@
 import typing
 
 import pydantic
+from inkcre_core.schemas.diagnostics import DiagnosticReport
 
 from inkcre_core.database_contract.jobs import (
   MediaInterpretationJobParameters as MediaInterpretationJobParameters,
@@ -39,9 +40,7 @@ class MediaInterpretationDiagnostic(pydantic.BaseModel):
   reason: str
 
 
-class MediaInterpretationReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class MediaInterpretationReport(DiagnosticReport):
   selected: int = 0
   interpreted: int = 0
   unavailable: int = 0
