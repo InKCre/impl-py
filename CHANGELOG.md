@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.40.7 - 2027-01-01
+
+### Fixed
+
+- Python App 对请求校验失败记录路由模板、首个已声明字段路径、错误类别与错误数，排除输入、未知键和校验消息。 (#http-validation)
+
+
 ## 0.40.6 - 2026-12-31
 
 ### Fixed
