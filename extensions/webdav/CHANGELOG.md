@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.2.1 - 2027-01-01
+
+### Fixed
+
+- WebDAV 目录读取和显式下载在收到响应前遇到连接中断时有限重试，禁止自动重放写入。错误、重试和恢复可通过 webdav.exchange 排查。 (#reconnect)
+
+
 ## 0.2.0 - 2027-01-01
 
 ### Added
