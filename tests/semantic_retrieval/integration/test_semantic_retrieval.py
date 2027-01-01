@@ -939,3 +939,17 @@ def test_semantic_writeback_skips_a_concurrent_lexical_change(async_runner):
     run(scenario())
   finally:
     run(_cleanup(provider, profile, ids, previous))
+
+
+def test_compact_passages_do_not_round_the_query():
+  from inkcre_core.persistence.semantic_retrieval.repository import _passage_distance
+
+  with TestSession() as db:
+    query = (1.0, 1.0004)
+    stored = sqlalchemy.literal_column("'[1,0]'::halfvec")
+    score = _passage_distance(stored, [query])
+    actual = db.connection().scalar(sqlalchemy.select(score))
+    expected = db.connection().scalar(
+      sqlalchemy.text("SELECT '[1,0]'::vector <=> '[1,1.0004]'::vector")
+    )
+    assert actual == expected

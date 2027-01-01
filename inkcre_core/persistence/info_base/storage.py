@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from uuid import UUID
 
 import sqlalchemy
@@ -14,6 +14,9 @@ from inkcre_core.schemas.info_base.storage import (
 
 
 class StorageRepository(Repository):
+  def cleanup_on_abort(self, cleanup: Callable[[], Awaitable[None]]) -> None:
+    self._session.info["abort_cleanup"].push_async_callback(cleanup)
+
   async def get(self, storage_id: int) -> StorageModel:
     return (
       await self._session.scalars(

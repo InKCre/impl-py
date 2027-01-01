@@ -37,6 +37,17 @@ class ExternalWritableStorage[ConfigT: sqlmodel.SQLModel](WritableStorage[Config
     self, block_content: str, storage: StorageRepository | None
   ) -> bool: ...
 
+  async def discard_unused(self, pointer: str) -> None:
+    try:
+      if await self.delete_content(pointer, None):
+        return
+      reason = "declined"
+    except Exception as error:
+      reason = type(error).__name__
+    logger.warning(
+      "Could not discard unused object in storage %s (%s)", self.storage_id, reason
+    )
+
   @asynccontextmanager
   async def prepare_write(
     self, content: bytes
@@ -53,9 +64,4 @@ class ExternalWritableStorage[ConfigT: sqlmodel.SQLModel](WritableStorage[Config
       yield pointer_for
     finally:
       if not adopted:
-        try:
-          await self.delete_content(pointer, None)
-        except Exception:
-          logger.warning(
-            "Could not discard unused object %s in storage %s", pointer, self.storage_id
-          )
+        await self.discard_unused(pointer)

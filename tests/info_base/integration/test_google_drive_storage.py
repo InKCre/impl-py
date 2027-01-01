@@ -339,3 +339,61 @@ def test_drive_rejects_upload_session_on_a_different_origin(monkeypatch, async_r
       assert not drive.files
 
   async_runner.run(run())
+
+
+@pytest.mark.database
+def test_file_pool_reuse_and_aborted_extraction(monkeypatch, async_runner):
+  from inkcre_core.business.info_base.files import (
+    FILE_CONFIG_KEY,
+    ZipMember,
+    store_members,
+    upload_file,
+  )
+  from inkcre_core.persistence.info_base.uow import graph_uow
+  from tests.database import TestSession
+
+  async def run():
+    async with _serve_drive(monkeypatch) as drive:
+      driver = google_drive.GoogleDriveStorage
+      monkeypatch.setitem(StorageManager._STORAGE_CLASSES, driver.__stgtype__, driver)
+      async with graph_uow() as graph:
+        await graph.storage.sync_types([StorageManager._type_record(driver)])
+        member = await graph.storage.create(
+          StorageModel(type=driver.__stgtype__, config=drive.config)
+        )
+        pool = await graph.storage.create(
+          StorageModel(type="writable_pool", config={"storage_ids": [member.id]})
+        )
+        await graph.configuration.replace(
+          FILE_CONFIG_KEY, "core.files.config.v1", {"default_storage": pool.id}
+        )
+      original = None
+      try:
+        data = uuid4().bytes
+        original, reused = await upload_file(data, "example.txt", "text/plain")
+        assert original.storage == member.id and not reused
+        duplicate, reused = await upload_file(data, "example.txt", "text/plain")
+        assert duplicate.id == original.id and reused and len(drive.files) == 1
+        with pytest.raises(RuntimeError, match="aborted"):
+          async with graph_uow() as graph:
+            files = await store_members(
+              graph, [ZipMember("a", b"first"), ZipMember("b", b"second")]
+            )
+            assert [f.filename for f in files] == ["a", "b"]
+            assert all(f.storage == member.id for f in files)
+            assert len(drive.files) == 3
+            raise RuntimeError("aborted")
+        assert len(drive.files) == 1
+      finally:
+        async with graph_uow() as graph:
+          if original is not None and original.id is not None:
+            await graph.blocks.delete(original.id)
+          record = await graph.configuration.get(FILE_CONFIG_KEY)
+          assert record
+          await graph.configuration.delete(record)
+        with TestSession() as db:
+          db.delete(pool)
+          db.delete(member)
+          db.commit()
+
+  async_runner.run(run())

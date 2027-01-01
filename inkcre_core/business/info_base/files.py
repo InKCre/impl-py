@@ -1,5 +1,6 @@
 """Transactional Core file storage and bounded ZIP reading."""
 
+import asyncio
 import json
 import ntpath
 import stat
@@ -8,11 +9,17 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from struct import unpack_from
-from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
+from inkcre_core.business.deployment_config import DeploymentConfigManager
+from inkcre_core.business.info_base.storage import (
+  StorageManager,
+  WritableStorage,
+  PostgreSQLBinaryStorage,
+)
+from inkcre_core.business.info_base.storage.external import ExternalWritableStorage
 from inkcre_core.business.info_base.storage.postgresql import PostgreSQLBlobPointer
 from inkcre_core.business.source.config import POSTGRESQL_BINARY_STORAGE_ID
 from inkcre_core.persistence.info_base.uow import GraphUnitOfWork, graph_uow
@@ -31,11 +38,56 @@ class FileError(ValueError):
     self.reason = reason
 
 
+class FileStorageConfig(BaseModel):
+  model_config = ConfigDict(extra="forbid", strict=True)
+  default_storage: int = POSTGRESQL_BINARY_STORAGE_ID
+
+
+FILE_CONFIG_KEY = "core.files"
+DeploymentConfigManager.register_schema(
+  "core.files.config.v1", FileStorageConfig, keys=(FILE_CONFIG_KEY,)
+)
+
+
+async def _destination(graph: GraphUnitOfWork) -> int:
+  config = await graph.configuration.get(FILE_CONFIG_KEY)
+  if config is None:
+    return POSTGRESQL_BINARY_STORAGE_ID
+  value = DeploymentConfigManager.restore_record(config)
+  if not isinstance(value, FileStorageConfig):
+    raise ValueError("Unexpected core.files configuration schema")
+  return value.default_storage
+
+
+async def _write(graph: GraphUnitOfWork, storage: WritableStorage, data: bytes) -> str:
+  pointer = await storage.create_content(data, graph.storage)
+  if isinstance(storage, ExternalWritableStorage):
+
+    async def discard() -> None:
+      await storage.discard_unused(pointer)
+
+    graph.storage.cleanup_on_abort(discard)
+  return pointer
+
+
 async def store_file(
-  graph: GraphUnitOfWork, data: bytes, filename: str, media_type: str | None = None
+  graph: GraphUnitOfWork,
+  data: bytes,
+  filename: str,
+  media_type: str | None = None,
+  *,
+  origin: str | None = None,
 ) -> BlockModel:
+  target = await StorageManager.resolve_write_target(
+    await _destination(graph), graph.storage
+  )
+  pointer = await _write(graph, target, data)
   return await graph.blocks.create(
-    _file_form(await graph.storage.create_blob(data), len(data), filename, media_type)
+    _file_form(
+      target.storage_id,
+      pointer,
+      FileMetadata(filename=filename, size=len(data), media_type=media_type, origin=origin),
+    )
   )
 
 
@@ -47,25 +99,29 @@ async def upload_file(
   async with graph_uow() as graph:
     await graph.blocks.acquire_transaction_lock(origin)
     for block in await graph.blocks.get_by_file_origin(origin, lock=True):
-      if block.resolver != FILE_RESOLVER or block.storage != POSTGRESQL_BINARY_STORAGE_ID:
+      if block.resolver != FILE_RESOLVER or block.storage is None:
         continue
       current = block.file_metadata
       if (
         current is None or current.filename != filename or current.media_type != media_type
       ):
         continue
+      storage = StorageManager.from_record(await graph.storage.get(block.storage))
       try:
-        pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
-      except ValidationError:
+        if isinstance(storage, PostgreSQLBinaryStorage):
+          pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
+          raw = await graph.storage.read_blob(
+            pointer.blob_id, max_bytes=len(data), lock=True
+          )
+        elif isinstance(storage, ExternalWritableStorage):
+          raw = await storage.get_raw_content(block.storage_pointer)
+        else:
+          continue
+      except (ValidationError, LookupError):
         continue
-      raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=len(data), lock=True)
       if raw == data:
         return block, True
-    blob = await graph.storage.create_blob(data)
-    block = await graph.blocks.create(
-      _file_form(blob, len(data), filename, media_type, origin=origin)
-    )
-    return block, False
+    return await store_file(graph, data, filename, media_type, origin=origin), False
 
 
 async def resolve_file(graph: GraphUnitOfWork, block_id: int) -> BlockModel:
@@ -99,22 +155,11 @@ def _is_core_file(block: BlockModel) -> bool:
   return block.storage is not None and block.resolver.startswith("core.")
 
 
-def _file_form(
-  blob: UUID,
-  size: int,
-  filename: str,
-  media_type: str | None = None,
-  *,
-  origin: str | None = None,
-) -> BlockForm:
-  pointer = PostgreSQLBlobPointer(blob_id=blob)
-  metadata = FileMetadata(
-    filename=filename, size=size, media_type=media_type, origin=origin
-  )
+def _file_form(storage: int, pointer: str, metadata: FileMetadata) -> BlockForm:
   return BlockForm(
-    storage=POSTGRESQL_BINARY_STORAGE_ID,
+    storage=storage,
     resolver=FILE_RESOLVER,
-    content=metadata.wrap(pointer.model_dump_json()),
+    content=metadata.wrap(pointer),
   )
 
 
@@ -145,14 +190,48 @@ class ZipMember:
   name: str
   data: bytes
 
+  @property
+  def metadata(self) -> FileMetadata:
+    return FileMetadata(filename=self.name, size=len(self.data))
+
 
 async def store_members(
   graph: GraphUnitOfWork, members: Sequence[ZipMember]
 ) -> tuple[BlockModel, ...]:
-  blobs = await graph.storage.create_blobs([member.data for member in members])
+  if not members:
+    return ()
+  destination = await _destination(graph)
+  if destination == POSTGRESQL_BINARY_STORAGE_ID:
+    blobs = await graph.storage.create_blobs([member.data for member in members])
+    return await graph.blocks.create_many(
+      _file_form(
+        destination,
+        PostgreSQLBlobPointer(blob_id=blob).model_dump_json(),
+        member.metadata,
+      )
+      for blob, member in zip(blobs, members, strict=True)
+    )
+
+  # Resolve the pool serially on the shared SQL session. Only remote I/O
+  # runs concurrently, and the original archive order is retained.
+  limit = asyncio.Semaphore(4)
+
+  async def upload(target: ExternalWritableStorage, member: ZipMember) -> BlockForm:
+    async with limit:
+      pointer = await _write(graph, target, member.data)
+      return _file_form(target.storage_id, pointer, member.metadata)
+
+  forms: list[BlockForm | asyncio.Task[BlockForm]] = []
+  async with asyncio.TaskGroup() as tasks:
+    for member in members:
+      target = await StorageManager.resolve_write_target(destination, graph.storage)
+      if isinstance(target, ExternalWritableStorage):
+        forms.append(tasks.create_task(upload(target, member)))
+      else:
+        pointer = await _write(graph, target, member.data)
+        forms.append(_file_form(target.storage_id, pointer, member.metadata))
   return await graph.blocks.create_many(
-    _file_form(blob, len(member.data), member.name)
-    for blob, member in zip(blobs, members, strict=True)
+    item.result() if isinstance(item, asyncio.Task) else item for item in forms
   )
 
 
