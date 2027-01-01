@@ -73,6 +73,7 @@ from app.business.sink import SinkManager
 # Register the media and organization Job handlers in the serving Peer.
 from inkcre_core.business.organization import jobs as organization_jobs  # noqa: F401
 from app.middleware import LoggingMiddleware, require_peer_jwt
+from app.request_validation import validation_failure
 from app.observability import TelemetryMiddleware, initialize_telemetry
 from inkcre_core.schemas.peer import PEER_EXECUTION_HEADER
 from app.health import ReadinessProbe, check_database_readiness
@@ -368,7 +369,11 @@ async def lifespan(app: fastapi.FastAPI):
         await CORE.aclose()
 
 
-api_app = fastapi.FastAPI(title="InKCre", lifespan=lifespan)
+api_app = fastapi.FastAPI(
+  title="InKCre",
+  lifespan=lifespan,
+  exception_handlers={fastapi.exceptions.RequestValidationError: validation_failure},
+)
 
 
 @api_app.middleware("http")
