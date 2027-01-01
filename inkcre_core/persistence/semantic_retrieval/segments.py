@@ -38,21 +38,33 @@ class Segment:
   vector: Vector | None
 
 
+# Both discovery and claiming must exclude paused targets *before* LIMIT.
+# Text segments consume persisted projections and do not fetch originals.
+_STORAGE_ALLOWED = """NOT EXISTS (
+  SELECT FROM inkcre.blocks b WHERE b.id = t.block
+  AND b.storage = ANY(CAST(:paused AS bigint[]))
+)"""
+
+
 class SegmentRepository(Repository):
-  async def pending(self) -> list[int]:
+  async def pending(
+    self, *, paused_media_storages: frozenset[int] = frozenset()
+  ) -> list[int]:
     rows = await self._session.execute(
-      text("""
+      text(f"""
       SELECT p.id FROM inkcre.embedding_profiles p
       JOIN inkcre.ai_models m ON m.id = p.ai_model AND m.enabled
       JOIN inkcre.ai_providers a ON a.id = m.provider AND a.enabled
       WHERE (p.segmented OR p.media) AND EXISTS (
         SELECT FROM inkcre_internal.semantic_index_targets t
         WHERE t.profile = p.id AND t.due_at <= statement_timestamp()
+        AND (NOT p.media OR {_STORAGE_ALLOWED})
       ) AND NOT EXISTS (
         SELECT FROM inkcre_internal.semantic_index_targets t WHERE t.profile = p.id
         AND t.reason IN ('budget', 'rate_limited') AND t.due_at > statement_timestamp()
       ) ORDER BY p.id
-    """)
+    """),
+      {"paused": list(paused_media_storages)},
     )
     return list(rows.scalars())
 
@@ -73,17 +85,21 @@ class SegmentRepository(Repository):
       {"profile": profile},
     )
 
-  async def claim(self, profile: int, limit: int) -> list[Target]:
+  async def claim(
+    self, profile: int, limit: int, *, paused_storages: frozenset[int] = frozenset()
+  ) -> list[Target]:
     # Reserve some slots for the initial import even during continuous writes.
     rows = await self._session.execute(
-      text("""
+      text(f"""
       WITH fresh AS (
-        SELECT id FROM inkcre_internal.semantic_index_targets
+        SELECT id FROM inkcre_internal.semantic_index_targets t
         WHERE profile = :profile AND incremental AND due_at <= statement_timestamp()
+          AND {_STORAGE_ALLOWED}
         ORDER BY due_at, id LIMIT :fresh FOR UPDATE SKIP LOCKED
       ), backlog AS (
-        SELECT id FROM inkcre_internal.semantic_index_targets
+        SELECT id FROM inkcre_internal.semantic_index_targets t
         WHERE profile = :profile AND NOT incremental AND due_at <= statement_timestamp()
+          AND {_STORAGE_ALLOWED}
         ORDER BY due_at, id LIMIT (:n - (SELECT count(*) FROM fresh)) FOR UPDATE SKIP LOCKED
       ), claimed AS (
         UPDATE inkcre_internal.semantic_index_targets t SET
@@ -107,7 +123,12 @@ class SegmentRepository(Repository):
         AND e.projected_block_updated_at = d.updated_at
       ORDER BY c.incremental DESC, c.changed_at, c.id
     """),
-      {"profile": profile, "n": limit, "fresh": max(1, limit - limit // 4)},
+      {
+        "profile": profile,
+        "n": limit,
+        "fresh": max(1, limit - limit // 4),
+        "paused": list(paused_storages),
+      },
     )
     return [Target(*row) for row in rows]
 

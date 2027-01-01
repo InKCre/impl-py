@@ -92,6 +92,10 @@ class Settings(BaseSettings):
   )
   peer_http_timeout_seconds: float = Field(default=30, gt=0)
 
+  paused_index_storage_ids: frozenset[int] = Field(
+    default_factory=frozenset,
+    description="Storage IDs to skip for automatic text and incremental media indexing",
+  )
   automatic_index_database_limit_bytes: int | None = Field(
     default=None,
     gt=0,

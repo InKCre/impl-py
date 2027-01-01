@@ -48,6 +48,9 @@ from inkcre_core.schemas.pagination import (
 
 
 _EXCERPT_LIMIT = 280
+# Leave time for the final storage read and page commit before the 900s job limit.
+_AUTOMATIC_BATCH_SECONDS = 600
+_AUTOMATIC_PROJECTION_SECONDS = 30
 
 
 class LexicalRetrievalError(RuntimeError):
@@ -279,6 +282,8 @@ class LexicalRetrievalManager:
     report = _ReportBuilder(options.diagnostic_limit)
     cursor = options.after_block
     processed = 0
+    loop = asyncio.get_running_loop()
+    deadline = None if materialize_missing else loop.time() + _AUTOMATIC_BATCH_SECONDS
     # Hold only identities across pages, never media bytes or database transactions.
     pending: list[tuple[int, datetime.datetime]] = []
     while processed < options.max_records:
@@ -287,20 +292,25 @@ class LexicalRetrievalManager:
           cursor,
           min(options.scan_page_size, options.max_records - processed),
           rebuild_cutoff,
-          include_shallow=materialize_missing,
+          automatic=not materialize_missing,
         )
-      cursor = next_cursor
       projections: list[LexicalProjection] = []
       filenames: list[LexicalProjection] = []
       for block, shallow in blocks:
+        if deadline is not None and processed and loop.time() >= deadline:
+          # Commit this partial page before continuing at the last attempted ID.
+          break
         block_id = typing.cast(int, block.id)
+        cursor = block_id
         processed += 1
         try:
           if shallow:
             await cls._require_extraction_source(block)
             pending.append((block_id, block.updated_at))
             continue
-          async with asyncio.timeout(None if materialize_missing else 5):
+          async with asyncio.timeout(
+            None if materialize_missing else _AUTOMATIC_PROJECTION_SECONDS
+          ):
             projections.append(
               await cls._project(block, materialize_missing=materialize_missing)
             )
@@ -354,6 +364,8 @@ class LexicalRetrievalManager:
           report.deferred += len(projections) - indexed
           if materialize_missing:
             pending.extend((p.block, p.block_updated_at) for p in projections if p.shallow)
+      if cursor != next_cursor:
+        return report.build(cursor, rebuild_cutoff)
       if pending and (exhausted or processed == options.max_records):
         await cls._materialize(pending, report)
         pending.clear()

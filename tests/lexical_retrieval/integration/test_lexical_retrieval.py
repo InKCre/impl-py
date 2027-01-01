@@ -750,16 +750,38 @@ def test_filename_survives_a_failed_read_and_content_recovers_automatically(
   assert not ids("private")
   assert not ids("星间链路")
   assert "观测报表.csv" in async_runner.run(RelationService.get_text(edge))
+
+  def expire():
+    with TestSession() as db, db.begin():
+      db.connection().execute(
+        sqlalchemy.text("""
+        UPDATE inkcre.block_lexical_records
+        SET updated_at=now()-interval '7 hours',content_pending_at=now()-interval '7 hours'
+        WHERE block=:id
+      """),
+        {"id": file.id},
+      )
+
+  # An unrelated write must not force a second read. Each failed retry
+  # starts a new cooldown, even after the prior diagnostics have gone away.
+  _text("新笔记")
+  assert automatic().indexed == 1
+  assert automatic().failed == 0
   content.assert_awaited_once()
+  expire()
+  assert automatic().failed == 1
+  assert automatic().failed == 0
+  assert content.await_count == 2
+  expire()
   content.side_effect = None
   content.return_value = "主题,描述\n星间链路,中文正文".encode()
   assert automatic().indexed == 1
-  assert content.await_count == 2
+  assert content.await_count == 3
   assert coverage().content_pending_count == 0
   assert ids("报表 中文") == [file.id]
   assert ids("星间链路") == [file.id]
   assert automatic().indexed == 0
-  assert content.await_count == 2
+  assert content.await_count == 3
   content.side_effect = TimeoutError
   assert async_runner.run(LexicalRetrievalManager.rebuild()).failed == 1
   assert ids("星间链路") == [file.id]
@@ -788,3 +810,132 @@ def test_large_vocabulary_keeps_tail_and_adjacent_records_searchable(async_runne
       assert [hit.block.id for hit in result.matches] == [expected]
 
   async_runner.run(scenario())
+
+
+def test_automatic_storage_pause_and_retry_are_per_version(
+  async_runner, monkeypatch, request
+):
+  from dataclasses import replace
+  from unittest.mock import AsyncMock
+  from types import SimpleNamespace
+  from inkcre_core.context import current_core
+  from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow
+
+  _reset()
+  request.addfinalizer(_reset)
+  register_core_resolvers()
+  run = async_runner.run
+  run(StorageManager.setup_builtin_storages_async())
+  metadata = FileMetadata(filename="version.csv")
+  file = seed_block(
+    BlockForm(storage=-4, resolver="core.file.v1", content=metadata.wrap("v1"))
+  )
+  assert file.id is not None
+  _text("still indexed")
+  content = AsyncMock(side_effect=TimeoutError)
+  monkeypatch.setattr(
+    StorageManager,
+    "get_storage_async",
+    AsyncMock(return_value=SimpleNamespace(get_raw_content=content)),
+  )
+  core = current_core()
+  original = core.options
+  monkeypatch.setattr(
+    core, "options", replace(original, paused_index_storage_ids=frozenset({-4}))
+  )
+
+  async def pending():
+    async with lexical_read_uow() as repo:
+      return await repo.pending_versions(1)
+
+  def automatic():
+    return run(LexicalRetrievalManager.maintain(materialize_missing=False))
+
+  assert automatic().indexed == 1
+  assert not run(pending())
+  content.assert_not_awaited()
+  monkeypatch.setattr(core, "options", original)
+  assert file.id in run(pending())
+  assert automatic().failed == 1
+  assert not run(pending())
+  run(BlockService.edit_block(file.id, content=metadata.wrap("v2")))
+  assert file.id in run(pending())
+  assert automatic().failed == 1
+  assert not run(pending())
+  content.side_effect = None
+  content.return_value = b"data,value"
+  assert run(LexicalRetrievalManager.maintain()).indexed == 1
+  assert content.await_count == 3
+
+
+def test_slow_automatic_batch_commits_partial_page_and_resumes(async_runner, monkeypatch):
+  from inkcre_core.business.lexical_retrieval import main
+
+  _reset()
+  register_core_resolvers()
+  first = _text("slow original")
+  second = _text("next original")
+  monkeypatch.setattr(main, "_AUTOMATIC_BATCH_SECONDS", 0)
+  run = async_runner.run
+  report = run(LexicalRetrievalManager.maintain(materialize_missing=False))
+  assert report.indexed == 1
+  assert report.next_after_block == first
+  assert run(LexicalRetrievalManager.projection_coverage()).missing_count == 1
+  resumed = run(
+    LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(after_block=first), materialize_missing=False
+    )
+  )
+  assert resumed.indexed == 1
+  assert resumed.next_after_block is None
+  assert run(LexicalRetrievalManager.retrieve_local("next")).matches[0].block.id == second
+
+
+def test_failed_files_across_pages_do_not_restart_the_download_sweep(
+  async_runner, monkeypatch, request
+):
+  from inkcre_core.persistence.lexical_retrieval.uow import lexical_read_uow
+
+  _reset()
+  request.addfinalizer(_reset)
+  register_core_resolvers()
+  run = async_runner.run
+  run(StorageManager.setup_builtin_storages_async())
+  with TestSession() as db, db.begin():
+    seed_blocks(
+      [
+        BlockForm(
+          storage=-4,
+          resolver="core.file.v1",
+          content=FileMetadata(filename=f"remote-{i}.csv").wrap(str(i)),
+        )
+        for i in range(128)
+      ],
+      db,
+    )
+  attempts = []
+
+  async def timeout(block, *, materialize_missing):
+    attempts.append(block.id)
+    raise TimeoutError
+
+  monkeypatch.setattr(LexicalRetrievalManager, "_project", staticmethod(timeout))
+
+  async def batch(cursor=0):
+    return await LexicalRetrievalManager.maintain(
+      LexicalMaintenanceOptions(after_block=cursor), materialize_missing=False
+    )
+
+  async def pending():
+    async with lexical_read_uow() as repo:
+      return await repo.pending_versions(21)
+
+  first = run(batch())
+  assert first.failed == 100 and first.diagnostics_omitted == 80
+  assert first.next_after_block is not None
+  assert len(run(pending())) == 21
+  assert run(batch(first.next_after_block)).failed == 28
+  assert not run(pending())
+  assert run(batch()).failed == 0
+  assert len(attempts) == len(set(attempts)) == 128
+  assert run(LexicalRetrievalManager.projection_coverage()).content_pending_count == 128
