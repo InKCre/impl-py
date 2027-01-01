@@ -98,3 +98,68 @@ def test_webdav_update_requires_a_single_strong_etag(async_runner, etag):
         )
 
   async_runner.run(run())
+
+
+def test_index_reads_reuse_connections_without_sharing_session_state(async_runner):
+  from inkcre_core.business.info_base.storage.remote import reuse_storage_reads
+
+  async def run():
+    connections = []
+    authorizations = []
+
+    async def serve(request):
+      connections.append(request.transport)
+      authorizations.append(request.headers["Authorization"])
+      assert "Cookie" not in request.headers
+      if len(connections) == 2:
+        request.transport.close()
+        return web.Response()
+      result = web.Response(body=b"original")
+      result.set_cookie("private", "do-not-forward")
+      return result
+
+    app = web.Application()
+    app.router.add_get("/dav/{name}", serve)
+    async with TestServer(app, host="127.0.0.1") as server:
+      one = _storage_for(server)
+      two = WebDAVStorage(
+        StorageModel(
+          id=2,
+          type="webdav",
+          config={
+            "endpoint": str(server.make_url("/dav/")),
+            "username": "other",
+            "password": "other-password",
+          },
+        )
+      )
+      async with reuse_storage_reads():
+        for storage in (one, two, one):
+          assert await storage.get_raw_content(str(uuid4())) == b"original"
+      assert await two.get_raw_content(str(uuid4())) == b"original"
+    a, b, c, d, e = connections
+    assert a is b and c is d and a is not c and e is not d
+    assert authorizations[0] == authorizations[3] != authorizations[1]
+    assert authorizations[1] == authorizations[2] == authorizations[4]
+
+  async_runner.run(run())
+
+
+def test_large_reference_is_rejected_before_the_network(async_runner):
+  from inkcre_core.business.info_base.storage.dav import WebDAVPointer
+  from inkcre_core.business.info_base.storage.http import StorageContentTooLargeError
+
+  storage = WebDAVStorage(
+    StorageModel(
+      id=1,
+      type="webdav",
+      config={
+        "endpoint": "https://example.invalid/dav/",
+        "connection_id": "TEST",
+        "max_bytes": 10,
+      },
+    )
+  )
+  pointer = WebDAVPointer(path="large", expected_size=11)
+  with pytest.raises(StorageContentTooLargeError):
+    async_runner.run(storage.get_raw_content(pointer.model_dump_json()))

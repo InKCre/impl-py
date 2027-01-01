@@ -19,7 +19,7 @@ from .dav import (
   strong_etag,
   resource_url,
 )
-from .http import read_response_bytes
+from .http import StorageContentTooLargeError, read_response_bytes
 
 
 class WebDAVStorageConfig(RemoteStorageConfig):
@@ -59,6 +59,11 @@ class WebDAVStorage(
     pointer = WebDAVPointer.model_validate_json(block_content)
     root = canonical_url(self._config.endpoint + "/", collection=True)
     url = resource_url(root, pointer.path)
+    if pointer.expected_size is not None and pointer.expected_size > self._config.max_bytes:
+      raise StorageContentTooLargeError(
+        f"WebDAV reference declares {pointer.expected_size} bytes"
+        f", limit is {self._config.max_bytes}"
+      )
     headers = {"If-Match": pointer.etag} if pointer.etag else {}
     if not headers and pointer.modified_at is not None:
       headers["If-Unmodified-Since"] = format_datetime(pointer.modified_at, usegmt=True)

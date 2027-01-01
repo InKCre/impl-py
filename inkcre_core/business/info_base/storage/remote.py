@@ -1,6 +1,7 @@
 from abc import abstractmethod
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from typing import ClassVar
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -19,6 +20,22 @@ from .http import (
   StorageContentTooLargeError,
   read_response_bytes,
 )
+
+
+_reads: ContextVar[aiohttp.ClientSession | None] = ContextVar("storage_reads", default=None)
+
+
+@asynccontextmanager
+async def reuse_storage_reads() -> AsyncGenerator[None, None]:
+  """Pool read connections for one indexing pass, never credentials or cookies."""
+  async with aiohttp.ClientSession(
+    connector=AIOHTTP_CONNECTOR_GETTER(), cookie_jar=aiohttp.DummyCookieJar()
+  ) as session:
+    token = _reads.set(session)
+    try:
+      yield
+    finally:
+      _reads.reset(token)
 
 
 class RemoteStorageConfig(sqlmodel.SQLModel):
@@ -140,12 +157,20 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
       headers["Content-Type"] = "application/octet-stream"
     self._authorize(method, url, headers, content)
 
-    async with aiohttp.ClientSession(
-      connector=AIOHTTP_CONNECTOR_GETTER(),
-      timeout=aiohttp.ClientTimeout(total=self._config.timeout),
-    ) as session:
+    shared = _reads.get() if method == "GET" else None
+    client = (
+      nullcontext(shared)
+      if shared is not None
+      else aiohttp.ClientSession(connector=AIOHTTP_CONNECTOR_GETTER())
+    )
+    async with client as session:
       async with session.request(
-        method, url, data=content, headers=headers, allow_redirects=False
+        method,
+        url,
+        data=content,
+        headers=headers,
+        allow_redirects=False,
+        timeout=aiohttp.ClientTimeout(total=self._config.timeout),
       ) as response:
         yield response
 

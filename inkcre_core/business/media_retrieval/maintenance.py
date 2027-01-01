@@ -18,6 +18,7 @@ from inkcre_core.persistence.semantic_retrieval.media import media_uow
 from inkcre_core.persistence.semantic_retrieval.segments import Target
 from inkcre_core.schemas.ai import EmbeddingProfileModel
 from inkcre_core.business.info_base.read_failure import report_read_failure
+from inkcre_core.business.info_base.storage.remote import reuse_storage_reads
 from inkcre_core.schemas.info_base.read_failure import (
   DEFERRED_HTTP_REASONS,
   ReadFailure,
@@ -132,6 +133,7 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
   return output, reason, retry, calls
 
 
+@reuse_storage_reads()
 async def maintain_media(
   profile: EmbeddingProfileModel,
   options: EmbeddingMaintenanceOptions,
