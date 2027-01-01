@@ -448,6 +448,13 @@ def test_aes_zip_and_limits():
   assert unzip(gb18030_name, None)[0].name == "虚构文件.txt"
 
 
+def test_date_only_export_period_is_not_the_transaction_range():
+  statement = parse_statement(_fixture(MEITUAN))
+  assert (statement.start, statement.end) == ("2031-06-01", "2031-07-01")
+  assert statement.exported_at == "2031-07-01T10:00:00+08:00"
+  assert max(row.day for row in statement.rows) < statement.end
+
+
 def _meituan_overlap() -> bytes:
   text = _fixture(MEITUAN).decode("utf-8-sig")
   preface, header_and_rows = text.split("交易创建时间,", 1)

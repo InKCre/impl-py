@@ -405,17 +405,20 @@ def _platform(source: str, preface: str, rows: list[tuple[int, list[str]]]) -> S
       optional=source == "meituan" and key == neutral,
     )
 
-  def timestamp(label: str) -> str:
-    match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
-    return _time(match[1]) if match else ""
+  exported = re.search(r"导出时间[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
+
+  def period_date(label: str, fallback: str) -> str:
+    # 部分平台的导出区间只有日期，交易首末日不能替代声明的区间。
+    match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2})(?!\d)", preface)
+    return datetime.strptime(match[1], "%Y-%m-%d").date().isoformat() if match else fallback
 
   days = [row.day for row in parsed]
   return Statement(
     source,
     parsed,
-    start=timestamp("起始时间")[:10] or min(days, default=""),
-    end=timestamp("终止时间")[:10] or max(days, default=""),
-    exported_at=timestamp("导出时间"),
+    start=period_date("起始时间", min(days, default="")),
+    end=period_date("终止时间", max(days, default="")),
+    exported_at=_time(exported[1]) if exported else "",
     format={"wechat": "wechat_xlsx", "alipay": "alipay_csv", "meituan": "meituan_csv"}[
       source
     ],
