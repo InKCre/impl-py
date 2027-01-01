@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.42.2 - 2027-01-01
+
+### Fixed
+
+- 修复维护任务的早期跳过样本遮蔽后续失败、MCP 遗漏语义与媒体任务报告，以及关闭 OTLP 时操作丢失错误信息的问题。按阶段和原因汇总全部诊断，按任务关联上游调用，区分任务完成与部分失败。运维可查受限格式的上游请求号，MCP 仅返回脱敏摘要。 (#diagnostics)
+
+
 ## 0.42.1 - 2027-01-01
 
 ### Changed
