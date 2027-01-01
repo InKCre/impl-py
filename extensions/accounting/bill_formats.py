@@ -70,7 +70,7 @@ ALIPAY_TYPES = frozenset(
 )
 ALIPAY_DISCOUNTS = frozenset(
   "碰一下立减 碰友日立减 闪购支付红包 优惠 现金抵价券 支付立减优惠 建设银行立减金 "
-  "品牌商家立减优惠 国家补贴 红包 农业银行立减金 账户余额".split()
+  "品牌商家立减优惠 国家补贴 红包 农业银行立减金".split()
 )
 WX_TYPES = frozenset(
   "商户消费 转账 群收款 零钱充值 扫二维码付款 微信红包（单发） 微信红包 "
@@ -307,7 +307,11 @@ def _alipay(row: list[str]) -> BillRow:
   _known("收支方向", direction, {"不计收支", "收入", "支出"})
   main, *components = method.split("&")
   for component in components:
-    _known("支付宝附加支付方式", component, ALIPAY_DISCOUNTS)
+    _known("支付宝附加支付方式", component, ALIPAY_DISCOUNTS | {"账户余额"})
+  value = _money(amount)
+  # 全额抵扣时首项也是优惠。保留原行，不将优惠当成资金账户。
+  if value == ZERO and main in ALIPAY_DISCOUNTS:
+    main = ""
   method = _method(main, {"", "账户余额", "账户余额(个人余额)"})
   if method.startswith("账户余额"):
     method = "支付宝余额"
@@ -322,7 +326,7 @@ def _alipay(row: list[str]) -> BillRow:
     number,
     _time(at),
     kind,
-    str(_money(amount)),
+    str(value),
     method,
     direction,
     name or party or kind,

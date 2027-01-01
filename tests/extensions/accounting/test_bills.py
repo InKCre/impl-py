@@ -23,6 +23,7 @@ from extensions.accounting.bill_matching import (
   Item,
   bank_accounts,
   flow,
+  ignored,
   manual_groups,
   reconcile,
 )
@@ -333,6 +334,25 @@ def test_manual_group_can_be_reconciled_twice_with_merchant_details():
   assert not explicit[0].details
   reviewed = next(group for group in first if matched.primary[0] in group.primary)
   assert reviewed.details == matched.details
+
+
+@pytest.mark.parametrize("discount", ["碰一下立减", "现金抵价券", "红包&优惠"])
+def test_alipay_fully_discounted_purchase(discount):
+  source = _fixture(ALIPAY).decode("gb18030")
+  payment = "建设银行储蓄卡(1111)&碰一下立减"
+  amended = source.replace(payment, discount)
+  with pytest.raises(BillError, match="未知支付方式"):
+    parse_statement(amended.encode("gb18030"))
+
+  free = amended.replace("支出：7笔 77.64元", "支出：7笔 58.84元").replace(
+    "支出,18.80,", "支出,0.00,"
+  )
+  statement = parse_statement(free.encode("gb18030"))
+  assert len(statement.rows) == 10
+  (row,) = [row for row in statement.rows if not row.value]
+  assert not row.method and ignored(row)
+  with pytest.raises(BillError, match="未知支付方式"):
+    parse_statement(free.replace(discount, "未知渠道").encode("gb18030"))
 
 
 def test_bank_balance_chain_and_alipay_partial_refund():
