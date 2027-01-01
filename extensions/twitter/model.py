@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 import pydantic
 
@@ -55,10 +55,12 @@ Rect = Annotated[tuple[Count, Count, Count, Count], pydantic.Field(strict=False)
 class TwitterFieldsV1(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
+  nullable_observations: ClassVar[frozenset[str]] = frozenset()
+
   @pydantic.field_validator("*")
   @classmethod
-  def reject_explicit_null(cls, value: object) -> object:
-    if value is None:
+  def reject_explicit_null(cls, value: object, info: pydantic.ValidationInfo) -> object:
+    if value is None and info.field_name not in cls.nullable_observations:
       raise ValueError("omit unknown fields instead of sending null")
     return value
 
@@ -135,16 +137,35 @@ class Affiliation(TwitterFieldsV1):
 
 
 class Verification(TwitterFieldsV1):
+  nullable_observations = frozenset({"type"})
   blue: bool | None = None
   type: str | None = None
 
 
 class Professional(TwitterFieldsV1):
+  nullable_observations = frozenset({"type", "categories"})
   type: str | None = None
-  categories: list[str] | None = pydantic.Field(default=None, min_length=1)
+  categories: list[str] | None = None
 
 
 class UserFieldsV1(TwitterFieldsV1):
+  nullable_observations = frozenset(
+    {
+      "avatarShape",
+      "bannerUrl",
+      "bio",
+      "location",
+      "website",
+      "pinnedPostIds",
+      "sensitive",
+      "interstitial",
+      "withheldIn",
+      "verified",
+      "affiliation",
+      "parody",
+      "professional",
+    }
+  )
   id: TwitterID
   handle: str
   name: str
@@ -155,11 +176,11 @@ class UserFieldsV1(TwitterFieldsV1):
   bio: RichText | None = None
   location: str | None = None
   website: str | None = None
-  pinnedPostIds: list[TwitterID] | None = pydantic.Field(default=None, min_length=1)
+  pinnedPostIds: list[TwitterID] | None = None
   protected: bool | None = None
   sensitive: bool | None = None
   interstitial: str | None = None
-  withheldIn: list[str] | None = pydantic.Field(default=None, min_length=1)
+  withheldIn: list[str] | None = None
   verified: Verification | None = None
   affiliation: Affiliation | None = None
   parody: str | None = None

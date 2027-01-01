@@ -315,3 +315,33 @@ def test_capture_time_comparison_matches_javascript_millisecond_precision():
     "countsObservedAt": {"likes": "2026-10-19T01:00:00.1001Z"},
   }
   assert merge_archive_record(existing, incoming) == incoming
+
+
+def test_explicit_merge_preserves_unknown_clear_and_empty_profiles(full_archive):
+  profile = {
+    "id": "17",
+    "name": "Example",
+    "handle": "test",
+    "location": None,
+    "pinnedPostIds": [],
+    "bio": {"text": ""},
+    "professional": {"categories": []},
+    "verified": {"type": None},
+  }
+  with pytest.raises(pydantic.ValidationError):
+    ArchiveBatch.model_validate({"users": [profile]})
+  with pytest.raises(pydantic.ValidationError):
+    ArchiveBatch.model_validate({"merge": "replace"})
+  wire = ArchiveBatch.model_validate(
+    {**full_archive, "merge": "explicit", "users": [profile]}
+  )
+  native = decode_submission(wire)
+  changes = export_record("users", native.users[0])
+  assert changes == profile
+  assert isinstance(changes, dict)
+  result = merge_archive_record(
+    {"location": "old", "website": "keep", "verified": {"blue": True}}, changes
+  )
+  assert result["website"] == "keep" and result["location"] is None
+  assert result["verified"] == {"blue": True, "type": None}
+  assert result["pinnedPostIds"] == []

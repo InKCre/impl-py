@@ -61,6 +61,7 @@ _METADATA = frozenset(
     "inkcre.tool.id",
     "inkcre.sink.id",
     "inkcre.request.id",
+    "inkcre.validation.count",
     "inkcre.database.received_bytes",
     "inkcre.database.functions",
     "inkcre.database.omitted_functions",

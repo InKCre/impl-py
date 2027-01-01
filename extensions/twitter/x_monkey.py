@@ -29,14 +29,17 @@ WIRE_MODELS = {"users": ArchiveUser, "posts": ArchivePost, "media": ArchiveMedia
 
 def decode_submission(batch: ArchiveBatch) -> TwitterBatch:
   """Map accepted provider facts without manufacturing absent values."""
-  return TwitterBatch.model_validate(batch.model_dump(mode="json", exclude_unset=True))
+  return TwitterBatch.model_validate(
+    batch.model_dump(mode="json", exclude_unset=True, exclude={"merge"})
+  )
 
 
 def export_record(kind: str, record: TwitterRecord) -> JsonValue:
   """Project native facts into the supported wire version, then validate that DTO."""
   model = WIRE_MODELS[kind]
   projected = model.model_validate(
-    record.model_dump(mode="json", exclude_unset=True, exclude_none=True), extra="ignore"
+    record.model_dump(mode="json", exclude_unset=True, exclude_none=kind != "users"),
+    extra="ignore",
   )
   return projected.model_dump(mode="json", exclude_unset=True)
 

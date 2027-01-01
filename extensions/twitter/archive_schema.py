@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Generic, Literal, TypeVar
+from typing import Generic, Literal, Self, TypeVar
 
 import pydantic
 
@@ -27,9 +27,21 @@ class ArchiveMedia(MediaFieldsV1):
 
 
 class ArchiveBatch(TwitterFieldsV1):
+  merge: Literal["explicit"] | None = None
   users: list[ArchiveUser] = pydantic.Field(default_factory=list, max_length=1000)
   posts: list[ArchivePost] = pydantic.Field(default_factory=list, max_length=1000)
   media: list[ArchiveMedia] = pydantic.Field(default_factory=list, max_length=1000)
+
+  @pydantic.model_validator(mode="after")
+  def require_explicit_clears(self) -> Self:
+    if self.merge is None:
+      for user in self.users:
+        for profile in (user, user.verified, user.professional):
+          if profile is not None and any(
+            getattr(profile, field) in (None, []) for field in profile.model_fields_set
+          ):
+            raise ValueError("Clearing profile fields requires explicit merge")
+    return self
 
 
 class ArchiveQuery(TwitterFieldsV1):
