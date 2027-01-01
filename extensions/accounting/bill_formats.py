@@ -58,19 +58,13 @@ CCB_CORPORATE = [
   *(f"个性化信息{n}" for n in range(1, 11)),
   "交易介质编号",
 ]
-CCB_TYPES = frozenset(
-  "消费 充值 转账支取 消费退货 网银支付 缴费 还款 利息存入 转账存入 "
-  "跨行转出 "
-  "汇兑 小额账户管理费 基金赎回 普通汇兑 支付机构提现 银联无卡支付 "
-  "无卡自助交易 银联入账".split()
-)
 ALIPAY_TYPES = frozenset(
   "餐饮美食 其他 交通出行 日用百货 商业服务 家居家装 数码电器 服饰装扮 转账红包 "
   "账户存取 退款 文化休闲 生活服务 收入 教育培训 美容美发 保险 酒店旅游 信用借还".split()
 )
 ALIPAY_DISCOUNTS = frozenset(
   "碰一下立减 碰友日立减 闪购支付红包 优惠 现金抵价券 支付立减优惠 建设银行立减金 "
-  "品牌商家立减优惠 国家补贴 红包 农业银行立减金 账户余额".split()
+  "品牌商家立减优惠 国家补贴 红包 农业银行立减金".split()
 )
 WX_TYPES = frozenset(
   "商户消费 转账 群收款 零钱充值 扫二维码付款 微信红包（单发） 微信红包 "
@@ -307,7 +301,11 @@ def _alipay(row: list[str]) -> BillRow:
   _known("收支方向", direction, {"不计收支", "收入", "支出"})
   main, *components = method.split("&")
   for component in components:
-    _known("支付宝附加支付方式", component, ALIPAY_DISCOUNTS)
+    _known("支付宝附加支付方式", component, ALIPAY_DISCOUNTS | {"账户余额"})
+  value = _money(amount)
+  # 全额抵扣时首项也是优惠。保留原行，不将优惠当成资金账户。
+  if value == ZERO and main in ALIPAY_DISCOUNTS:
+    main = ""
   method = _method(main, {"", "账户余额", "账户余额(个人余额)"})
   if method.startswith("账户余额"):
     method = "支付宝余额"
@@ -322,7 +320,7 @@ def _alipay(row: list[str]) -> BillRow:
     number,
     _time(at),
     kind,
-    str(_money(amount)),
+    str(value),
     method,
     direction,
     name or party or kind,
@@ -407,17 +405,20 @@ def _platform(source: str, preface: str, rows: list[tuple[int, list[str]]]) -> S
       optional=source == "meituan" and key == neutral,
     )
 
-  def timestamp(label: str) -> str:
-    match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
-    return _time(match[1]) if match else ""
+  exported = re.search(r"导出时间[:：]\s*\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", preface)
+
+  def period_date(label: str, fallback: str) -> str:
+    # 部分平台的导出区间只有日期，交易首末日不能替代声明的区间。
+    match = re.search(label + r"[:：]\s*\[?(\d{4}-\d{2}-\d{2})(?!\d)", preface)
+    return datetime.strptime(match[1], "%Y-%m-%d").date().isoformat() if match else fallback
 
   days = [row.day for row in parsed]
   return Statement(
     source,
     parsed,
-    start=timestamp("起始时间")[:10] or min(days, default=""),
-    end=timestamp("终止时间")[:10] or max(days, default=""),
-    exported_at=timestamp("导出时间"),
+    start=period_date("起始时间", min(days, default="")),
+    end=period_date("终止时间", max(days, default="")),
+    exported_at=_time(exported[1]) if exported else "",
     format={"wechat": "wechat_xlsx", "alipay": "alipay_csv", "meituan": "meituan_csv"}[
       source
     ],
@@ -441,7 +442,8 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
     try:
       sequence, kind, currency, tender, when, amount, balance, note, counterparty = fields
       _expect("流水序号", int(sequence), index)
-      _known("建行摘要", kind, CCB_TYPES)
+      if not kind:
+        raise BillError("建行摘要为空")
       _known("币别", currency, {"人民币元"})
       _known("钞汇", tender, {"钞"})
       at = _time(when, bank=True)

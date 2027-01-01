@@ -23,6 +23,7 @@ from extensions.accounting.bill_matching import (
   Item,
   bank_accounts,
   flow,
+  ignored,
   manual_groups,
   reconcile,
 )
@@ -335,6 +336,42 @@ def test_manual_group_can_be_reconciled_twice_with_merchant_details():
   assert reviewed.details == matched.details
 
 
+@pytest.mark.parametrize("summary", ["其他款项", "薪金报酬", "零钱提现", "新增摘要"])
+def test_ccb_summary_is_descriptive_not_a_closed_enum(summary):
+  raw = _fixture(BANK_A)
+  original = parse_statement(raw)
+  changed = raw.replace("转账支取".encode("utf-16le"), summary.encode("utf-16le"))
+  statement = parse_statement(changed)
+  (before,) = [r for r in original.rows if r.kind == "转账支取"]
+  (after,) = [r for r in statement.rows if r.kind == summary]
+  assert after.number != before.number
+  assert flow(after) == flow(before) < 0
+  assert statement.closing_balance == original.closing_balance
+
+  blank = raw.replace("转账支取".encode("utf-16le"), "    ".encode("utf-16le"))
+  with pytest.raises(BillError, match="建行摘要为空"):
+    parse_statement(blank)
+
+
+@pytest.mark.parametrize("discount", ["碰一下立减", "现金抵价券", "红包&优惠"])
+def test_alipay_fully_discounted_purchase(discount):
+  source = _fixture(ALIPAY).decode("gb18030")
+  payment = "建设银行储蓄卡(1111)&碰一下立减"
+  amended = source.replace(payment, discount)
+  with pytest.raises(BillError, match="未知支付方式"):
+    parse_statement(amended.encode("gb18030"))
+
+  free = amended.replace("支出：7笔 77.64元", "支出：7笔 58.84元").replace(
+    "支出,18.80,", "支出,0.00,"
+  )
+  statement = parse_statement(free.encode("gb18030"))
+  assert len(statement.rows) == 10
+  (row,) = [row for row in statement.rows if not row.value]
+  assert not row.method and ignored(row)
+  with pytest.raises(BillError, match="未知支付方式"):
+    parse_statement(free.replace(discount, "未知渠道").encode("gb18030"))
+
+
 def test_bank_balance_chain_and_alipay_partial_refund():
   bank = _fixture(BANK_A).replace(b"5,987.66", b"5,987.67", 1)
   with pytest.raises(BillError, match="余额链不符"):
@@ -409,6 +446,13 @@ def test_aes_zip_and_limits():
     b"original.txt", "虚构文件.txt".encode("gb18030")
   )
   assert unzip(gb18030_name, None)[0].name == "虚构文件.txt"
+
+
+def test_date_only_export_period_is_not_the_transaction_range():
+  statement = parse_statement(_fixture(MEITUAN))
+  assert (statement.start, statement.end) == ("2031-06-01", "2031-07-01")
+  assert statement.exported_at == "2031-07-01T10:00:00+08:00"
+  assert max(row.day for row in statement.rows) < statement.end
 
 
 def _meituan_overlap() -> bytes:
