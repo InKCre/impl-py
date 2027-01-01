@@ -15,3 +15,9 @@ class Extension(ExtensionBase[WebDAVConfig], ext_id="webdav", config_cls=WebDAVC
   @classmethod
   def _init_resolvers(cls) -> None:
     from . import resolver  # noqa: F401
+
+  @classmethod
+  def _register_apis(cls, router) -> None:
+    from .api import api
+
+    router.include_router(api)

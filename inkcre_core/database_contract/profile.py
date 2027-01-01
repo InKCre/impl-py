@@ -86,9 +86,17 @@ WEB_DAV_STORAGE_SCHEMA = _object_schema(
     **_REMOTE_STORAGE_PROPERTIES,
     "username": {**_NONEMPTY_STRING, "pattern": "^[^:]+$"},
     "password": _SECRET_STRING,
+    "connection_id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$"},
   },
-  required=("endpoint", "username", "password"),
+  required=("endpoint",),
 )
+WEB_DAV_STORAGE_SCHEMA["oneOf"] = [
+  {"required": ["username", "password"], "not": {"required": ["connection_id"]}},
+  {
+    "required": ["connection_id"],
+    "not": {"anyOf": [{"required": ["username"]}, {"required": ["password"]}]},
+  },
+]
 S3_STORAGE_SCHEMA = _object_schema(
   "S3StorageConfig",
   "An S3 bucket or prefix endpoint and SigV4 signing credentials.",
@@ -225,7 +233,7 @@ BUILTIN_STORAGE_TYPES += (
   ),
   StorageTypeProfile(
     "webdav",
-    "WebDAV collection for deployment-owned binary content.",
+    "WebDAV collection for managed UUID objects and external file references.",
     WEB_DAV_STORAGE_SCHEMA,
     True,
   ),

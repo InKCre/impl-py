@@ -5,7 +5,8 @@ from inkcre_core.business.info_base.resolver.label import format_label
 from inkcre_core.business.info_base.files import FILE_RESOLVER
 from inkcre_core.persistence.info_base.uow import graph_uow
 
-from .schema import CONTENT_RELATION, REVISION_RESOLVER, FileRevision, WebDAVError
+from inkcre_core.business.info_base.storage.dav import WebDAVError
+from .schema import CONTENT_RELATION, REVISION_RESOLVER, FileRevision
 
 
 class SolvedRevision(BaseModel):

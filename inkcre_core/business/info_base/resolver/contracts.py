@@ -17,6 +17,7 @@ CoreResolverID: TypeAlias = Literal[
   "core.epub.v1",
   "core.zip.v1",
   "core.file.v1",
+  "core.files.folder.v1",
 ]
 
 CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = (
@@ -30,6 +31,7 @@ CORE_RESOLVER_IDS: tuple[CoreResolverID, ...] = (
   "core.epub.v1",
   "core.zip.v1",
   "core.file.v1",
+  "core.files.folder.v1",
 )
 
 

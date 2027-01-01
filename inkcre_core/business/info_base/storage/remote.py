@@ -122,6 +122,18 @@ class RemoteHTTPStorage[ConfigT: RemoteStorageConfig](ExternalWritableStorage[Co
     headers: dict[str, str] | None = None,
   ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
     url = URL(f"{self._config.endpoint}/{self.serialize_pointer(pointer)}", encoded=True)
+    async with self._request_url(method, url, content=content, headers=headers) as response:
+      yield response
+
+  @asynccontextmanager
+  async def _request_url(
+    self,
+    method: str,
+    url: URL,
+    *,
+    content: bytes | None = None,
+    headers: dict[str, str] | None = None,
+  ) -> AsyncGenerator[aiohttp.ClientResponse, None]:
     headers = {} if headers is None else headers
     if content is not None:
       self._check_size(content)

@@ -55,6 +55,15 @@ class StorageRepository(Repository):
   async def sync_builtins(self, values: Sequence[Mapping[str, object]]) -> None:
     await self._sync_catalog(StorageModel, values, "type", "nickname", "config")
 
+  async def find_configured(self, type_id: str, config: dict) -> StorageModel | None:
+    statement = (
+      sqlmodel.select(StorageModel)
+      .where(StorageModel.type == type_id, sqlmodel.col(StorageModel.config) == config)
+      .order_by(sqlmodel.col(StorageModel.id))
+      .limit(1)
+    )
+    return await self._one_or_none(statement, lock=False)
+
   async def create(self, storage: StorageModel) -> StorageModel:
     self._session.add(storage)
     await self._session.flush()
