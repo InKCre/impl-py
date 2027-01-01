@@ -4,9 +4,10 @@ import typing
 from inkcre_core.business.source import SourceBase
 from inkcre_core.persistence.source.uow import source_uow
 from inkcre_core.schemas.job import JobModel
-from .api import TwitterAPI
+from .api import TwitterAPI, _observed_at
 from .model import TwitterBatch
 from .source_writer import persist_bookmarks
+from .bookmark_evidence import BookmarkObservation
 
 
 class SourceConfig(sqlmodel.SQLModel):
@@ -91,6 +92,7 @@ class Source(
 
     api_client = await TwitterAPI.new()
     bookmarks_res = await api_client.get_bookmarks(page=page, max_results=result_limit)
+    observed_at = _observed_at()
     actor_id = bookmarks_res.bookmark_user_id
     while True:
       async with source_uow() as uow:
@@ -106,7 +108,15 @@ class Source(
         if not selected or actor_id is not None:
           if selected and actor_id is not None:
             await persist_bookmarks(
-              _selected_batch(bookmarks_res.batch, selected), selected, actor_id, uow.graph
+              _selected_batch(bookmarks_res.batch, selected),
+              actor_id,
+              uow.graph,
+              observation=BookmarkObservation(
+                kind="page",
+                postIds=list(selected),
+                observedAt=observed_at,
+                offset=None if page else 0,
+              ),
             )
           if not full and primary_ids:
             source.state = {
@@ -132,6 +142,7 @@ class Source(
     seen: set[str] = set()
     job.state = {"scanned": 0, "saved": 0, "pages": 0, "exhausted": False}
 
+    observed_at = _observed_at()
     while scanned < end:
       response = await api_client.get_bookmarks(
         page=page, max_results=min(backfill.page_size, end - scanned)
@@ -153,7 +164,15 @@ class Source(
           if source is None:
             raise ValueError("Twitter Source no longer exists")
           await persist_bookmarks(
-            _selected_batch(response.batch, selected), selected, actor_id, uow.graph
+            _selected_batch(response.batch, selected),
+            actor_id,
+            uow.graph,
+            observation=BookmarkObservation(
+              kind="page",
+              postIds=list(selected),
+              observedAt=observed_at,
+              offset=backfill.skip + saved,
+            ),
           )
       seen.update(ids)
       scanned += len(ids)

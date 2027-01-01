@@ -4,6 +4,7 @@ from typing import Generic, Literal, Self, TypeVar
 
 import pydantic
 
+from .bookmark_evidence import BookmarkSubmission
 from .model import (
   Count,
   MediaFieldsV1,
@@ -27,6 +28,7 @@ class ArchiveMedia(MediaFieldsV1):
 
 
 class ArchiveBatch(TwitterFieldsV1):
+  bookmarks: BookmarkSubmission | None = None
   merge: Literal["explicit"] | None = None
   users: list[ArchiveUser] = pydantic.Field(default_factory=list, max_length=1000)
   posts: list[ArchivePost] = pydantic.Field(default_factory=list, max_length=1000)

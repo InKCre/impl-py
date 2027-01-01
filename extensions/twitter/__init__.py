@@ -11,7 +11,14 @@ from app.business.source import SourceManager
 from inkcre_core.schemas.info_base.storage import StorageID
 
 
+from .model import TwitterID
+
+
 class TwitterExtensionConfig(sqlmodel.SQLModel):
+  x_monkey_bookmark_user_id: TwitterID | None = Field(
+    default=None,
+    description="Numeric X user ID for bookmarks-only x-monkey submissions.",
+  )
   backend: typing.Literal["official", "twikit"] = "official"
   api_language: str = "en-US"
   proxy: Opt[str] = None

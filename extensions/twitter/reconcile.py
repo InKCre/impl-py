@@ -143,6 +143,7 @@ async def persist_twitter(
   *,
   text_policy: TextPolicy = "replace",
   user_identities: Collection[TwitterIdentity] = (),
+  post_identities: Collection[TwitterIdentity] = (),
 ) -> TwitterWriteResult:
   """Merge a complete batch without committing the caller's graph transaction.
 
@@ -162,6 +163,7 @@ async def persist_twitter(
         incoming.get(key, {}), record.model_dump(mode="json", exclude_unset=True)
       )
   identities = set(incoming) | {("users", user.id) for user in user_identities}
+  identities.update(("posts", post.id) for post in post_identities)
   authors: set[Identity] = set()
   for (kind, _), record in incoming.items():
     if kind == "posts":

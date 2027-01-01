@@ -9,6 +9,8 @@ from app.business.info_base.resolver.label import format_label
 from app.business.info_base.services import BlockService
 from app.schemas.info_base.block import BlockForm
 from app.schemas.info_base.main import StarsGraphForm
+from .bookmark_evidence import PREFIX, bookmark_page
+from inkcre_core.persistence.info_base.uow import graph_read_uow
 from .schema import Tweet
 from .model import TwitterIdentity, TwitterMedia, TwitterPost, TwitterUser, UrlEntity
 from inkcre_core.business.info_base.resolver.references import MaterialReference
@@ -196,6 +198,21 @@ class ArchiveUserResolver(
   ) -> TwitterUser | TwitterIdentity:
     del materialize_missing
     return await _native_content(self, TwitterUser, refresh=refresh)
+
+  async def read_bookmarks(
+    self,
+    offset: typing.Annotated[int, pydantic.Field(ge=0)] = 0,
+    limit: typing.Annotated[int, pydantic.Field(ge=1)] = 80,
+  ) -> dict:
+    """Read ordered X bookmark observations. Positions apply only to the indicated snapshot.
+    Missing from a complete list means absent, not necessarily manually removed.
+    Follow next_offset. Historical imports never replace live membership.
+    """
+    async with graph_read_uow() as graph:
+      edges = await graph.relations.get_outgoing_many(
+        (self.block_id,), to_ids=(self.block_id,), content_prefix=PREFIX
+      )
+    return bookmark_page(edges, offset, limit)
 
   async def get_text(
     self,

@@ -14,13 +14,16 @@ from .archive_schema import (
   SubmitResult,
   SubmitSummary,
 )
-from .model import TwitterBatch, TwitterRecord
+from inkcre_core.persistence.info_base.uow import graph_uow
+from .bookmark_evidence import BookmarkSubmission, record_bookmarks
+from .model import TwitterBatch, TwitterRecord, TwitterIdentity
 from .reconcile import (
   KINDS,
   TwitterReadResult,
   TwitterWriteResult,
   read_twitter,
   write_twitter,
+  persist_twitter,
 )
 
 
@@ -30,7 +33,7 @@ WIRE_MODELS = {"users": ArchiveUser, "posts": ArchivePost, "media": ArchiveMedia
 def decode_submission(batch: ArchiveBatch) -> TwitterBatch:
   """Map accepted provider facts without manufacturing absent values."""
   return TwitterBatch.model_validate(
-    batch.model_dump(mode="json", exclude_unset=True, exclude={"merge"})
+    batch.model_dump(mode="json", exclude_unset=True, exclude={"merge", "bookmarks"})
   )
 
 
@@ -91,8 +94,48 @@ def encode_query(query: ArchiveQuery, result: TwitterReadResult) -> QueryRespons
   return QueryResponse.model_validate(results)
 
 
-async def submit_archive(batch: ArchiveBatch) -> SubmitResponse:
-  return encode_submission(batch, await write_twitter(decode_submission(batch)))
+def archive_bookmarks(
+  batch: ArchiveBatch, bookmark_user_id: str | None
+) -> BookmarkSubmission | None:
+  # An explicit list knows the selection, even if a quoted post was also selected.
+  if batch.bookmarks is not None or not bookmark_user_id or not batch.posts:
+    return batch.bookmarks
+  from .api import _observed_at
+
+  # x-monkey attaches quotes and reposts recursively, but not reply parents.
+  attached = {post.repostOf for post in batch.posts}
+  attached.update(post.quote.postId for post in batch.posts if post.quote)
+  selected = list(dict.fromkeys(post.id for post in batch.posts if post.id not in attached))
+  if not selected:
+    return None
+  return BookmarkSubmission(
+    actorId=bookmark_user_id, kind="page", postIds=selected, observedAt=_observed_at()
+  )
+
+
+async def submit_archive(
+  batch: ArchiveBatch, *, bookmark_user_id: str | None = None
+) -> SubmitResponse:
+  native = decode_submission(batch)
+  observation = archive_bookmarks(batch, bookmark_user_id)
+  if observation is None:
+    return encode_submission(batch, await write_twitter(native))
+  async with graph_uow(admit_jobs=True) as graph:
+    result = await persist_twitter(
+      native,
+      graph,
+      user_identities=[TwitterIdentity(id=observation.actorId)],
+      post_identities=[TwitterIdentity(id=key) for key in observation.postIds]
+      if observation.kind != "removed"
+      else (),
+    )
+    await record_bookmarks(
+      graph,
+      result.block_ids["users"][observation.actorId],
+      result.block_ids["posts"],
+      observation,
+    )
+  return encode_submission(batch, result)
 
 
 async def query_archive(query: ArchiveQuery) -> QueryResponse:
