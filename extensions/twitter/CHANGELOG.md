@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.10.0 - 2027-01-01
+
+### Added
+
+- Support opt-in x-monkey bookmark capture, ordered lists, and explicit membership changes across archive and Bookmark Source reads. (#bookmark-evidence)
+
+
 ## 0.9.4 - 2027-01-01
 
 ### Fixed
