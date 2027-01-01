@@ -5,6 +5,13 @@ association. New entries are rendered from project-local fragments by [Towncrier
 
 <!-- towncrier release notes start -->
 
+## 0.9.4 - 2027-01-01
+
+### Fixed
+
+- 修复新版 x-monkey 带 merge=explicit 提交归档时的 422，区分用户资料中的缺省、显式清除与空值。 (#x-monkey)
+
+
 ## 0.9.3 - 2026-12-31
 
 ### Fixed
