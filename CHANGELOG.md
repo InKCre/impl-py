@@ -4,6 +4,13 @@ Core release notes start from the current `0.1.1` baseline. Earlier repository h
 
 <!-- towncrier release notes start -->
 
+## 0.42.3 - 2027-01-01
+
+### Fixed
+
+- 修复大批文件正文读取失败后短时间内重复下载的问题。按文件版本延后重试，慢批次保存进度，支持按存储暂停自动词法和增量媒体索引。 (#retry-files)
+
+
 ## 0.42.2 - 2027-01-01
 
 ### Fixed
