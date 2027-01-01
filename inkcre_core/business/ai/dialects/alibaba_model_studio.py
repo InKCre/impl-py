@@ -4,10 +4,8 @@ from dataclasses import dataclass
 from typing import Literal, Unpack
 
 import pydantic
-from opentelemetry import trace
-from opentelemetry.trace import INVALID_SPAN
 
-from inkcre_core.libs.obsrv.telemetry import is_enabled
+from inkcre_core.libs.obsrv.telemetry import set_operation_attribute
 from inkcre_core.schemas.ai import (
   AICapabilityType,
   AssistantMessage,
@@ -128,8 +126,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
     **options: Unpack[_StreamOptions],
   ) -> tuple[str, dict[int, _StreamCall]]:
     client = self._client_factory(self._config(config))
-    span = trace.get_current_span() if is_enabled() else INVALID_SPAN
-    span.set_attribute("gen_ai.request.stream", True)
+    set_operation_attribute("gen_ai.request.stream", True)
     started = time.monotonic()
     usage = None
     finish_reasons: list[str] = []
@@ -147,7 +144,7 @@ class AlibabaModelStudioDialect(OpenAICompatibleDialect):
       active_slots: dict[int, int] = {}
       async for chunk in stream:
         if first_chunk:
-          span.set_attribute(
+          set_operation_attribute(
             "gen_ai.response.time_to_first_chunk", time.monotonic() - started
           )
           first_chunk = False

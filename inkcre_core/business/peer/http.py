@@ -137,7 +137,6 @@ class PeerHTTPOutbound:
       attributes={"inkcre.peer.target_id": str(self.peer.id)},
       kind=SpanKind.CLIENT,
     ) as observation:
-      span = observation.span
       propagated = inject_context()
       if propagated:
         headers[:] = [
@@ -152,26 +151,26 @@ class PeerHTTPOutbound:
         ) as client:
           response = await client.request(**kwargs)
       except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
-        span.set_attribute("inkcre.peer.outcome", "not_executed")
+        observation.attributes["inkcre.peer.outcome"] = "not_executed"
         raise PeerRequestNotExecuted(
           f"Could not dispatch to Peer {self.peer.id}"
         ) from error
       except httpx.RequestError as error:
-        span.set_attribute("inkcre.peer.outcome", "unknown")
+        observation.attributes["inkcre.peer.outcome"] = "unknown"
         raise PeerOutcomeUnknown(
           f"Peer {self.peer.id} dispatch outcome is unknown"
         ) from error
 
+      observation.attributes["http.response.status_code"] = response.status_code
       if (
         response.headers.get(PEER_EXECUTION_HEADER, "").strip().lower() == PEER_NOT_EXECUTED
       ):
-        span.set_attribute("inkcre.peer.outcome", "not_executed")
+        observation.attributes["inkcre.peer.outcome"] = "not_executed"
         raise PeerRequestNotExecuted(
           f"Peer {self.peer.id} reported that execution did not begin"
         )
 
-      span.set_attribute("inkcre.peer.outcome", "responded")
-      span.set_attribute("http.response.status_code", response.status_code)
+      observation.attributes["inkcre.peer.outcome"] = "responded"
       if response.status_code >= 500:
         observation.outcome = "error"
 

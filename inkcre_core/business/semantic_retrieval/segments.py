@@ -7,6 +7,8 @@ from itertools import islice
 from hashlib import sha256
 
 from inkcre_core.business.ai import AIManager
+from inkcre_core.libs.obsrv.failure import Failure, describe_failure
+from inkcre_core.business.diagnostics import DiagnosticContext
 from inkcre_core.business.ai.contracts import AIRateLimited
 from inkcre_core.business.ai.budget import AIQuotaExceeded
 from inkcre_core.business.ai.segmentation import Passage, passages
@@ -32,6 +34,7 @@ class _Plan:
   pending: dict[bytes, Passage] = field(default_factory=dict)
   reason: str | None = None
   retry: int | None = None
+  failure: Failure | None = None
 
 
 def _plan(target: Target, limit: int) -> _Plan:
@@ -136,23 +139,29 @@ async def maintain_segments(
         records=(model, provider),
       )
     except (AIQuotaExceeded, AIRateLimited) as error:
+      failure = describe_failure(error)
       for plan in plans:
         if plan.pending and not plan.reason:
+          plan.failure = failure
           if isinstance(error, AIRateLimited):
             plan.reason, plan.retry = "rate_limited", error.retry_after
           else:
             plan.reason, plan.retry = "budget", 3600
       break
     except Exception as error:
+      failure = describe_failure(error)
       logger.warning(
-        "Embedding batch failed (profile=%s, inputs=%s, error=%s)",
+        "Embedding batch failed (profile=%s, inputs=%s, error=%s, category=%s, status=%s)",
         profile_id,
         len(batch),
-        type(error).__name__,
+        failure.error_type,
+        failure.category,
+        failure.status,
       )
       # No inline resends on an uncertain receipt. Next attempt isolates each
       # affected target, so one bad input cannot strand a whole batch.
       for plan, _, _ in batch:
+        plan.failure = failure
         plan.reason, plan.retry = "failed", 300 if not plan.target.retry else 3600
       continue
     for (plan, key, part), vector in zip(batch, vectors, strict=True):
@@ -176,5 +185,10 @@ async def maintain_segments(
           identity,
           "failed" if plan.reason == "failed" else "unavailable",
           plan.reason,
+          DiagnosticContext(
+            "semantic.embed" if plan.failure else "semantic.project",
+            plan.failure,
+            plan.retry,
+          ),
         )
   return report.build()

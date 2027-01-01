@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 import uuid
 
-from .runtime import record_event
+from .runtime import JOB_ID, record_event
+from .failure import Failure, describe_failure
 from .log_record import TRACE_ID
 
 from opentelemetry.context import Context
@@ -400,6 +401,24 @@ def http_request_scope() -> Generator[None, None, None]:
     HTTP_REQUEST_ID.reset(token)
 
 
+@contextmanager
+def job_scope(job_id: int) -> Generator[None, None, None]:
+  token = JOB_ID.set(job_id)
+  try:
+    yield
+  finally:
+    JOB_ID.reset(token)
+
+
+def _correlation() -> dict[str, AttributeValue]:
+  attributes: dict[str, AttributeValue] = {}
+  if job_id := JOB_ID.get():
+    attributes["inkcre.job.id"] = job_id
+  if request_id := HTTP_REQUEST_ID.get():
+    attributes["inkcre.request.id"] = request_id
+  return attributes
+
+
 @dataclass
 class Operation:
   """One execution scope's result, independent of whether its Span is recorded.
@@ -412,6 +431,22 @@ class Operation:
 
   span: Span
   outcome: Literal["success", "partial", "error", "cancelled"] = "success"
+  attributes: dict[str, AttributeValue] = field(default_factory=dict)
+
+  def fail(self, error: BaseException) -> Failure:
+    self.outcome = "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+    failure = describe_failure(error)
+    self.attributes.update(failure.attributes())
+    return failure
+
+
+_ACTIVE: ContextVar[Operation | None] = ContextVar("active_operation", default=None)
+
+
+def set_operation_attribute(key: str, value: AttributeValue) -> None:
+  """Add admitted metadata discovered inside an adapter to all enabled backends."""
+  if current := _ACTIVE.get():
+    current.attributes[key] = value
 
 
 @contextmanager
@@ -428,35 +463,10 @@ def operation(
   Exceptions and cancellation propagate unchanged. Their messages, stack traces and
   status descriptions are never recorded by this context manager.
   """
-  request_id = HTTP_REQUEST_ID.get()
-  correlation = {"inkcre.request.id": request_id} if request_id else {}
+  correlation = _correlation()
   runtime = _current_runtime()
-  if runtime is None:
-    observation = Operation(INVALID_SPAN)
-    started = time.perf_counter()
-    try:
-      yield observation
-    except BaseException as error:
-      observation.outcome = (
-        "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-      )
-      raise
-    finally:
-      record_event(
-        name,
-        {
-          **(attributes or {}),
-          **correlation,
-          "inkcre.operation": name,
-          "outcome": observation.outcome,
-          "duration_ms": (time.perf_counter() - started) * 1000,
-        },
-        kind="span",
-      )
-    return
-
   span = INVALID_SPAN
-  if runtime.tracer is not None:
+  if runtime is not None and runtime.tracer is not None:
     try:
       span = runtime.tracer.start_span(
         name,
@@ -472,22 +482,22 @@ def operation(
   observation = Operation(span)
   started = time.perf_counter()
   activation = ExitStack()
-  _record(
-    lambda: activation.enter_context(
-      use_span(span, record_exception=False, set_status_on_exception=False)
+  if span is not INVALID_SPAN:
+    _record(
+      lambda: activation.enter_context(
+        use_span(span, record_exception=False, set_status_on_exception=False)
+      )
     )
-  )
+  token = _ACTIVE.set(observation)
   try:
     yield observation
   except BaseException as error:
-    observation.outcome = (
-      "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
-    )
-    _record(partial(span.set_attribute, "error.type", type(error).__name__))
+    observation.fail(error)
     raise
   finally:
+    _ACTIVE.reset(token)
     # Some attributes (e.g. HTTP status and item errors) only exist at exit.
-    final_attributes = {**(attributes or {}), **correlation}
+    final_attributes = {**correlation, **(attributes or {}), **observation.attributes}
     if span is not INVALID_SPAN:
       _record(partial(span.set_attributes, final_attributes))
     if observation.outcome in ("error", "cancelled"):
@@ -504,9 +514,9 @@ def operation(
       kind="span",
     )
     labels = {"operation": name, "outcome": observation.outcome}
-    if runtime.operations is not None:
+    if runtime is not None and runtime.operations is not None:
       _record(partial(runtime.operations.add, 1, labels))
-    if runtime.duration is not None:
+    if runtime is not None and runtime.duration is not None:
       _record(partial(runtime.duration.record, time.perf_counter() - started, labels))
     _record(activation.close)
     _record(span.end)
@@ -514,6 +524,7 @@ def operation(
 
 def emit_event(name: str, attributes: Mapping[str, AttributeValue]) -> None:
   """Emit a fixed event name and admitted metadata without a Python logging bridge."""
+  attributes = {**_correlation(), **attributes}
   record_event(name, attributes)
   runtime = _current_runtime()
   if runtime is not None and runtime.logger is not None:
@@ -523,7 +534,11 @@ def emit_event(name: str, attributes: Mapping[str, AttributeValue]) -> None:
       partial(
         runtime.logger.emit,
         body=name,
-        severity_number=SeverityNumber.INFO,
+        severity_number=SeverityNumber.ERROR
+        if attributes.get("outcome") in ("error", "timeout")
+        else SeverityNumber.WARN
+        if attributes.get("outcome") == "partial"
+        else SeverityNumber.INFO,
         attributes=attributes,
       )
     )
@@ -540,7 +555,7 @@ def record_ai_usage(
   }
   values: dict[str, str | int] = {"inkcre.operation": operation}
   values.update({kind + "_tokens": value for kind, value in known.items()})
-  record_event("ai.usage", values)
+  record_event("ai.usage", {**_correlation(), **values})
   runtime = _current_runtime()
   if runtime is None or runtime.tokens is None or runtime.missing_usage is None:
     return

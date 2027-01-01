@@ -4,6 +4,7 @@ import math
 import typing
 
 import pydantic
+from inkcre_core.schemas.diagnostics import DiagnosticReport
 import sqlalchemy
 import sqlalchemy.dialects.postgresql
 import sqlmodel
@@ -191,13 +192,12 @@ class LexicalMaintenanceDiagnostic(pydantic.BaseModel):
   reason: str
 
 
-class LexicalMaintenanceReport(pydantic.BaseModel):
-  model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
-
+class LexicalMaintenanceReport(DiagnosticReport):
   indexed: int = 0
   unavailable: int = 0
   failed: int = 0
   deferred: int = 0
+  supplementary_failures: int = pydantic.Field(default=0, exclude_if=lambda n: not n)
   diagnostics: tuple[LexicalMaintenanceDiagnostic, ...] = ()
   next_after_block: int | None = None
   rebuild_cutoff: pydantic.AwareDatetime | None = None

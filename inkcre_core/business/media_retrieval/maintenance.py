@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from inkcre_core.libs.obsrv.failure import Failure, describe_failure
+from inkcre_core.business.diagnostics import DiagnosticContext
 from inkcre_core.business.ai.budget import AIQuotaExceeded
 from inkcre_core.business.ai.contracts import (
   AIContentRejected,
@@ -50,6 +52,10 @@ async def original(block: int) -> int:
 class MediaReadError(ValueError):
   """Safe reason for a failure before decoding."""
 
+  def __init__(self, reason: str, failure: Failure):
+    super().__init__(reason)
+    self.failure = failure
+
 
 class MediaDecodeError(ValueError):
   """The source was readable but its media cannot be decoded."""
@@ -65,7 +71,7 @@ async def read_samples(block: int, profile: int) -> list[Sample]:
     reason = report_read_failure(
       "media.read", error, entity=("block", block), profile=profile
     )
-    raise MediaReadError(reason or ReadFailure.UNKNOWN) from None
+    raise MediaReadError(reason or ReadFailure.UNKNOWN, describe_failure(error)) from None
   if not media:
     return []
   try:
@@ -78,19 +84,20 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
   assert target.block is not None and profile.id is not None
   try:
     samples = await read_samples(target.block, profile.id)
-  except MediaDecodeError:
-    return [], "decode_failed", None, 0
+  except MediaDecodeError as error:
+    return [], "decode_failed", None, 0, describe_failure(error)
   except MediaReadError as error:
     reason = str(error)
     repeated = reason in DEFERRED_HTTP_REASONS and target.previous_reason == reason
-    return [], reason, 86400 if repeated else 3600, 0
+    return [], reason, 86400 if repeated else 3600, 0, error.failure
   if not samples:
-    return [], "unavailable", None, 0
+    return [], "unavailable", None, 0, None
   digests = [s.feature.digest for s in samples if s.jpeg]
   async with media_uow() as repo:
     cached = await repo.reuse(profile.id, digests)
   output: list[Feature] = []
   reason = None
+  failure: Failure | None = None
   retry = None
   calls = 0
   for sample in samples:
@@ -101,7 +108,7 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
       else:
         async with media_uow() as repo:
           if not await repo.current([target.attempt], profile.ai_model, profile.dimensions):
-            return [], "superseded", 0, calls
+            return [], "superseded", 0, calls, None
         calls += 1
         try:
           vector = await AIManager.embed_media(
@@ -112,15 +119,20 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
             purpose="document",
           )
           cached[f.digest] = ("ready", vector)
-        except AIContentRejected:
+        except AIContentRejected as error:
+          failure = describe_failure(error)
           cached[f.digest] = ("rejected", None)
-        except AIQuotaExceeded:
+        except AIQuotaExceeded as error:
+          failure = describe_failure(error)
           reason, retry = "budget", 3600
         except AIRateLimited as error:
+          failure = describe_failure(error)
           reason, retry = "rate_limited", error.retry_after
-        except AIRequestDeclined:
+        except AIRequestDeclined as error:
+          failure = describe_failure(error)
           reason, retry = "declined", None
-        except Exception:
+        except Exception as error:
+          failure = describe_failure(error)
           reason, retry = "failed", 3600 if target.retry else 300
     if sample.jpeg and f.digest in cached:
       state, embedding = cached[f.digest]
@@ -130,7 +142,7 @@ async def _index(profile: EmbeddingProfileModel, target: Target, remaining: int)
     reason = next(
       (f.state for f in output if f.state in ("rejected", "decode_failed")), None
     )
-  return output, reason, retry, calls
+  return output, reason, retry, calls, failure
 
 
 @reuse_storage_reads()
@@ -154,7 +166,7 @@ async def maintain_media(
       break
     target = claimed[0]
     assert target.block is not None
-    features, reason, retry, calls = await _index(profile, target, remaining)
+    features, reason, retry, calls, failure = await _index(profile, target, remaining)
     remaining -= calls
     async with media_uow() as repo:
       if await repo.save(target, features, reason, retry):
@@ -168,6 +180,15 @@ async def maintain_media(
             if reason in ("failed", "decode_failed") or is_read_failure(reason)
             else "unavailable",
             reason,
+            DiagnosticContext(
+              "media.read"
+              if is_read_failure(reason) or reason == "unavailable"
+              else "media.decode"
+              if reason == "decode_failed"
+              else "media.embed",
+              failure,
+              retry,
+            ),
           )
     if not remaining or reason in ("budget", "rate_limited"):
       break

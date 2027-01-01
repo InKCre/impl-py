@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
-from app.business.sink.system_resources import _diagnostics
+from app.business.sink.system_resources import _maintenance_examples
 from inkcre_core.business.info_base.read_failure import (
   read_failure_reason,
   report_read_failure,
@@ -54,7 +54,7 @@ def test_read_failure_code_survives_lexical_mcp_redaction(error, reason):
   code = read_failure_reason(error)
   assert code == reason
   entry = {"block": 123, "outcome": "failed", "reason": code}
-  assert _diagnostics([entry], lexical=True) == [entry]
+  assert _maintenance_examples([entry]) == [entry]
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,7 @@ def test_read_failure_code_survives_lexical_mcp_redaction(error, reason):
 )
 def test_lexical_job_does_not_echo_arbitrary_input(reason):
   entry = {"block": 123, "outcome": "failed", "reason": reason}
-  assert _diagnostics([entry], lexical=True)[0]["reason"] == "projection_failed"
+  assert _maintenance_examples([entry])[0]["reason"] == "projection_failed"
 
 
 @pytest.mark.parametrize("logging_enabled", [False, True])
