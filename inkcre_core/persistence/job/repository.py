@@ -13,6 +13,14 @@ _JOBS: sqlalchemy.Table = getattr(JobModel, "__table__")
 
 
 class JobRepository(Repository):
+  async def database_capacity(self) -> tuple[int, bool]:
+    query = sqlalchemy.select(
+      sqlalchemy.func.pg_database_size(sqlalchemy.func.current_database()),
+      sqlalchemy.func.current_setting("transaction_read_only") == "on",
+    )
+    size, read_only = (await self._session.execute(query)).one()
+    return size, read_only
+
   async def sync_types(self, rows: Sequence[Mapping[str, object]]) -> None:
     await self._sync_catalog(
       JobTypeModel,

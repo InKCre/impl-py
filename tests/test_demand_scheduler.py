@@ -2,7 +2,7 @@
 
 import asyncio
 import datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy
@@ -410,3 +410,41 @@ def test_cooperating_peers_resume_periodic_discovery_until_their_leases_expire(m
     assert active.await_count == 3
 
   asyncio.run(scenario())
+
+
+@pytest.mark.database
+def test_automatic_index_capacity_rechecks_before_admission(async_runner, monkeypatch):
+  from app import demand
+  from inkcre_core.persistence.job.repository import JobRepository
+
+  warn = Mock()
+  monkeypatch.setattr(demand._LOG, "warning", warn)
+  lexical = AsyncMock(return_value=60)
+  semantic = AsyncMock(return_value=True)
+  monkeypatch.setattr(demand, "maintain_index", lexical)
+  monkeypatch.setattr(demand, "schedule_automatic_semantic_maintenance", semantic)
+
+  async def scenario():
+    limited = settings.model_copy(update={"automatic_index_database_limit_bytes": 1})
+    assert await demand.maintain_lexical_index(limited) is None
+    assert await demand.maintain_semantic_index(limited) is None
+    assert [call.args[1] for call in warn.call_args_list] == ["lexical", "semantic"]
+    for call in warn.call_args_list:
+      message = call.args[0] % call.args[1:]
+      assert "limit_bytes=1, read_only=False" in message
+    probe = AsyncMock(side_effect=[(1, False), (0, True), (0, False), (0, False)])
+    monkeypatch.setattr(JobRepository, "database_capacity", probe)
+    assert await demand.maintain_lexical_index(limited) is None
+    assert await demand.maintain_semantic_index(limited) is None
+    lexical.assert_not_awaited()
+    semantic.assert_not_awaited()
+    await demand.maintain_lexical_index(limited)
+    await demand.maintain_semantic_index(limited)
+    lexical.assert_awaited_once()
+    semantic.assert_awaited_once()
+    unlimited = settings.model_copy(update={"automatic_index_database_limit_bytes": None})
+    await demand.maintain_lexical_index(unlimited)
+    await demand.maintain_semantic_index(unlimited)
+    assert probe.await_count == 4
+
+  async_runner.run(scenario())

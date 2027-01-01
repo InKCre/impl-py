@@ -21,6 +21,7 @@ from inkcre_core.context import current_core
 from inkcre_core.libs.obsrv.database_traffic import database_traffic_scope
 from inkcre_core.libs.obsrv.log_record import ENABLE_LOG_BACKEND, TRACE_ID
 from inkcre_core.persistence.changes import Work, watch_changes
+from inkcre_core.persistence.job.uow import job_uow
 
 
 _LOG = logging.getLogger(__name__)
@@ -35,7 +36,33 @@ _OPERATIONS: dict[Work, str] = {
 }
 
 
-async def maintain_semantic_index(settings) -> float | None:
+async def _index_paused(settings: Settings, work: Work) -> bool:
+  limit = settings.automatic_index_database_limit_bytes
+  if limit is None:
+    return False
+  async with job_uow() as uow:
+    size, read_only = await uow.jobs.database_capacity()
+  if not read_only and size < limit:
+    return False
+  _LOG.warning(
+    "Automatic %s indexing paused (database_bytes=%d, limit_bytes=%d, read_only=%s)",
+    work,
+    size,
+    limit,
+    read_only,
+  )
+  return True
+
+
+async def maintain_lexical_index(settings: Settings) -> float | None:
+  if await _index_paused(settings, "lexical"):
+    return None
+  return await maintain_index(settings.lexical_maintenance_interval_seconds)
+
+
+async def maintain_semantic_index(settings: Settings) -> float | None:
+  if await _index_paused(settings, "semantic"):
+    return None
   options = EmbeddingMaintenanceOptions(
     max_embeddings=settings.semantic_retrieval_maintenance_max_embeddings,
     batch_size=settings.semantic_retrieval_maintenance_batch_size,
@@ -95,7 +122,7 @@ class DemandScheduler:
     if work == "cron":
       return await CronManager.check_and_plan()
     if work == "lexical":
-      return await maintain_index(self.settings.lexical_maintenance_interval_seconds)
+      return await maintain_lexical_index(self.settings)
     interval = self.settings.peer_lease_renew_interval_seconds
     self.renew_after = self.clock() + interval
     peers = await PeerManager.maintain_on_demand(self.settings.peer_lease_ttl_seconds)

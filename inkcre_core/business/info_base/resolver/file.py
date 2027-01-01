@@ -9,6 +9,7 @@ from .contracts import (
   TextProjectionContext,
   UnsupportedResolverCapability,
 )
+from .document_text import lexical_document_text
 from .inspection import (
   ByteContentFacts,
   decode_unicode_bytes,
@@ -80,6 +81,7 @@ class FileResolver(
       body = self._decode_text(solved.content)
     except UnsupportedResolverCapability:
       return facts
+    body = await lexical_document_text(self._block.filename, body)
     return f"{facts}\n{body}" if body else facts
 
   async def _read_plain_text(self, *, refresh: bool = False) -> tuple[str, str]:
