@@ -71,7 +71,11 @@ async def archive_submit(body: ArchiveBatch, request: Request, response: Respons
     return _protocol_error(failure, "archive session or request headers are invalid")
   response.headers["Cache-Control"] = "no-store"
   response.headers["X-Content-Type-Options"] = "nosniff"
-  return await submit_archive(body)
+  from . import Extension
+
+  return await submit_archive(
+    body, bookmark_user_id=Extension.get_config().x_monkey_bookmark_user_id
+  )
 
 
 __all__ = ["CLIENT_HEADER", "CLIENT_NAME", "router"]

@@ -147,6 +147,11 @@ def evidence(origin):
     rows = db.exec(
       sqlmodel.select(RelationModel).where(RelationModel.from_ == origin)
     ).all()
+    rows = [
+      r
+      for r in rows
+      if r.from_ != r.to_ or not r.content.startswith("extensions.twitter.bookmarks.v1:")
+    ]
     result = {(relation.to_, relation.content): relation.id for relation in rows}
     assert len(result) == len(rows), "Evidence contains duplicate relations"
     return result
@@ -606,3 +611,50 @@ def test_collect_reselects_after_identity_lookup_releases_source_lock(
     actor = roots(USER_RESOLVER)[native(40)]
     assert set(evidence(actor)) == {(roots()[native(1)], "bookmarks")}
   assert_no_source_provenance(source_id)
+
+
+def test_monkey_observations_are_scoped_replayable_and_readable(async_runner, journey):
+  from extensions.twitter.archive_schema import ArchiveBatch
+  from extensions.twitter.x_monkey import submit_archive
+  from extensions.twitter.resolver import ArchiveUserResolver
+  from inkcre_core.business.info_base.resolver import ResolverManager
+
+  native, post, *_ = journey
+
+  def submit(**fields):
+    async_runner.run(submit_archive(ArchiveBatch.model_validate(fields)))
+
+  submit(posts=[post(1, quote={"postId": native(2)}), post(2)], merge="explicit")
+  assert native(40) not in roots(USER_RESOLVER)
+  observation = dict(
+    actorId=native(40),
+    kind="page",
+    postIds=[native(3), native(1)],
+    offset=0,
+    observedAt="2026-12-25T00:00:00Z",
+  )
+  submit(bookmarks=observation)
+  actor = roots(USER_RESOLVER)[native(40)]
+  before = evidence(actor)
+  assert set(before) == {(roots()[native(i)], "bookmarks") for i in (1, 3)}
+  submit(bookmarks=observation)
+  assert before == evidence(actor)
+  assert ResolverManager.get_method_contract(USER_RESOLVER, "read_bookmarks") is not None
+  resolver = ArchiveUserResolver(block_row(actor))
+  first = async_runner.run(resolver.read_bookmarks(limit=1))
+  assert first["items"][0]["post_id"] == native(3) and first["next_offset"] == 1
+  submit(
+    bookmarks=dict(
+      actorId=native(40),
+      kind="removed",
+      postIds=[native(3)],
+      observedAt="2026-12-26T00:00:00Z",
+    )
+  )
+  submit(bookmarks=observation)
+  items = async_runner.run(resolver.read_bookmarks())["items"]
+  assert [(i["post_id"], i["state"]) for i in items] == [
+    (native(1), "present"),
+    (native(3), "removed"),
+  ]
+  assert evidence(actor) == before

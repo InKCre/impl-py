@@ -40,8 +40,8 @@ def capture(monkeypatch):
   async def uow():
     yield SimpleNamespace(sources=repository, graph=object())
 
-  async def persist(batch, primary_post_ids, actor_id, uow):
-    saved.extend(primary_post_ids)
+  async def persist(batch, actor_id, uow, *, observation):
+    saved.extend(observation.postIds)
 
   monkeypatch.setattr(bookmark, "source_uow", uow)
   monkeypatch.setattr(bookmark, "persist_bookmarks", persist)
@@ -106,10 +106,10 @@ def test_backfill_does_not_report_uncommitted_page_as_saved(capture, monkeypatch
   api.get_bookmarks.side_effect = [page([1, 2], "a"), page([3, 4], "b")]
   persist = bookmark.persist_bookmarks
 
-  async def fail_second_page(batch, primary_post_ids, actor_id, uow):
+  async def fail_second_page(batch, actor_id, uow, *, observation):
     if batch.posts[0].id == "3":
       raise RuntimeError("storage unavailable")
-    await persist(batch, primary_post_ids, actor_id, uow)
+    await persist(batch, actor_id, uow, observation=observation)
 
   monkeypatch.setattr(bookmark, "persist_bookmarks", fail_second_page)
   job = JobModel(type="source.backfill", timeout_seconds=60)
