@@ -60,6 +60,15 @@ def test_custom_job_submission_with_only_a_persisted_catalog(
     assert not await JobManager.run(job.id)
 
     JobManager.register_handler(Double)
+    from sqlalchemy import text
+
+    with TestSession() as guard:
+      guard.connection().execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('inkcre.job.admission', 0))")
+      )
+      assert not await JobManager.run(job.id)
+      pending = await JobManager.get(job.id)
+      assert pending is not None and pending.status == JobStatus.PENDING
     assert await JobManager.run(job.id)
     assert not await JobManager.run(job.id)
     result = await JobManager.get(job.id)

@@ -8,7 +8,8 @@ import pydantic
 
 from app.business.source import SourceManager
 from app.business.info_base.resolver import ResolverManager
-from inkcre_core.business.source import SourceSearchPage
+from inkcre_core.business.source import SourceSearchHit, SourceSearchPage
+from inkcre_core.business.source.search import SOURCE_SEARCH_INLINE_BYTES
 from app.schemas.info_base.block import BlockForm, BlockModel
 from app.schemas.info_base.relation import RelationModel
 from app.schemas.source import SourceModel
@@ -242,7 +243,9 @@ async def associate_collected_hits(
     if block.id is not None
   }
   hits = []
+  excerpts = []
   for hit in page.hits:
+    excerpt = hit.excerpt
     block_id = unique.get(int(hit.locator["uid"]))
     if block_id is not None and block_id in email_blocks:
       body_ids = sorted(
@@ -268,7 +271,23 @@ async def associate_collected_hits(
         hit.excerpt,
         query,
       )
-      hit = hit.model_copy(update={"block": block_id, "excerpt": excerpt})
+      hit = hit.model_copy(update={"block": block_id})
+    hits.append(hit)
+    excerpts.append(excerpt)
+  return _enrich_page(page.model_copy(update={"hits": tuple(hits)}), excerpts)
+
+
+def _enrich_page(page: SourceSearchPage, excerpts: list[str | None]) -> SourceSearchPage:
+  """Spend only spare wire bytes. Never change the UID window after paging."""
+  remaining = SOURCE_SEARCH_INLINE_BYTES - len(page.model_dump_json().encode())
+  hits: list[SourceSearchHit] = []
+  for hit, excerpt in zip(page.hits, excerpts, strict=True):
+    if excerpt != hit.excerpt:
+      enriched = hit.model_copy(update={"excerpt": excerpt})
+      cost = len(enriched.model_dump_json().encode()) - len(hit.model_dump_json().encode())
+      if cost <= remaining:
+        remaining -= cost
+        hit = enriched
     hits.append(hit)
   return page.model_copy(update={"hits": tuple(hits)})
 

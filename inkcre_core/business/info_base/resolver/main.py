@@ -257,6 +257,8 @@ class ResolverManager:
       "text/markdown": "core.markdown.v1",
       "text/html": "core.html.v1",
       "application/xhtml+xml": "core.html.v1",
+      "application/ofd": "core.ofd.v1",
+      "application/vnd.ofd": "core.ofd.v1",
       "application/pdf": "core.pdf.v1",
       "application/epub+zip": "core.epub.v1",
       "application/zip": "core.zip.v1",

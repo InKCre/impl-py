@@ -8,6 +8,7 @@ from .contracts import (
   UnsupportedResolverCapability,
 )
 from .inspection import ByteContentFacts, format_lexical_facts, inspect_bytes
+from .ofd import OFD_TYPE, ofd_text
 from .main import Resolver
 
 
@@ -30,7 +31,9 @@ def _inspect_zip(content: bytes) -> ZIPSolvedContent:
   return ZIPSolvedContent(
     content=content,
     byte_size=len(content),
-    detected_media_type="application/zip",
+    detected_media_type=OFD_TYPE
+    if any(m.filename == "OFD.xml" for m in members)
+    else "application/zip",
     member_count=len(members),
     total_compressed_bytes=sum(member.compress_size for member in members),
     total_uncompressed_bytes=sum(member.file_size for member in members),
@@ -52,10 +55,12 @@ class ZIPResolver(
     refresh: bool = False,
     materialize_missing: bool = True,
   ) -> str:
-    if context == "default":
-      raise UnsupportedResolverCapability(self.__rsotype__, "text")
     del materialize_missing
     solved = await self.get_solved_content(refresh=refresh, materialize_missing=False)
+    if solved.detected_media_type == OFD_TYPE:
+      return await ofd_text(solved.content)
+    if context == "default":
+      raise UnsupportedResolverCapability(self.__rsotype__, "text")
     return format_lexical_facts(
       "ZIP",
       (

@@ -141,6 +141,10 @@ class JobRepository(Repository):
       .where(
         sqlmodel.col(JobModel.id) == job_id,
         sqlmodel.col(JobModel.status) == JobStatus.PENDING,
+        # A release holds the exclusive side across its last idle check and switchover.
+        sqlalchemy.text(
+          "pg_try_advisory_xact_lock_shared(hashtextextended('inkcre.job.admission', 0))"
+        ),
       )
       .values(status=JobStatus.RUNNING)
       .returning(JobModel)

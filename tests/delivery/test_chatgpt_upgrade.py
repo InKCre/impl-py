@@ -153,7 +153,10 @@ else:
   raise AssertionError(tool)
 with (state / "events").open("a") as log:
   print(event, file=log)
-print(value)
+print(value, flush=True)
+if "--hold-admission" in args:
+  assert "pg_try_advisory_xact_lock" in args[3]
+  sys.stdin.read()
 if event == os.environ.get("FAKE_TRANSFER_STEP"):
   limit = os.environ.get("FAKE_TRANSFER_FAILURES")
   attempts = (state / "events").read_text().splitlines().count(event)

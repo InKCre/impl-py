@@ -133,3 +133,11 @@ ChatGPT 使用 `query_extensions` 运行只读 Python。先运行 `help()` 查�
 更新后在实际客户端的 `query_extensions` 中执行 `help()` 核对可用函数。用 `caldav_contacts({"limit": 1})` 检查通讯录读取，再按[人物与身份指南](../../extensions/people/docs/global/index.md)选一张名片查邮件和邀请。结果页为空且仍有游标时继续读取。查询无需写入任何身份关系。
 
 要暂停整理，先把 People 的写权限改为只读。要撤回访问，从该 Sink 的 `extensions` 移除相应项目并核对 `help()`。调整授权不会删除已有关系或改写通讯录。回退 Core 前先换回与目标 SDK 兼容的 Mail 版本，并为已保存的人物资料保留可用的读取版本。
+
+### 加密 PDF 与 OFD
+
+在同一次 `run_extension_action` 的脚本中先调用 `core_open_pdf({"file": 123})`，再调用支持页文的导入函数。沿用上述工具级 `password` 和 Core 写授权。返回文件块 ID 与页数，页文仅保留在该次调用的内存中，最多 512 页、100 万字符。没有解密副本或持久口令。后续操作需重新提供口令。
+
+OFD 通过包目录识别为 `application/ofd`。新文件可用 `core.ofd.v1`，已有 ZIP 和通用文件也可用 `get_text` 读取文档页内的文字层，用票面发票号码核对其他格式。不会读取无关附件、执行外部引用、验证签名或识别扫描图像。
+
+按同一请求 ID 联查 `extension.program`（预算为 `inkcre.extension.budget_ms`）、`file.read`、`file.unzip`、`file.pdf`、`file.store`、`extension.commit` 的耗时与结果。复用既有文件时可能跳过实际读写。若没有服务入口记录，先核对客户端和隧道交付证据，不能仅凭日志缺失断言请求未发出。

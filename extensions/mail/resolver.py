@@ -469,6 +469,8 @@ def resolve_mime_content(root: CanonicalMimePart, content: bytes) -> tuple[str, 
   """Choose the same content Resolver for materialized live and archive MIME."""
   declared = ResolverManager.match_media_type(root.media_type)
   detected = ResolverManager.match_media_type(detect_media_type(content))
+  if declared == "core.zip.v1" and detected == "core.ofd.v1":
+    return detected, content
   resolver_id = declared or detected or "core.file.v1"
   if resolver_id in {TEXT_RESOLVER, HTML_RESOLVER}:
     content = decode_part(content, root.charset).encode("utf-8")

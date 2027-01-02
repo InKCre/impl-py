@@ -11,7 +11,11 @@ from io import BytesIO
 from struct import unpack_from
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+from inkcre_core.libs.obsrv.telemetry import operation
+
 
 from inkcre_core.business.deployment_config import DeploymentConfigManager
 from inkcre_core.business.info_base.storage import (
@@ -175,14 +179,51 @@ async def read_file(
   metadata = block.file_metadata
   if metadata and metadata.size is not None and metadata.size > max_bytes:
     raise FileError(f"File exceeds {max_bytes} bytes", reason="file_size")
-  if block.storage == POSTGRESQL_BINARY_STORAGE_ID:
-    pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
-    raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=max_bytes)
-  else:
-    raw = await block.get_hydrated_content(refresh=refresh)
+  with operation("file.read"):
+    if block.storage == POSTGRESQL_BINARY_STORAGE_ID:
+      pointer = PostgreSQLBlobPointer.model_validate_json(block.storage_pointer)
+      raw = await graph.storage.read_blob(pointer.blob_id, max_bytes=max_bytes)
+    else:
+      raw = await block.get_hydrated_content(refresh=refresh)
   if not isinstance(raw, bytes) or len(raw) > max_bytes:
     raise FileError(f"File is unavailable as bytes or exceeds {max_bytes} bytes")
   return raw
+
+
+def pdf_pages(raw: bytes, password: SecretStr | None = None) -> tuple[str, ...]:
+  """Complete PDF text layer for structured imports. Never silently truncate."""
+  if len(raw) > MAX_FILE_BYTES or not raw.startswith(b"%PDF-"):
+    raise FileError("Expected a PDF within the file size limit")
+  try:
+    reader = PdfReader(BytesIO(raw))
+    if reader.is_encrypted:
+      if password is None:
+        raise FileError("PDF password is required", reason="password_required")
+      if not reader.decrypt(password.get_secret_value()):
+        raise FileError("Incorrect PDF password", reason="incorrect_password")
+    if not 0 < len(reader.pages) <= 512:
+      raise FileError("Expected 1 to 512 PDF pages", reason="file_size")
+    pages = []
+    remaining = 1_000_000
+    for page in reader.pages:
+      text = page.extract_text() or ""
+      remaining -= len(text)
+      if remaining < 0:
+        raise FileError("PDF text is too large", reason="file_size")
+      pages.append(text)
+    return tuple(pages)
+  except FileError:
+    raise
+  except (
+    PyPdfError,
+    ValueError,
+    OSError,
+    TypeError,
+    KeyError,
+    IndexError,
+    NotImplementedError,
+  ):
+    raise FileError("Cannot read PDF text layer", reason="invalid_pdf") from None
 
 
 @dataclass(frozen=True)

@@ -686,6 +686,25 @@ class IMAPAdapter:
       suffix = " (server search: body, subject, sender)"
     else:
       mode, suffix = "text", ""
+    date_only: set[int] = set()
+    received = None
+    if session.qq_search and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", query):
+      try:
+        received = datetime.date.fromisoformat(query)
+      except ValueError:
+        pass
+      else:
+        try:
+          dated = await session.run("headers", lambda: client.search(["ON", received]))
+        except IMAPClientAbortError:
+          raise
+        except IMAPClientError:
+          session.metrics["inkcre.mail.fallback"] = "date_rejected"
+        else:
+          date_only = set(dated) - candidates
+          candidates.update(date_only)
+          mode += "_or_received"
+          suffix += " or received on this date"
     cursor = CursorScope(
       "imap", source_id, self.binding.model_dump(), name, uid_validity, query, mode
     )
@@ -722,9 +741,20 @@ class IMAPAdapter:
         row = rows.get(uid)
         if row is not None:
           checked += 1
-          hit = _preview_hit(
-            row, {"mailbox": name, "uid_validity": uid_validity, "uid": uid}, fields, needle
-          )
+          locator: dict[str, str | int] = {
+            "mailbox": name,
+            "uid_validity": uid_validity,
+            "uid": uid,
+          }
+          if uid in date_only:
+            stamp = row.get(b"INTERNALDATE")
+            hit = (
+              _preview_hit(row, locator, [], needle)
+              if stamp and stamp.date() == received
+              else None
+            )
+          else:
+            hit = _preview_hit(row, locator, fields, needle)
           if hit is not None and not buffer.append(hit):
             # This hit belongs to the next page, even though it was fetched.
             break
