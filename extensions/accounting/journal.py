@@ -378,6 +378,8 @@ async def draft(  # noqa: PLR0913
   if "reference" not in body.model_fields_set:
     # A client unaware of the field must not release the reference.
     doc["reference"] = stored.get("reference")
+  if doc["kind"] == "opening":
+    fail("transaction", "regenerate the opening draft to change its entries", 409)
   if doc["kind"] == "profit_transfer":
     fail("transaction", "regenerate the profit transfer draft to change its entries", 409)
   if "review_history" in stored:
@@ -545,6 +547,22 @@ async def check_voucher(
     key,
     period_open=accepts_postings(context.periods, key),
   )
+  if doc["kind"] == "opening":
+    from .ledger import voucher_activity
+
+    activity = await voucher_activity(graph, context.settings["id"], doc["date"])
+    if (
+      sum(count for _, state, count in activity if state in {"posted", "draft", "held"})
+      != 1
+    ):
+      issues.append(
+        issue("date", "earlier or concurrent ledger activity conflicts with opening")
+      )
+    if any(
+      context.accounts[line["account_id"]]["category"] in {"income", "expense"}
+      for line in doc["lines"]
+    ):
+      issues.append(issue("lines", "opening cannot include income or expense accounts"))
   if doc["kind"] == "profit_transfer" and not issues:
     expected = await transfer_lines(
       graph, context, doc["transfer_period"], doc["transfer_account"]
@@ -626,6 +644,8 @@ def record_posting(
   context: BookContext, doc: Data, period: Data, actor: str | None
 ) -> None:
   doc.update(state="posted", number=assign_number(period, doc["series"]), posted_by=actor)
+  if doc["kind"] == "opening":
+    period["opening_voucher"] = doc["id"]
   if SUMMARY in period:
     summary = Monthly(period[SUMMARY])
     cash = {identity for identity, account in context.accounts.items() if account["cash"]}

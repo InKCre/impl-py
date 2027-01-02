@@ -90,6 +90,10 @@ def export_report(report: Data, format_: Literal["csv", "xlsx"]) -> ExportFile:
     "reconciliation_ok": all(item["ok"] for item in report["checks"]),
     "can_issue": report.get("can_issue"),
   }
+  if "opening_voucher" in report:
+    export_scope["opening_voucher"] = report["opening_voucher"]
+  if adjustment := report.get("reconciliation", {}).get("opening_cash_adjustment"):
+    export_scope["opening_cash_adjustment"] = adjustment
   if source:
     export_scope.update(
       opening_trial_date=source["date"],

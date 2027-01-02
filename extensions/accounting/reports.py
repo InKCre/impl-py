@@ -45,6 +45,9 @@ from .migration import (
 from .report_rules import check, official_line_numbers, row_semantics, statutory_checks
 
 
+CASH_OPENING_ADJUSTMENT = "inkcre:opening-cash-adjustment"
+
+
 def canonical_period(key: str) -> str:
   """Use one key for report snapshots and idempotent retries."""
   return re.sub(r"\A([0-9]{4})(Q[1-4])\Z", r"\1-\2", key)
@@ -220,15 +223,26 @@ class ReportDetails:
           }
         )
 
+  opening_cash_adjustment: Fraction = Fraction()
+
+  def add_flow(
+    self, code: str | None, value: Fraction, count: int, codes: set[str]
+  ) -> str | None:
+    if code == CASH_OPENING_ADJUSTMENT and code not in codes:
+      self.opening_cash_adjustment += value
+      return code
+    if code not in codes:
+      code = None
+      self.unclassified_count += count
+    self.flows[code] += value
+    return code
+
   def add_cash(
     self, entry: Entry, accounts: dict[int, Data], codes: set[str], *, trace: bool
   ):
     doc, lines, evidence = entry
     for code, line, value in cash_contributions(lines, accounts, transfer=is_transfer(doc)):
-      if code not in codes:
-        code = None
-      self.flows[code] += value
-      self.unclassified_count += code is None
+      code = self.add_flow(code, value, 1, codes)
       if trace:
         self.flow_trace.append((doc, line, evidence, code, value))
 
@@ -263,11 +277,7 @@ async def collect_details(
           code = override or (
             accounts[identity]["cash_flow"] if identity is not None else None
           )
-          if code not in codes:
-            code = None
-          data.flows[code] += Fraction(value)
-          if code is None:
-            data.unclassified_count += count
+          data.add_flow(code, Fraction(value), count, codes)
 
   needs_opening = trace or bool(party_ids)
   if not needs_opening and not cash_fallback and not financial_rules:
@@ -361,6 +371,7 @@ def build_report(  # noqa: PLR0913
   )
   cash_ids = {k for k, a in accounts.items() if a["cash"]}
   cash_open = sum((summary[k].opening for k in cash_ids), Fraction())
+  cash_open += details.opening_cash_adjustment
   cash_close = sum((summary[k].closing for k in cash_ids), Fraction())
   parties = details.parties
   flow_by_code = details.flows
@@ -525,6 +536,7 @@ def build_report(  # noqa: PLR0913
       "profit": exact(profit),
       "equity_change": exact(equity_change),
       "cash_change": exact(cash_close - cash_open),
+      "opening_cash_adjustment": exact(details.opening_cash_adjustment),
     },
   }
   if trace:
@@ -610,6 +622,12 @@ def trace_rows(  # noqa: PLR0913
     if code is None:
       record("__unclassified__", doc, line, evidence, value)
     for spec in definition["rows"]:
+      if (
+        code == CASH_OPENING_ADJUSTMENT
+        and spec["builtin"] == "opening_cash"
+        and not any(code in row["cash_flows"] for row in definition["rows"])
+      ):
+        record(spec["key"], doc, line, evidence, value)
       if code in spec["cash_flows"] or (code is None and spec["builtin"] == "unclassified"):
         record(spec["key"], doc, line, evidence, value * spec["cash_sign"])
   for spec in definition["rows"]:
@@ -730,6 +748,16 @@ async def preview(  # noqa: PLR0913
       )
     await validate_opening(graph, context, opening_trial, activity, span[0])
   archived = None
+  migration = None
+  if mode == "fiscal-flow" and annual and fiscal_start > date.min:
+    cutoff = (fiscal_start - timedelta(days=1)).isoformat()[:7]
+    if source := context.periods.get(cutoff, {}).get("opening_voucher"):
+      migration = view(await graph.block(source, "transaction", book))
+    if migration:
+      if prior_year is not None:
+        fail("prior_year", "opening voucher already establishes the comparison scope", 409)
+      if saved := migration["flow_comparisons"].get(str(identity)):
+        prior_year = PriorYearComparison.model_validate(saved)
   if prior_year is not None:
     if compared is None or not (
       mode == "fiscal-opening" or (mode == "fiscal-flow" and annual)
@@ -740,7 +768,12 @@ async def preview(  # noqa: PLR0913
       )
     prior_span = window(context.settings, f"{fiscal_start.year - 1:04d}")
     archived = await archived_comparison(
-      graph, context, definition, prior_year, prior_span, activity
+      graph,
+      context,
+      definition,
+      prior_year,
+      prior_span,
+      [] if migration else activity,
     )
   details, history = await collect_details(graph, context, definition, spans, trace=trace)
   selection = await select_drafts(graph, book, span[1]) if include_drafts else None
@@ -871,6 +904,19 @@ async def preview(  # noqa: PLR0913
             "archived closing amounts differ from the supplied opening trial",
             problems=mismatches,
           )
+      if migration:
+        report["opening_voucher"] = migration["id"]
+        totals = definition.get("totals", {})
+        if "cash_open" in totals and totals.get("cash_close") in archived:
+          opening_row = next(
+            row for row in report["rows"] if row["key"] == totals["cash_open"]
+          )
+          report["checks"].append(
+            check(
+              "cash_opening_continuity",
+              Fraction(opening_row["value"]) - Fraction(archived[totals["cash_close"]]),
+            )
+          )
       report["prior_year"] = prior_year.model_dump(mode="json")
       report["comparison_basis"] = "sourced_prior_year"
       for row in report["rows"]:
@@ -891,6 +937,8 @@ async def preview(  # noqa: PLR0913
           for doc, _, _ in selection.included
         )
       )
+      if migration:
+        has_activity = False
       report["comparison_basis"] = (
         "sourced_opening_trial"
         if opening_comparison
@@ -915,6 +963,11 @@ async def preview(  # noqa: PLR0913
         report["comparison_trace"] = other["trace"]
       if other is not report and report["comparison_basis"] != "missing_recorded_activity":
         report["checks"].extend({**item, "scope": "comparison"} for item in other["checks"])
+  if any(
+    item.get("opening_voucher") and item["end"] >= span[0]
+    for item in context.periods.values()
+  ):
+    report["scope"]["before_book_start"] = True
   set_readiness(report)
   return report
 
@@ -924,6 +977,8 @@ def set_readiness(report: Data) -> None:
   opening, current = scope["opening"], scope["period"]
   reconciliation_ok = all(item["ok"] for item in report["checks"])
   blockers = []
+  if scope.get("before_book_start"):
+    blockers.append("before_book_start")
   if not reconciliation_ok:
     blockers.append("reconciliation_failed")
   if not (opening["posted"] or current["posted"]):
@@ -932,7 +987,9 @@ def set_readiness(report: Data) -> None:
     blockers.append("unresolved_drafts")
   if scope["basis"] == "posted_with_drafts":
     blockers.append("draft_preview")
-  if scope.get("opening_trial") is not None or report.get("prior_year") is not None:
+  if scope.get("opening_trial") is not None or (
+    report.get("prior_year") is not None and "opening_voucher" not in report
+  ):
     blockers.append("migration_trial")
   report["reconciliation_ok"] = reconciliation_ok
   report["issue_blockers"] = blockers

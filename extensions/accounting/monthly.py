@@ -126,7 +126,11 @@ async def period_documents(graph: Graph, book: int) -> dict[str, Data]:
 
 def accepts_postings(periods: dict[str, Data], key: str) -> bool:
   """Closing a month also stops postings to every earlier month."""
-  return all(key > month for month, period in periods.items() if period["closed"])
+  return all(
+    key > month
+    for month, period in periods.items()
+    if period["closed"] or period.get("opening_voucher")
+  )
 
 
 type DateRange = tuple[str, str]

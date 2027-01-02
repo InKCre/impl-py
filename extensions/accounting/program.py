@@ -15,7 +15,7 @@ from app.business.extension_program.contract import (
   ProgramContext,
 )
 
-from . import bills, catalog, journal, ledger, reports, settlements
+from . import bills, catalog, journal, ledger, opening, reports, settlements
 from .domain import (
   ID,
   Action,
@@ -69,6 +69,10 @@ class ListBooks(Input):
 
 class BookKey(Input):
   book: ID
+
+
+class OpeningDraft(BookKey, opening.OpeningData):
+  pass
 
 
 class ValidateDrafts(BookKey, DraftBatch):
@@ -539,6 +543,17 @@ async def issue_report(call: AccountingCall, args: IssueReport):
 )
 async def create_party(call: AccountingCall, args: NewParty):
   return await catalog.add_party(call.graph, args.book, args.party)
+
+
+@expose(
+  OpeningDraft,
+  VoucherRecord,
+  "Create a fiscal opening draft from opening_trial balances (opening) and optional "
+  "comparisons=[{definition, comparison: prior_year}]. Base currency. Review first.",
+  writes=True,
+)
+async def opening_draft(call: AccountingCall, args: OpeningDraft):
+  return await opening.prepare(call.graph, args.book, args)
 
 
 @expose(NewDraft, VoucherRecord, writes=True)
