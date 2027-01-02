@@ -84,6 +84,32 @@ CARD = re.compile(
 ACCOUNT_ALIASES = {"中国建设银行": "建设银行", "建行": "建设银行"}
 
 
+@dataclass(frozen=True)
+class Bank:
+  name: str
+  prefix: str
+
+  def method(self, account: str) -> str:
+    return f"{self.prefix}({account})"
+
+  def saved_card(self, tail: str) -> str:
+    return f"{self.name}储蓄卡({tail})"
+
+
+BANKS = {"ccb": Bank("建设银行", "建行账户"), "boc": Bank("中国银行", "中行账户")}
+
+
+def bank_for_method(method: str) -> Bank | None:
+  return next(
+    (
+      bank
+      for bank in BANKS.values()
+      if method.startswith(bank.prefix + "(") and method.endswith(")")
+    ),
+    None,
+  )
+
+
 class BillError(ValueError):
   pass
 
@@ -110,6 +136,10 @@ class BillRow:
   mixed: bool = False
   corporate_reference: str = ""
   booking_date: str = ""
+
+  @property
+  def is_bank(self) -> bool:
+    return self.source in BANKS
 
   @property
   def key(self) -> str:
@@ -474,7 +504,7 @@ def _ccb(preface: str, rows: list[tuple[int, list[str]]]) -> Statement:
           at,
           kind,
           str(abs(value)),
-          f"建行账户({account})",
+          BANKS["ccb"].method(account),
           "支出" if value < 0 else "收入",
           party or kind,
           party,
@@ -570,7 +600,7 @@ def _corporate_row(fields: list[str]) -> tuple[BillRow, str]:
     at,
     kind,
     str(debit_value + credit_value),
-    f"建行账户({account})",
+    BANKS["ccb"].method(account),
     "支出" if debit_value else "收入",
     party or kind,
     party,

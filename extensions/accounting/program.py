@@ -662,14 +662,18 @@ async def create_personal_book(call: AccountingCall, args: NewPersonalBook):
   bills.ImportBill, Data, "Validate and import one bill file or attachment", writes=True
 )
 async def bill_import(call: AccountingCall, args: bills.ImportBill):
-  return await bills.import_bill(call.graph, args)
+  return await bills.import_bill(
+    call.graph, args, bills.BillFiles(pages=call.context.state.get("core.pdf"))
+  )
 
 
 @expose(
   bills.ImportBill, BillInspection, "Inspect one bill file without importing any rows"
 )
 async def bill_inspect(call: AccountingCall, args: bills.ImportBill):
-  return await bills.inspect_bill(call.graph, args)
+  return await bills.inspect_bill(
+    call.graph, args, bills.BillFiles(pages=call.context.state.get("core.pdf"))
+  )
 
 
 @expose(
@@ -742,7 +746,9 @@ For ZIP, use help("core"). If a password is needed, ask the user to provide it i
 conversation and pass it in the action's password field.
 Choose a CNY book with accounting_books or create one with accounting_create_personal_book.
 Call accounting_bill_import once per file using {"book": book, "file": block_id}.
-Supported bank exports include CCB personal current account XLS and CCB corporate TXT.
+Supports CCB personal XLS, CCB corporate TXT and Bank of China personal debit PDF.
+For encrypted PDFs use run_extension_action with the tool-level password, first call
+core_open_pdf({"file": block_id}) then inspect or import the same file in that script.
 Use accounting_bill_inspect before import to verify the file's own query dates, first and
 last transaction dates and any declared balance. Supply expected_start/expected_end
 when comparing dates stated in the email. An empty corporate export requires bank_account

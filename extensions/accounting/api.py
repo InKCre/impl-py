@@ -5,7 +5,7 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
-from pydantic import Field
+from pydantic import Field, SecretStr
 from starlette.background import BackgroundTask
 from fastapi.responses import JSONResponse
 
@@ -244,18 +244,32 @@ async def update_account(book: ID, account: ID, body: AccountPatch, key: Key = N
   )
 
 
+FilePassword = Annotated[SecretStr | None, Header(alias="X-File-Password")]
+
+
 @api.post("/books/{book}/bills/import", response_model=BillImportReceipt)
-async def import_bill_file(book: ID, body: bills.ImportBillBody, key: Key = None):
+async def import_bill_file(
+  book: ID, body: bills.ImportBillBody, key: Key = None, password: FilePassword = None
+):
   request = scoped_bill(bills.ImportBill, book, body)
   return await change(
-    lambda graph: bills.import_bill(graph, request), book, "bills/import", key, request
+    lambda graph: bills.import_bill(graph, request, bills.BillFiles(password=password)),
+    book,
+    "bills/import",
+    key,
+    request,
   )
 
 
 @api.post("/books/{book}/bills/inspect", response_model=BillInspection)
-async def inspect_bill_file(book: ID, body: bills.ImportBillBody):
+async def inspect_bill_file(
+  book: ID, body: bills.ImportBillBody, password: FilePassword = None
+):
   request = scoped_bill(bills.ImportBill, book, body)
-  return await read(lambda graph: bills.inspect_bill(graph, request), book=book)
+  return await read(
+    lambda graph: bills.inspect_bill(graph, request, bills.BillFiles(password=password)),
+    book=book,
+  )
 
 
 @api.post("/books/{book}/bills/coverage", response_model=BillCoverage)

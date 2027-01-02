@@ -73,7 +73,7 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 同一组账单操作通过 MCP 函数和 REST 暴露，两条入口共用同一实现。HTTP 客户端使用 [REST API](#rest-api) 中的账单路由完成同一流程；路由把 `book` 放在路径中，请求体不再重复 `book`，其余参数和响应与下列 `accounting_bill_*` 函数一致。
 
 1. 用 `query_extensions` 执行 `help("accounting")`。准备好 Core 文件块 ID。邮件附件可用 `query` 找到邮件，再用 `read_blocks` 打开附件。若是加密 ZIP，按 [Core 解压说明](../../docs/40-deployment/mcp-sink.md#解压-core-文件块)先取得独立文件块。
-2. 通过 `accounting_books()` 选人民币账簿。需要新个人账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。也可用 `inkcre-cli upload` 上传本机账单。使用上传返回的文件块 ID 或已取回的附件块 ID，对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV、建行个人活期账户全部交易明细 XLS、建行对公账户交易明细 TXT，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
+2. 通过 `accounting_books()` 选人民币账簿。需要新个人账簿时，可操作 `accounting_create_personal_book({"name": "个人账簿"})`。也可用 `inkcre-cli upload` 上传本机账单。使用上传返回的文件块 ID 或已取回的附件块 ID，对每份原件执行 `accounting_bill_import({"book": book, "file": file_id})`。接受微信 XLSX、支付宝 CSV、美团 CSV、建行个人活期账户全部交易明细 XLS、建行对公账户交易明细 TXT、中行个人借记卡交易流水明细清单 PDF，格式按内容识别。校验失败会给出行号或声明值和计算值，整份文件没有写入。
 3. 先导完同一期间的来源。用 `accounting_accounts({"book": book})` 取得科目 ID，将返回的 `unmapped` 字符串作为键传给 `accounting_bill_map({"book": book, "methods": {...}})`。每张银行卡和每个钱包分别映射到对应资产或负债科目。映射在同一账簿内复用，传 `None` 可移除。
 4. 用 `accounting_bill_preview` 查看汇总。它列出各状态、待处理原因、交易对象的笔数和金额，以及推断配对笔数。可按日期、账单行或状态过滤，用 `group_by` 按对方、商品、交易类型或来源汇总。分类规则按顺序取首条匹配，`overrides` 覆盖单笔分类。
 5. 用 `detail=True` 和 `status="pending"`、`"inferred"` 或 `"suspected"` 复核例外。确认汇总后，用同一组参数及 `token` 调用 `accounting_bill_generate`。汇总 token 覆盖整个筛选范围，每批最多处理 300 组。用响应的 `next_token` 继续，直到它为空。默认生成草稿。用户已明确批准记账时，可用 `post=True` 同步记账。也可以复核草稿后按日期或凭证 ID 调用 `accounting_bill_post`，每批最多 500 张。记账校验失败时整批回滚。
@@ -81,7 +81,18 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 ### 银行账单文件与覆盖期间
 
-- `accounting_bill_inspect({"book": book, "file": file_id})` 只读校验一份明细，返回 `format`（建行个人 `ccb_personal_xls`、对公 `ccb_corporate_txt`）、账号、文件自身查询起止日 `start` / `end`、首末笔交易日期 `first_transaction_date` / `last_transaction_date`、推算期初余额和末笔余额。邮件正文若写明期间，可同时提供 `expected_start`、`expected_end`，从 `warnings` 检查与文件实际期间的差异。
+中行 PDF 使用带文字层、全部收支及全部币种筛选、仅含人民币交易的原始导出。用借记卡号作为银行账户，映射返回的 `中行账户(完整卡号)`。校验每页的账号、期间、页码、行数、借贷发生数和跨页余额。建行和中行尾号相同也不会互相充当覆盖凭证。附言换行时保留完整明细，不猜测不确定的交易对方。
+
+加密 PDF 需 Core 0.43.0 或更新版本。将口令放入 `run_extension_action` 的 `password`，在同一次脚本中先打开再核对，示例中的文件和账簿 ID 需替换。
+
+```python
+core_open_pdf({"file": 123})
+accounting_bill_inspect({"book": 456, "file": 123})
+```
+
+正式导入时重新提供口令，将第二行改为 `accounting_bill_import`。检查不会导入任何流水。HTTP 检查与导入接口用 `X-File-Password` 请求头，避免在 URL、请求体、脚本和摘要中包含口令。
+
+- `accounting_bill_inspect({"book": book, "file": file_id})` 只读校验一份明细，返回 `format`（建行个人 `ccb_personal_xls`、对公 `ccb_corporate_txt`、中行个人 `boc_personal_pdf`）、账号、文件自身查询起止日 `start` / `end`、首末笔交易日期 `first_transaction_date` / `last_transaction_date`、推算期初余额和末笔余额。邮件正文若写明期间，可同时提供 `expected_start`、`expected_end`，从 `warnings` 检查与文件实际期间的差异。
 - 建行个人账单附言从 `***` 补为明文时，仅在两份记录一一对应、除附言和派生编号外全部字段相同时沿用原行。两份文件均保留关联，按明文匹配渠道。先导入明文时不会退回掩码。已有重复行不会被批量改写。
 - 建行对公 TXT 包含独立借贷发生额以及汇总尾行。导入会校验账户、币种、记账日期范围、逐笔余额、借贷发生额和笔数。原始 `corporate_reference`（账户明细编号-交易流水号）及 `booking_date`（记账日期）随行保存，重叠期间由账号和流水号去重。同一行可沿 `bill_file` 追溯到多份原件。
 - 零笔的对公文件只含表头与汇总，导入时需提供 `bank_account`，回执以 `bank_account_source="provided"` 标明所填账号来源。零笔文件同样记录覆盖期间，无法确定的余额以 `null` 表示。
