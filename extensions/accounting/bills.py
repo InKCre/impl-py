@@ -302,6 +302,46 @@ async def inspect_bill(graph: Graph, body: ImportBill) -> Data:
   return {**receipt, "file": row_id(block), "warnings": _period_warnings(receipt, body)}
 
 
+def _stored_row(data: Data) -> BillRow:
+  return BillRow(**{key: data[key] for key in BILL_FIELDS if key in data})
+
+
+def _bank_overlaps(
+  statement: Statement, current: dict[str, BlockModel]
+) -> dict[str, BlockModel]:
+  """Pair only unique masked/unmasked personal rows with identical banking facts."""
+  if statement.format != "ccb_personal_xls":
+    return {}
+
+  def unique(rows: list[BillRow]) -> dict[BillRow, BillRow | None]:
+    index: dict[BillRow, BillRow | None] = {}
+    for row in rows:
+      # Personal statement numbers are derived from the note as well as the funds.
+      key = replace(row, note="", number="")
+      index[key] = None if key in index else row
+    return index
+
+  prior = unique(
+    [
+      _stored_row(data)
+      for block in current.values()
+      if (data := content(block))["source"] == "ccb"
+      and data.get("bank_account") == statement.bank_account
+      and not data.get("corporate_reference")
+    ]
+  )
+  result = {}
+  for key, incoming in unique(statement.rows).items():
+    stored = prior.get(key)
+    if not incoming or not stored or not incoming.note or not stored.note:
+      continue
+    if (incoming.note == "***") != (stored.note == "***") or (
+      incoming.note == stored.note and "original_note" in content(current[stored.key])
+    ):
+      result[incoming.key] = current[stored.key]
+  return result
+
+
 async def import_bill(graph: Graph, body: ImportBill) -> Data:
   block = await _bill_file(graph, body.file)
   file_id = row_id(block)
@@ -349,12 +389,13 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
     for block in await graph.children(body.book, "bill_row")
     if (data := content(block))
   }
+  overlaps = _bank_overlaps(statement, current)
   rows = []
   provenance = []
   status_changes = 0
   refreshed = []
   for row in statement.rows:
-    previous = current.get(row.key)
+    previous = current.get(row.key) or overlaps.get(row.key)
     if previous is None:
       rows.append(row)
     else:
@@ -383,15 +424,16 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
           number=row.number,
         )
       status_changes += old.get("latest_status", old["status"]) != row.status
+      changes = {}
+      if row.key in overlaps and old["note"] == "***":
+        # Keep the original key and source links. Reconciliation uses the fuller note.
+        changes.update(note=row.note, note_file=file_id, original_note=old["note"])
       if statement.exported_at and statement.exported_at > old.get("exported_at", ""):
-        previous.content = encoded(
-          {
-            **old,
-            "latest_status": row.status,
-            "exported_at": statement.exported_at,
-            "status_file": file_id,
-          }
+        changes.update(
+          latest_status=row.status, exported_at=statement.exported_at, status_file=file_id
         )
+      if changes:
+        previous.content = encoded({**old, **changes})
         refreshed.append(previous)
       provenance.append((row_id(previous), file_id, "bill_file"))
 
@@ -696,7 +738,6 @@ class Existing:
   owners: dict[int, set[int]]
   states: dict[int, str]
   references: dict[str, int]
-  blocks: dict[int, BlockModel]
   documents: dict[int, Data]
 
 
@@ -724,7 +765,6 @@ async def _existing(graph: Graph, book: int) -> Existing:
     owners,
     {identity: doc["state"] for identity, doc in live.items()},
     {doc["reference"]: identity for identity, doc in live.items() if doc.get("reference")},
-    blocks,
     live,
   )
 
@@ -984,7 +1024,7 @@ def _plan_row(  # noqa: PLR0913
         proposal, reason = _entry(proposed_group, args, context, remaining)
         status = "ready" if proposal else "pending"
   elif any(additions.values()):
-    status, reason = "link", "已有凭证资金一致，只补原始资料"
+    status, reason = "link", "已有凭证资金一致，只补原始资料，保留摘要和分录"
   else:
     status = (
       "posted" if all(existing.states[owner] == "posted" for owner in owners) else "draft"
@@ -1096,12 +1136,7 @@ async def plan(
   records = {
     row_id(block): content(block) for block in await graph.children(body.book, "bill_row")
   }
-  by_id = {
-    identity: Item(
-      identity, BillRow(**{key: row[key] for key in BILL_FIELDS if key in row})
-    )
-    for identity, row in records.items()
-  }
+  by_id = {identity: Item(identity, _stored_row(row)) for identity, row in records.items()}
   display: dict[int, tuple[str, int | None]] = {
     identity: (
       str(row.get("latest_status", row["status"])),
@@ -1512,7 +1547,6 @@ async def generate(graph: Graph, body: Generate) -> Data:
     link.content: link for link in book_links if link.content.startswith(edge(FUNDING))
   }
   linked = set()
-  headers = {}
   for row in result.rows:
     identity = row["items"][0]["id"]
     for marker, valid in [
@@ -1527,19 +1561,6 @@ async def generate(graph: Graph, body: Generate) -> Data:
     for owner, evidence in row["attachments"].items():
       linked.add(owner)
       links.extend((owner, item, "evidence") for item in evidence)
-      header = headers.setdefault(owner, result.existing.documents[owner])
-      names = [
-        item["name"]
-        for item in row["items"]
-        if item["id"] in evidence
-        and item["name"]
-        and item["source"] != "ccb"
-        and item["name"] not in header["memo"]
-      ]
-      if names:
-        header["memo"] = "；".join(filter(None, [header["memo"], *dict.fromkeys(names)]))[
-          :4000
-        ]
     if row["status"] == "ready":
       for identity in row["proposal"]["evidence"]:
         target = result.funding_accounts.get(identity)
@@ -1579,15 +1600,6 @@ async def generate(graph: Graph, body: Generate) -> Data:
     await graph.uow.relations.delete_many(set(replaced))
   await graph.links(list(dict.fromkeys(links)))
   await graph.append_postings(entries)
-  updated = []
-  for identity, header in headers.items():
-    block = result.existing.blocks[identity]
-    updated_content = encoded(header)
-    if updated_content != block.content:
-      block.content = updated_content
-      updated.append(block)
-  if updated:
-    await graph.uow.blocks.save_many(updated)
   if body.post and new:
     await journal.post_many(
       graph, body.book, [item["id"] for item in new], None, bill_reviewed=True

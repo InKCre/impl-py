@@ -228,6 +228,8 @@ def manual_groups(
     or (by_bank.keys() | by_provider.keys()) - items.keys()
   ):
     raise ValueError("指定的证据重复或不属于本账簿")
+  if any(items[bank].row.source != "ccb" for bank in by_bank):
+    raise ValueError("matches 的键须为银行行 ID，值为对应的平台明细或另一侧银行行 ID")
   if any(
     len(by_bank[bank]) > 1 and len(by_provider[provider]) > 1 for bank, provider in pairs
   ):

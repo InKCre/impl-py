@@ -82,6 +82,7 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 ### 银行账单文件与覆盖期间
 
 - `accounting_bill_inspect({"book": book, "file": file_id})` 只读校验一份明细，返回 `format`（建行个人 `ccb_personal_xls`、对公 `ccb_corporate_txt`）、账号、文件自身查询起止日 `start` / `end`、首末笔交易日期 `first_transaction_date` / `last_transaction_date`、推算期初余额和末笔余额。邮件正文若写明期间，可同时提供 `expected_start`、`expected_end`，从 `warnings` 检查与文件实际期间的差异。
+- 建行个人账单附言从 `***` 补为明文时，仅在两份记录一一对应、除附言和派生编号外全部字段相同时沿用原行。两份文件均保留关联，按明文匹配渠道。先导入明文时不会退回掩码。已有重复行不会被批量改写。
 - 建行对公 TXT 包含独立借贷发生额以及汇总尾行。导入会校验账户、币种、记账日期范围、逐笔余额、借贷发生额和笔数。原始 `corporate_reference`（账户明细编号-交易流水号）及 `booking_date`（记账日期）随行保存，重叠期间由账号和流水号去重。同一行可沿 `bill_file` 追溯到多份原件。
 - 零笔的对公文件只含表头与汇总，导入时需提供 `bank_account`，回执以 `bank_account_source="provided"` 标明所填账号来源。零笔文件同样记录覆盖期间，无法确定的余额以 `null` 表示。
 - `accounting_bill_coverage({"book": book, "start": "2026-01-01", "end": "2026-12-31"})` 返回各银行账号在目标日期范围内合并后的 `covered` 及 `gaps`，并列出实际导入文件资料。用 `bank_account` 仅查询特定银行账号。零笔区间、相邻区间和重叠区间均合并，末笔日期与查询结束日期分别显示。
@@ -101,6 +102,7 @@ accounting_bill_preview(args)
 
 通过 `default_expense` 和 `default_income` 显式填写默认分类。普通消费按同日、同卡、同额配对。附言缺少渠道时，数量守恒的配对会标为推断。平台账单未覆盖且没有疑似重复的银行行可以先记账。后到的银行、平台或美团行参与同一组核对，对上的证据与说明补到已有凭证。银行合并扣款可以由多张凭证共同引用，冲销其中一张后可以单独补回它对应的订单。
 
+- `link` 只补原始资料，不改写已有凭证摘要或分录。
 - `matches` 把银行行 ID 指向同笔交易的另一行或多行，例如 `{银行行ID: [明细行ID1, 明细行ID2]}`。拆分的多个银行行也可用各自 ID 指向同一明细行。显式指定可跨交易日期，金额须守恒、方向和账户须一致。预览会展示各行原始日期，并标记日期不同的配对。多账户候选的充值要指定实际银行行。完整对方账号按完整号码核对。
 - `independent` 请求单独入账。普通独立交易按同日、同额、同资金账户查疑似重复。缺少资金流水佐证的美团明细，会跨账户检查同日同额的候选。使用美团月付的消费已有负债资金来源，与同日同额的银行还款分别入账。先核对行 ID 和已有凭证，再用 `separate_from={行ID: [已核对的不同交易行ID, ...]}` 逐对确认。同样的复核适用于 `resolutions` 批量独立规则。
 - `funding_accounts` 按行指定实际资金科目。未确定对方的转账用 `transfer_accounts` 指定另一个资金科目，或用 `overrides` 指定已核实的对外收支分类。
