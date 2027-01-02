@@ -10,11 +10,13 @@ from inkcre_core.business.info_base.files import (
   FILE_RESOLVER,
   ZIP_MEMBER,
   FileError,
+  pdf_pages,
   read_file,
   resolve_file,
   store_members,
   unzip,
 )
+from inkcre_core.libs.obsrv.telemetry import operation
 from inkcre_core.schemas.info_base.block import BlockModel
 from inkcre_core.schemas.info_base.relation import RelationCreateForm
 
@@ -25,7 +27,7 @@ ZIP_MANIFEST = "core.zip.manifest:"
 ZIP_POSITION = "core.zip.position:"
 
 
-class UnzipInput(BaseModel):
+class FileInput(BaseModel):
   model_config = ConfigDict(extra="forbid")
   file: Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 
@@ -41,6 +43,25 @@ def _result(block: BlockModel) -> FileResult:
   return {"id": block.id, "filename": (metadata.filename if metadata else None) or "file"}
 
 
+class PDFResult(TypedDict):
+  id: int
+  page_count: int
+
+
+async def open_pdf(context: ProgramContext, args: FileInput) -> PDFResult:
+  try:
+    block = await resolve_file(context.graph, args.file)
+    identity = _result(block)["id"]
+    documents = context.state.setdefault("core.pdf", {})
+    if identity not in documents:
+      raw = await read_file(context.graph, block)
+      with operation("file.pdf"):
+        documents[identity] = await asyncio.to_thread(pdf_pages, raw, context.password)
+    return {"id": identity, "page_count": len(documents[identity])}
+  except FileError as error:
+    raise FunctionError(str(error), reason=error.reason) from None
+
+
 class ZipResult(TypedDict):
   files: list[FileResult]
   complete: bool
@@ -48,7 +69,7 @@ class ZipResult(TypedDict):
   reason: str
 
 
-async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
+async def extract_zip(context: ProgramContext, args: FileInput) -> ZipResult:
   graph = context.graph
   try:
     archive = await resolve_file(graph, args.file)
@@ -86,7 +107,8 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
     raw = await read_file(graph, archive)
     secret = context.password
     password = secret.get_secret_value().encode("utf-8") if secret is not None else None
-    members = await asyncio.to_thread(unzip, raw, password)
+    with operation("file.unzip"):
+      members = await asyncio.to_thread(unzip, raw, password)
   except FileError as error:
     if existing or expected is not None:
       return ZipResult(
@@ -133,7 +155,8 @@ async def extract_zip(context: ProgramContext, args: UnzipInput) -> ZipResult:
   missing = [
     (index, member) for index, member in enumerate(members) if index not in positions
   ]
-  blocks = await store_members(graph, [member for _, member in missing])
+  with operation("file.store"):
+    blocks = await store_members(graph, [member for _, member in missing])
   for (index, _), block in zip(missing, blocks, strict=True):
     positions[index] = block
     identity = _result(block)["id"]
@@ -159,9 +182,17 @@ CORE_PROGRAM = ExtensionProgram(
   "Read file Blocks with read_blocks. Follow core.zip.member from a member to its ZIP.",
   (
     Function(
+      "open_pdf",
+      "Open a PDF for this action only, without storing a plaintext copy",
+      FileInput,
+      TypeAdapter(PDFResult),
+      open_pdf,
+      writes=True,
+    ),
+    Function(
       "extract_zip",
       "Extract a ZIP from a file or attachment Block to Core file Blocks",
-      UnzipInput,
+      FileInput,
       TypeAdapter(ZipResult),
       extract_zip,
       writes=True,
@@ -169,7 +200,8 @@ CORE_PROGRAM = ExtensionProgram(
   ),
   write_guide=(
     'In run_extension_action use script core_extract_zip({"file": 123}). '
-    "If an encrypted ZIP needs a password, ask the user to provide it in the conversation. "
+    'For PDF call core_open_pdf({"file": 123}) before import in the same script. '
+    "If a file needs a password, ask the user to provide it in the conversation. "
     "Pass it in the tool-level password field. Keep it out of the "
     "script and summary. Check complete before using files. "
     "If incomplete, retry with the password."

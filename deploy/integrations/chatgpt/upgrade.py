@@ -1,6 +1,8 @@
 """Upgrade a personal Heroku deployment to the current stable Python App release."""
 
 import argparse
+from contextlib import contextmanager
+import selectors
 from datetime import UTC, datetime, timedelta
 import fcntl
 import json
@@ -158,10 +160,7 @@ class Upgrade:
   def complete(self):
     self.completed = self.stage
 
-  def run(
-    self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90, step=None
-  ):
-    name = step or Path(command[0]).name
+  def command_environment(self, database_url):
     env = self.env
     if database_url is not None:
       env = {
@@ -171,6 +170,13 @@ class Upgrade:
       }
       if self.database.supports_options(database_url):
         env["PGOPTIONS"] = "-c statement_timeout=30000"
+    return env
+
+  def run(
+    self, *command, cwd=ROOT, database_url=None, allow_failure=False, timeout=90, step=None
+  ):
+    name = step or Path(command[0]).name
+    env = self.command_environment(database_url)
     try:
       result = subprocess.run(  # noqa: S603
         command,
@@ -413,6 +419,39 @@ class Upgrade:
       == "idle",
       "Target database has pending or running Jobs.",
     )
+    self.check_window()
+
+  @contextmanager
+  def hold_admission(self, checkout):
+    """Keep the candidate's database transaction open until verification or parent exit."""
+    with subprocess.Popen(  # noqa: S603
+      ["pdm", "run", "python", "-c", ACTIVE_JOBS, "--hold-admission"],
+      cwd=checkout,
+      env=self.command_environment(self.owner_url),
+      text=True,
+      stdin=subprocess.PIPE,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.DEVNULL,
+    ) as probe:
+      assert probe.stdout and probe.stdin
+      try:
+        with selectors.DefaultSelector() as signals:
+          signals.register(probe.stdout, selectors.EVENT_READ)
+          require(
+            signals.select(45) and probe.stdout.readline().strip() == "idle",
+            "Cannot reserve Job admission or target has pending or running Jobs.",
+          )
+        self.check_window()
+        yield
+        require(probe.poll() is None, "Job admission guard exited during release.")
+      finally:
+        probe.stdin.close()
+        try:
+          probe.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+          probe.kill()
+
+  def check_window(self):
     current = now()
     nearest = min(
       abs(
@@ -538,37 +577,38 @@ class Upgrade:
         self.digest(self.host.registry) == registry_digest,
         "Application registry tag changed.",
       )
-      self.gate(checkout)
-      self.previous = previous
-      receipt = {
-        "revision": revision,
-        "version": self.args.version,
-        "project": self.database.key,
-        "expected": latest + 1,
-        "before": previous,
-        "after": None,
-        "recovery": self.database.recovery,
-        "catalog": self.catalog_status,
-      }
-      write_receipt(receipt_path, receipt)
-      self.release_status = "unknown"
-      self.host.release()
-      newest, status, current = self.host.release_state()
-      require(
-        newest == receipt["expected"], "Could not confirm a single new application release."
-      )
-      if status != "succeeded":
-        receipt_path.unlink()
-        self.release_status = f"unchanged (v{current}); release v{newest} {status}"
-        raise UpgradeError(f"{self.host.name} release {status}.")
-      require(current == newest, "The new application release is not active.")
-      self.release_status = f"released v{current}"
-      write_receipt(receipt_path, {**receipt, "after": current})
-      self.complete()
+      with self.hold_admission(checkout):
+        self.previous = previous
+        receipt = {
+          "revision": revision,
+          "version": self.args.version,
+          "project": self.database.key,
+          "expected": latest + 1,
+          "before": previous,
+          "after": None,
+          "recovery": self.database.recovery,
+          "catalog": self.catalog_status,
+        }
+        write_receipt(receipt_path, receipt)
+        self.release_status = "unknown"
+        self.host.release()
+        newest, status, current = self.host.release_state()
+        require(
+          newest == receipt["expected"],
+          "Could not confirm a single new application release.",
+        )
+        if status != "succeeded":
+          receipt_path.unlink()
+          self.release_status = f"unchanged (v{current}); release v{newest} {status}"
+          raise UpgradeError(f"{self.host.name} release {status}.")
+        require(current == newest, "The new application release is not active.")
+        self.release_status = f"released v{current}"
+        write_receipt(receipt_path, {**receipt, "after": current})
+        self.complete()
 
-      self.start("ChatGPT verification")
-      self.host.verify(current, self.args.total_wait_seconds)
-      self.complete()
+        self.start("ChatGPT verification")
+        self.host.verify(current, self.args.total_wait_seconds)
+        self.complete()
 
   def report(self):
     print(

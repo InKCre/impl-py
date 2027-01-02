@@ -88,6 +88,9 @@ class SearchHandler(socketserver.StreamRequestHandler):
 
   def search(self, criteria):
     server = cast(SearchServer, self.server)
+    if criteria.startswith(b"ON "):
+      self.wfile.write(b"* SEARCH 1 2 3\r\n")
+      return b"OK search"
     combined = re.fullmatch(
       rb'(CHARSET UTF-8 )?OR BODY (".*") OR SUBJECT \2 FROM \2', criteria
     )
@@ -856,3 +859,14 @@ def test_fetch_part_checks_uid_validity_before_fetch(monkeypatch):
     adapter._fetch_part("INBOX", 42, 1, "2")
   client.select_folder.assert_called_once_with("INBOX", readonly=True)
   client.fetch.assert_not_called()
+
+
+def test_qq_iso_date_adds_verified_receipt_day_without_claiming_completeness(
+  async_runner, local_imap
+):
+  with imap_server("normal") as server:
+    server.host = "imap.qq.com"
+    page = search(async_runner, server, "2026-12-01")
+    assert [hit.locator["uid"] for hit in page.hits] == [3, 2, 1]
+    assert page.coverage == "partial" and "received" in (page.scope or "")
+    assert not search(async_runner, server, "2026-12-02").hits

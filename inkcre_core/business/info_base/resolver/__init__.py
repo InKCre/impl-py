@@ -46,6 +46,7 @@ __all__ = [
   "TextResolver",
   "MarkdownResolver",
   "HTMLResolver",
+  "OFDResolver",
   "ZIPResolver",
 ]
 
@@ -58,4 +59,5 @@ from .video import VideoFaithfulText, VideoResolver
 from .text import TextResolver
 from .markdown import MarkdownResolver
 from .html import HTMLResolver
+from .ofd import OFDResolver
 from .zip import ZIPResolver

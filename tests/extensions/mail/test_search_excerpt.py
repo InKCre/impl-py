@@ -133,3 +133,22 @@ def test_association_batches_direct_components_and_isolates_old_child_errors(mon
   assert "archive.zip [part 201]" in enriched.hits[0].excerpt
   assert enriched.hits[1].block == 101
   assert enriched.hits[1].excerpt == "sender two"
+
+
+def test_archived_snippets_preserve_full_wire_page_and_exclusive_cursor():
+  from inkcre_core.business.source.search import SOURCE_SEARCH_INLINE_BYTES
+
+  page = SourceSearchPage(
+    hits=tuple(
+      SourceSearchHit(locator={"uid": i}, excerpt="sender", block=i)
+      for i in range(80, 0, -1)
+    ),
+    next_cursor="opaque",
+    coverage="partial",
+  )
+  text = '票据"\n' * 160
+  richer = reconcile._enrich_page(page, [text] * len(page.hits))
+  assert len(richer.model_dump_json().encode()) <= SOURCE_SEARCH_INLINE_BYTES
+  assert richer.next_cursor == "opaque" and richer.coverage == "partial"
+  assert [hit.block for hit in richer.hits] == list(range(80, 0, -1))
+  assert {hit.excerpt for hit in richer.hits} == {text, "sender"}

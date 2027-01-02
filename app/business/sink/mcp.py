@@ -171,7 +171,7 @@ class ExtensionAction(ExtensionQuery):
     pydantic.Field(
       default=None,
       description=(
-        "ZIP password provided by the user in the conversation. "
+        "ZIP or PDF password provided by the user in the conversation. "
         "Keep it out of script and summary."
       ),
     )

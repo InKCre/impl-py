@@ -59,6 +59,8 @@ def detect_media_type(content: bytes) -> str | None:
         names = set(archive.namelist())
     except (BadZipFile, OSError, ValueError):
       return "application/zip"
+    if "OFD.xml" in names:
+      return "application/ofd"
     if "[Content_Types].xml" in names:
       office_kinds = [
         kind

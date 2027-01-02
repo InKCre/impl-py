@@ -11,6 +11,7 @@ def register_core_resolvers() -> None:
   from .folder import FolderResolver
   from .html import HTMLResolver
   from .image import ImageResolver
+  from .ofd import OFDResolver
   from .pdf import PDFResolver
   from .text import TextResolver
   from .markdown import MarkdownResolver
@@ -24,6 +25,7 @@ def register_core_resolvers() -> None:
     ImageResolver,
     AudioResolver,
     VideoResolver,
+    OFDResolver,
     PDFResolver,
     EPUBResolver,
     ZIPResolver,

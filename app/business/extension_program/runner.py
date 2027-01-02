@@ -19,6 +19,7 @@ from pydantic_monty import (
 
 from sqlalchemy.exc import DBAPIError
 
+from inkcre_core.libs.obsrv.telemetry import operation
 from app.business.downloads import DOWNLOADS, DownloadError
 from app.business.extension import EXTENSION_HOST
 from inkcre_core.business.python_program import (
@@ -38,6 +39,8 @@ from .core import CORE_IDENTITY, CORE_PROGRAM
 from .stubs import extension_stub
 
 logger = logging.getLogger(__name__)
+
+
 SCRIPT_NAME = "extension.py"
 LOCK_FAILURES = {"55P03", "40P01"}  # lock timeout, deadlock
 MAX_OUTPUT_DEPTH = 64  # MCP serialization fails on deeper values, after the commit.
@@ -245,7 +248,13 @@ async def run_extension_program(
           script_name=SCRIPT_NAME, limits=LIMITS
         ) as session:
           requested = configured()
-          with _grants(requested, admit=True) as grants:
+          with (
+            _grants(requested, admit=True) as grants,
+            operation(
+              "extension.program",
+              attributes={"inkcre.extension.budget_ms": int(REQUEST_SECONDS * 1000)},
+            ),
+          ):
             if not requested or (
               writable and not any(grant.write for grant in grants.values())
             ):
