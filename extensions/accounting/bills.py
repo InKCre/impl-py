@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import defaultdict
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date
 from fractions import Fraction
 from decimal import Decimal
@@ -10,14 +10,26 @@ import hashlib
 import re
 from typing import Annotated, Literal, cast
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
+from inkcre_core.libs.obsrv.telemetry import operation
 
 from inkcre_core.business.info_base.files import FileError, read_file, resolve_file
 from inkcre_core.schemas.info_base.block import BlockModel
 
 from . import catalog, journal
-from .bill_formats import BillError, BillRow, CARD, Statement, ZERO, parse_statement
+from .boc import parse_boc
+from .bill_formats import (
+  BANKS,
+  bank_for_method,
+  BillError,
+  BillRow,
+  CARD,
+  Statement,
+  ZERO,
+  parse_statement,
+)
 from .bill_matching import (
+  BankPeriod,
   Group,
   Item,
   bank_accounts,
@@ -101,7 +113,7 @@ class PaymentMethods(BillBook, PaymentMethodsBody):
 
 
 class Condition(Input):
-  source: Literal["wechat", "alipay", "meituan", "ccb"] | None = None
+  source: Literal["wechat", "alipay", "meituan", "ccb", "boc"] | None = None
   kind: Name | None = None
   party_contains: Name | None = None
   title_contains: Name | None = None
@@ -231,12 +243,39 @@ async def _bill_file(graph: Graph, identity: int) -> BlockModel:
     fail("file", str(error), file=identity)
 
 
-async def _parse_bill(graph: Graph, block: BlockModel, account: str | None) -> Statement:
+@dataclass(frozen=True)
+class BillFiles:
+  """Request-only input. Credentials are never part of the bill or its receipt."""
+
+  pages: dict[int, tuple[str, ...]] | None = field(default=None, repr=False)
+  password: SecretStr | None = field(default=None, repr=False)
+
+  async def parse(self, graph: Graph, block: BlockModel) -> Statement:
+    pages = self.pages.get(row_id(block)) if self.pages else None
+    if pages is None:
+      raw = await read_file(graph.uow, block)
+      if not raw.startswith(b"%PDF-"):
+        with operation("bill.parse"):
+          return await asyncio.to_thread(parse_statement, raw)
+      # Older hosts still support the non-PDF formats.
+      try:
+        from inkcre_core.business.info_base.files import pdf_pages
+      except ImportError:
+        raise BillError("中行 PDF 需要支持 core_open_pdf 的 Core 版本") from None
+      with operation("file.pdf"):
+        pages = await asyncio.to_thread(pdf_pages, raw, self.password)
+    with operation("bill.parse"):
+      return await asyncio.to_thread(parse_boc, pages)
+
+
+async def _parse_bill(
+  graph: Graph, block: BlockModel, account: str | None, files: BillFiles
+) -> Statement:
   try:
-    statement = await asyncio.to_thread(parse_statement, await read_file(graph.uow, block))
+    statement = await files.parse(graph, block)
   except (FileError, BillError) as error:
     fail("file", str(error), file=row_id(block))
-  if account and statement.source != "ccb":
+  if account and statement.source not in BANKS:
     fail("bank_account", "只可为银行账单指定银行账号")
   if account and statement.bank_account and statement.bank_account != account:
     fail("bank_account", "指定账号与账单明细账号不符")
@@ -296,9 +335,11 @@ def _period_warnings(receipt: Data, body: ImportBillBody) -> list[str]:
   ]
 
 
-async def inspect_bill(graph: Graph, body: ImportBill) -> Data:
+async def inspect_bill(
+  graph: Graph, body: ImportBill, files: BillFiles = BillFiles()
+) -> Data:
   block = await _bill_file(graph, body.file)
-  receipt = _receipt(await _parse_bill(graph, block, body.bank_account))
+  receipt = _receipt(await _parse_bill(graph, block, body.bank_account, files))
   return {**receipt, "file": row_id(block), "warnings": _period_warnings(receipt, body)}
 
 
@@ -342,7 +383,9 @@ def _bank_overlaps(
   return result
 
 
-async def import_bill(graph: Graph, body: ImportBill) -> Data:
+async def import_bill(
+  graph: Graph, body: ImportBill, files: BillFiles = BillFiles()
+) -> Data:
   block = await _bill_file(graph, body.file)
   file_id = row_id(block)
   methods = await graph.uow.relations.get_outgoing_many(
@@ -381,8 +424,8 @@ async def import_bill(graph: Graph, body: ImportBill) -> Data:
   elif receipts:
     fail("bank_account", "零笔文件已用于多个银行账号，请指定账号")
 
-  statement = await _parse_bill(graph, block, body.bank_account)
-  if statement.source == "ccb" and not statement.bank_account:
+  statement = await _parse_bill(graph, block, body.bank_account, files)
+  if statement.source in BANKS and not statement.bank_account:
     fail("bank_account", "零笔对公账单没有账号，请指定所属银行账号以记录覆盖期间")
   current = {
     data["key"]: block
@@ -522,8 +565,8 @@ async def bill_coverage(graph: Graph, body: Coverage) -> Data:
     mapped = {
       relation.content.removeprefix(edge(METHOD)): relation.to_ for relation in method_links
     }
-    for account in bank_accounts([], mapped):
-      files.setdefault(account, [])
+    for method in bank_accounts([], mapped):
+      files.setdefault(method.partition("(")[2][:-1], [])
   accounts = []
   for account, receipts in sorted(files.items()):
     covered, gaps = _coverage_ranges(receipts, body.start, body.end)
@@ -629,13 +672,10 @@ def movement(
     if transfer_account:
       funding[transfer_account] -= amount
     else:
-      fallback = (
-        f"建设银行储蓄卡({group.counterpart[-5:-1]})"
-        if group.counterpart.startswith("建行账户(")
-        else ""
-      )
+      peer_bank = bank_for_method(group.counterpart)
+      fallback = peer_bank.saved_card(group.counterpart[-5:-1]) if peer_bank else ""
       fund(group.counterpart, -amount, fallback=fallback)
-  elif group.bank and group.primary[0].row.source == "ccb":
+  elif group.bank and group.primary[0].row.is_bank:
     for item in [*group.primary, *group.bank]:
       fund(item.row.method, flow(item.row), identity=item.id)
   else:
@@ -834,7 +874,7 @@ def _allocations(group: Group, owners: set[int], existing: Existing) -> dict[int
   # An owner holding only the bank row owns the whole debit.
   all_parts = {item.id for item in group.primary}
   detail_parts = {detail.id: primary.id for primary, detail in group.details}
-  if group.bank and group.primary[0].row.source == "ccb":
+  if group.bank and group.primary[0].row.is_bank:
     return {owner: all_parts for owner in owners}
   shares = {}
   for owner in owners:
@@ -923,7 +963,7 @@ def _plan_row(  # noqa: PLR0913
   ids = {item.id for item in items}
   owners = set().union(*(existing.owners.get(item.id, set()) for item in items))
   first = group.primary[0]
-  bank_transfer = first.row.source == "ccb" and not group.bank and len(group.primary) == 1
+  bank_transfer = first.row.is_bank and not group.bank and len(group.primary) == 1
   explicit_transfer = (
     args.transfer_accounts.get(first.id)
     if bank_transfer and group.unclear_transfer
@@ -939,7 +979,7 @@ def _plan_row(  # noqa: PLR0913
     and not missing
   ):
     reason = ""
-  if group.bank and first.row.source != "ccb":
+  if group.bank and not first.row.is_bank:
     bank_funding = {
       funding_accounts.get(item.id) or mappings.get(item.row.method) for item in group.bank
     }
@@ -1055,7 +1095,7 @@ def _plan_row(  # noqa: PLR0913
     "shared_attach": additions if len(group.primary) > 1 else {},
     "attachments": {owner: values for owner, values in additions.items() if values},
     "shared_bank": group.bank[0].id
-    if len(group.primary) > 1 and group.bank and first.row.source != "ccb"
+    if len(group.primary) > 1 and group.bank and not first.row.is_bank
     else None,
     "differences": differences,
     "duplicates": [
@@ -1146,7 +1186,7 @@ async def plan(
   }
   receipts = [content(block) for block in await graph.children(body.book, "bill_import")]
   coverage = [
-    (row["bank_account"], row["start"], row["end"])
+    BankPeriod(row["source"], row["bank_account"], row["start"], row["end"])
     for row in receipts
     if row["bank_account"]
   ]
@@ -1239,7 +1279,7 @@ async def plan(
   if manual_ids & omitted or omitted & independent:
     fail("matches", "指定的证据已被忽略")
   for identity in body.transfer_accounts:
-    if identity not in by_id or by_id[identity].row.source != "ccb":
+    if identity not in by_id or not by_id[identity].row.is_bank:
       fail("rows", "指定独立交易或转账对方时必须使用本账簿的银行行 ID")
   signatures = _duplicate_keys(by_id, mappings, funding_accounts)
   amounts = {}
@@ -1413,7 +1453,7 @@ def _duplicate_keys(
     if ignored(row):
       continue
     card = CARD.fullmatch(row.method)
-    bank = "建设银行" if row.bank_account else card[1] if card else ""
+    bank = BANKS[row.source].name if row.bank_account else card[1] if card else ""
     tail = row.bank_account[-4:] if row.bank_account else card[3] if card else ""
     account = funding.get(identity) or mappings.get(row.method)
     aliases = [("card", f"{bank}/{tail}")] if tail else []

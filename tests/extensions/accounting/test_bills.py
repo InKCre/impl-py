@@ -20,6 +20,7 @@ from app.middleware import create_peer_jwt
 from app.settings import settings
 from extensions.accounting.bill_formats import BillError, CCB_CORPORATE, parse_statement
 from extensions.accounting.bill_matching import (
+  BankPeriod,
   Item,
   bank_accounts,
   flow,
@@ -275,7 +276,11 @@ def test_formats_validate_before_reconciling():
   assert [len(statement.rows) for statement in statements] == [11, 10, 8, 15, 5]
   rows = [row for statement in statements for row in statement.rows]
   items = [Item(index, row) for index, row in enumerate(rows, 1)]
-  coverage = [(s.bank_account, s.start, s.end) for s in statements if s.bank_account]
+  coverage = [
+    BankPeriod(s.source, s.bank_account, s.start, s.end)
+    for s in statements
+    if s.bank_account
+  ]
   groups = reconcile(items, {}, coverage)
   assert reconcile(list(reversed(items)), {}, coverage[::-1]) == groups
 
@@ -316,7 +321,11 @@ def test_manual_group_can_be_reconciled_twice_with_merchant_details():
   ]
   rows = [row for statement in statements for row in statement.rows]
   items = [Item(index, row) for index, row in enumerate(rows, 1)]
-  coverage = [(s.bank_account, s.start, s.end) for s in statements if s.bank_account]
+  coverage = [
+    BankPeriod(s.source, s.bank_account, s.start, s.end)
+    for s in statements
+    if s.bank_account
+  ]
   matched = next(
     group
     for group in reconcile(items, {}, coverage)
@@ -1016,7 +1025,9 @@ def test_masked_bank_matching_and_unknown_wallet_funding():
   grouped = reconcile([Item(1, platform), Item(2, masked)], {}, [])
   assert len(grouped) == 1 and "银行附言缺少渠道佐证" in grouped[0].inferred
   self_transfer = replace(masked, kind="转账支取", bank_peer="6200000000000002222")
-  transfer_coverage = [(self_transfer.bank_peer, "2031-06-01", "2031-06-30")]
+  transfer_coverage = [
+    BankPeriod("ccb", self_transfer.bank_peer, "2031-06-01", "2031-06-30")
+  ]
   groups = reconcile([Item(1, platform), Item(2, self_transfer)], {}, transfer_coverage)
   assert all(len(group.items) == 1 for group in groups)
   assert next(group for group in groups if group.primary[0].id == 2).counterpart
