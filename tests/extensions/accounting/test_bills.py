@@ -1924,3 +1924,82 @@ def test_posted_transfer_does_not_need_previous_decision(
         assert not row["differences"] and not row["reason"]
 
   async_runner.run(exercise())
+
+
+@pytest.mark.database
+@pytest.mark.parametrize("masked_first", [True, False])
+def test_overlap_enriches_only_unique_bank_notes(async_runner, monkeypatch, masked_first):
+  from extensions.accounting import bills
+  from extensions.accounting.graph import Graph, content
+
+  sample = parse_statement(_fixture(BANK_A))
+  plain = replace(sample.rows[8], note="美团支付")
+  masked = replace(plain, number="masked", note="***")
+  first, second = (masked, plain) if masked_first else (plain, masked)
+
+  async def run():
+    async with graph_uow() as uow:
+      files = [await store_file(uow, _fixture(BANK_A), f"重合核对{i}") for i in range(4)]
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      book = (await _review_book(mcp, {plain.method: "1002"}))["book"]
+
+      async def import_rows(index, rows):
+        monkeypatch.setattr(
+          bills, "parse_statement", lambda raw: replace(sample, rows=rows)
+        )
+        return await mcp.action(
+          f"accounting_bill_import({{'book':{book},'file':{files[index].id}}})"
+        )
+
+      assert (await import_rows(0, [first]))["added"] == 1
+      assert (await import_rows(1, [second]))["duplicates"] == 1
+      assert (await import_rows(2, [plain]))["duplicates"] == 1
+      async with graph_uow() as uow:
+        graph = Graph(uow)
+        (row,) = await graph.children(book, "bill_row")
+        assert content(row)["key"] == first.key
+        assert content(row)["note"] == plain.note
+        assert row.id is not None
+        assert {r.to_ for r in await graph.outgoing([row.id], "bill_file")} == {
+          f.id for f in files[:3]
+        }
+      # Two possible counterparts cannot be merged just by matching the funds.
+      assert (
+        await import_rows(3, [replace(masked, number="a"), replace(masked, number="b")])
+      )["added"] == 2
+
+  async_runner.run(run())
+
+
+@pytest.mark.database
+def test_link_preserves_authored_memo_and_checks_match_direction(async_runner, monkeypatch):
+  bank = replace(parse_statement(_fixture(BANK_A)).rows[8], note="***")
+  platform = parse_statement(_fixture(WECHAT)).rows[7]
+
+  async def run():
+    async with serve_extension(monkeypatch, "inkcre/accounting") as mcp:
+      mcp.grant(write=True)
+      args = await _review_book(mcp, {bank.method: "1002", platform.method: "1002"})
+      book = args["book"]
+      (b,) = await _seed_bill_rows(book, [bank])
+      (draft,) = (await _review_generate(mcp, args, await _review_preview(mcp, args)))[
+        "drafts"
+      ]
+      tx = draft["id"]
+      await mcp.action(
+        f"accounting_patch_draft({{'book':{book},'tx':{tx},'body':{{'memo':'原摘要'}}}})"
+      )
+      await mcp.action(f"accounting_post({{'book':{book},'tx':{tx}}})")
+      (item,) = await _seed_bill_rows(book, [platform])
+      wrong = {**args, "matches": {item: b}}
+      result = await mcp.query(f"accounting_bill_preview({wrong!r})", error=True)
+      assert "键须为银行行" in result["message"]
+      fixed = {**args, "matches": {b: item}}
+      preview = await _review_preview(mcp, fixed)
+      assert "保留摘要" in preview["rows"][0]["reason"]
+      assert (await _review_generate(mcp, fixed, preview))["linked"] == [tx]
+      saved = await mcp.query(f"accounting_voucher({{'book':{book},'tx':{tx}}})")
+      assert saved["memo"] == "原摘要" and set(saved["evidence"]) == {b, item}
+
+  async_runner.run(run())
