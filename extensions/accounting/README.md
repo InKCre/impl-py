@@ -56,6 +56,14 @@ accounting_validate_drafts({"book": 1, "transactions": ids}) if ids else []
 
 可从已经核对的原始科目余额表或上年报表录入临时试算基数。调用 `accounting_report` 时传入 `opening_trial={"date":"2026-01-01","evidence":[来源Block ID],"balances":[{"account_id":科目ID,"balance":"100.00"},{"account_id":科目ID,"balance":"-100.00"}]}`。填写本会计年度第一天的全部已有余额（借方正数、贷方负数），外币同时填写有符号的 `quantity`，往来科目须按 `party_id` 细分。年初基数适用于该年度的全年、各季度和各月份，年初前已存在凭证或同一来源已绑定凭证时会拒绝试算。`accounting_balances` 也接受 `opening_trial`，须指定 `start`，且基数日期不得晚于 `start`。年度利润表、现金流量表以及资产负债表的年初比较列可另传 `prior_year={"period":"2025","definition_version":1,"evidence":[来源Block ID],"rows":{正式行编号:金额字符串}}`，所有正式行须完整（包含确认为零的行），并通过报表勾稽验证；比较期已有凭证时拒绝重复补入。资产负债表同时传入科目级期初和归档行时，二者数值须一致。单独传入归档行仅填充比较列，不改变本年余额。试算不写账、不产生可签发财务报表。`scope.opening_trial`、`prior_year` 保留输入来源和数据，`opening_trial_difference` 表示相对未补入基数的报表行变化。
 
+### 首年正式启用
+
+先用上述试算核对余额和比较列。需要在新账中正式承接时，通过写入入口调用 `accounting_opening_draft({"book": book, "opening": opening_trial, "comparisons": [{"definition": annual_flow_id, "comparison": prior_year}]})`。只接受财年首日和本位币科目。比较资料可省略，按利润表、现金流量表等年度流量定义分别提供，要求版本相符、行次完整且勾稽通过。资产负债表的年初数来自科目余额，重分类应有独立依据和分录。
+
+生成的期初凭证日期为启用日前一日。核实来源、借贷明细和往来对象，再用普通记账操作过账。发现错误时删除未审核的期初草稿，复核后重建。过账前再查有无冲突的历史业务。启用日前的期间仅为余额承接边界，不用于编制旧年度发生额报表。请勿再补录已包含在余额中的历史业务。首年年度流量表仅在此前唯一业务为已过账期初凭证时采用所附比较资料，未提供的比较列留空。比较资料保留在凭证和定稿中。临时试算仍不可签发。
+
+补记以前期间实际收付且有证据证明不属于本期收付时，可在现金科目分录上明确填写 `cash_flow="inkcre:opening-cash-adjustment"`。该金额计入现金流量表的期初调节，不增加本期收付，保留账面发生日与原有损益分类。若自定义报表已将同名代码映射为普通流量，沿用其原有规则。签发前核对现金流量表期初与所附上年期末，差异会阻止定稿。
+
 小企业利润表行 19 利息费用由财务费用分录的 `financial_expense` 补充分类生成。录入草稿时填写 `interest`（利息净额的借贷分录）或 `other`（手续费等其他费用），已有凭证可在核实原始单据后调用 `accounting_classify_financial_expense({"book":book,"tx":凭证ID,"posting":分录ID,"body":{"financial_expense":"interest","reason":"核对来源"}})`。该操作记录分类历史并同步红字冲销对应分录。原模板定义无需变更；用户已配置行 19 的映射规则时仍按其规则生成。`financial_expense_classification` 检查会列出财务费用下尚未分类的分录，供复核。
 
 ## 账单导入与银行对账

@@ -270,3 +270,91 @@ def test_classified_interest_in_existing_statement(async_runner, monkeypatch):
       assert any(line["financial_expense"] == "other" for line in saved["lines"])
 
   async_runner.run(run())
+
+
+@pytest.mark.database
+def test_opening_journal_and_previous_cash_via_mcp(async_runner, monkeypatch):
+  async def run():
+    async with graph_uow() as uow:
+      graph = Graph(uow)
+      book, chart, definitions = await new_book(graph)
+      doc = await source(graph, book, "期初及比较资料")
+    bank, capital = chart["1002"], chart["3001"]
+    cash = definitions["cash-flow"]
+    income = definitions["income-statement"]
+    numbers = dict.fromkeys(official_line_numbers(cash), "0")
+    numbers.update({"21": "102", "22": "102"})
+    args = {
+      "book": book,
+      "opening": {
+        "date": "2026-01-01",
+        "evidence": [doc],
+        "balances": [
+          {"account_id": bank, "balance": "100"},
+          {"account_id": capital, "balance": "-100"},
+        ],
+      },
+      "comparisons": [
+        {
+          "definition": cash["id"],
+          "comparison": {
+            "period": "2025",
+            "definition_version": cash["version"],
+            "evidence": [doc],
+            "rows": numbers,
+          },
+        }
+      ],
+    }
+    key = {"book": book, "definition": cash["id"], "period": "2026"}
+    async with serve_extension(monkeypatch, "inkcre/accounting", blocks=[book]) as mcp:
+      mcp.grant(write=True)
+      numbers["21"] = "0"
+      await mcp.action(f"accounting_opening_draft({args!r})", error=True)
+      numbers["21"] = "102"
+      draft = await mcp.action(f"accounting_opening_draft({args!r})")
+      assert draft["kind"] == "opening" and draft["date"] == "2025-12-31"
+      await mcp.action(f"accounting_opening_draft({args!r})", error=True)
+      await mcp.action(f"accounting_post({{'book':{book},'tx':{draft['id']}}})")
+      await mcp.action(f"accounting_opening_draft({args!r})", error=True)
+      prior = await mcp.query(f"accounting_report({key | {'period': '2025'}!r})")
+      assert "before_book_start" in prior["issue_blockers"]
+      profit = await mcp.query(f"accounting_report({key | {'definition': income['id']}!r})")
+      assert profit["comparison_basis"] == "missing_recorded_activity"
+      correction = {
+        "book": book,
+        "voucher": {
+          "date": "2026-06-01",
+          "evidence": [doc],
+          "lines": [
+            {
+              "account_id": bank,
+              "side": "debit",
+              "value": "2",
+              "cash_flow": "inkcre:opening-cash-adjustment",
+            },
+            {
+              "account_id": chart["5603"],
+              "side": "credit",
+              "value": "2",
+              "financial_expense": "interest",
+            },
+          ],
+        },
+      }
+      tx = await mcp.action(f"accounting_create_draft({correction!r})")
+      trial = await mcp.query(f"accounting_report({key | {'include_drafts': True}!r})")
+      assert not trial["can_issue"] and rows(trial)["21"]["value"] == "102"
+      await mcp.action(f"accounting_post({{'book':{book},'tx':{tx['id']}}})")
+      report = await mcp.query(f"accounting_report({key!r})")
+      assert report["can_issue"] and report["opening_voucher"] == draft["id"]
+      assert rows(report)["20"]["value"] == "0"
+      assert rows(report)["21"]["value"] == rows(report)["22"]["comparison"] == "102"
+      issued = await mcp.action(f"accounting_issue_report({key!r})")
+      saved = await mcp.query(
+        f"accounting_issued_report({{'book':{book},'report':{issued['id']},'trace':True}})"
+      )
+      assert saved["rows"] == report["rows"]
+      assert {e["transaction_id"] for e in saved["trace"]["21"]} == {draft["id"], tx["id"]}
+
+  async_runner.run(run())
